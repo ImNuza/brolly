@@ -222,3 +222,70 @@ class TestRunIncremental:
         indexer_extra.run(str(root))
 
         assert sidecar.counts()["files"] == 0
+
+
+class TestRunErrorIsolation:
+    """A single unprobeable file (bad extension on a non-video, truncated
+    download, 0-byte file, ...) must not abort the rest of the batch: the
+    valid clips around it still get indexed, and the caller can see how many
+    files failed instead of the whole pass raising uncaught."""
+
+    def test_run_skips_invalid_files_without_aborting_the_valid_clip(
+        self, isolated_data_dir, sample_clip, tmp_path
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+
+        valid = root / sample_clip.name
+        valid.write_bytes(sample_clip.read_bytes())
+
+        broken = root / "broken.mp4"
+        broken.write_text("this is not a video file")
+
+        empty = root / "empty.mov"
+        empty.touch()
+
+        # Must not raise, even though two of the three files are unprobeable.
+        result = indexer_extra.run(str(root))
+
+        # The valid clip was still recorded correctly; the invalid files
+        # never aborted its processing.
+        assert sidecar.has_file(str(valid.resolve()))
+        row = sidecar.get_file(str(valid.resolve()))
+        assert row["duration"] > 0
+
+        # The invalid files were not silently recorded as indexed, so a
+        # later run can retry them.
+        assert not sidecar.has_file(str(broken.resolve()))
+        assert not sidecar.has_file(str(empty.resolve()))
+
+        # The failure count reflects both bad files.
+        assert result["failed"] == 2
+        assert result["total"] == 3
+        assert result["done"] == 3
+
+    def test_run_reports_failures_via_progress_cb_without_breaking_its_shape(
+        self, isolated_data_dir, sample_clip, tmp_path
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+
+        valid = root / sample_clip.name
+        valid.write_bytes(sample_clip.read_bytes())
+
+        broken = root / "broken.mp4"
+        broken.write_text("not a real video")
+
+        events = []
+        indexer_extra.run(str(root), progress_cb=lambda **kw: events.append(kw))
+
+        # progress_cb(stage, done, total) contract stays intact even when a
+        # file in the batch fails.
+        assert len(events) == 2
+        for event in events:
+            assert set(event.keys()) == {"stage", "done", "total"}
+            assert event["stage"] == "metadata"
+            assert event["total"] == 2
+        assert [e["done"] for e in events] == [1, 2]

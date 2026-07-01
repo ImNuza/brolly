@@ -237,38 +237,55 @@ def _folder_for(path: Path, root: Path) -> str:
     return str(rel_parent)
 
 
-def run(root: str | Path, progress_cb=None) -> None:
+def run(root: str | Path, progress_cb=None) -> dict:
     """Walk *root* and record metadata and a perceptual hash for new files.
 
     Skips any file already present in the sidecar (incremental), so this is
     safe to re-run after every reindex, resuming where a prior run stopped.
     *progress_cb*, if given, is called with stage="metadata", done, total on
-    every file processed (including skips), so a caller can report progress
-    without polling.
+    every file processed (including skips and failures), so a caller can
+    report progress without polling.
+
+    A file that fails to probe (e.g. a truncated download, a renamed
+    non-video file, or a 0-byte file with a video extension) is skipped
+    rather than aborting the batch: the same resilience philosophy as
+    _compute_phash, one level down, which returns an empty hash instead of
+    raising on a bad frame. Returns {"done", "total", "failed"}; the failed
+    count reflects files that raised and were skipped.
     """
     root = Path(root).resolve()
     sidecar.init_db()
     all_files = _iter_video_files(root)
     total = len(all_files)
     done = 0
+    failed = 0
     for path in all_files:
         resolved = str(path.resolve())
         if not sidecar.has_file(resolved):
-            meta = probe_metadata(path)
-            sidecar.upsert_file(
-                resolved,
-                folder=_folder_for(path, root),
-                duration=meta["duration"],
-                captured_at=meta["captured_at"],
-                captured_approx=meta["captured_approx"],
-                width=meta["width"],
-                height=meta["height"],
-                phash=meta["phash"],
-                indexed_at=datetime.now(timezone.utc).isoformat(),
-            )
+            try:
+                meta = probe_metadata(path)
+                sidecar.upsert_file(
+                    resolved,
+                    folder=_folder_for(path, root),
+                    duration=meta["duration"],
+                    captured_at=meta["captured_at"],
+                    captured_approx=meta["captured_approx"],
+                    width=meta["width"],
+                    height=meta["height"],
+                    phash=meta["phash"],
+                    indexed_at=datetime.now(timezone.utc).isoformat(),
+                )
+            except Exception as exc:  # noqa: BLE001
+                # A single unreadable file (bad extension on a non-video,
+                # truncated download, 0-byte file, ...) must not abort the
+                # rest of the batch or take down an already-succeeded vector
+                # index alongside it; skip it and keep going.
+                failed += 1
+                print(f"[indexer_extra] skipping {path}: {exc}", file=sys.stderr)
         done += 1
         if progress_cb is not None:
             progress_cb(stage="metadata", done=done, total=total)
+    return {"done": done, "total": total, "failed": failed}
 
 
 if __name__ == "__main__":
@@ -279,4 +296,6 @@ if __name__ == "__main__":
     def _print_progress(stage: str, done: int, total: int) -> None:
         print(f"[{stage}] {done}/{total}")
 
-    run(sys.argv[1], progress_cb=_print_progress)
+    result = run(sys.argv[1], progress_cb=_print_progress)
+    if result["failed"]:
+        print(f"[indexer_extra] {result['failed']} file(s) failed and were skipped", file=sys.stderr)
