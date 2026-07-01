@@ -88,7 +88,8 @@ class _State:
     # stage cycles through "vectors" (sentrysearch index), then "metadata"
     # (webui.indexer_extra.run, ffprobe/phash only, no Qwen model), then
     # "ocr" (webui.indexer_extra.run_ocr, ffmpeg + on-device Apple Vision,
-    # also no Qwen model).
+    # also no Qwen model), then "speech" (webui.indexer_extra.run_speech,
+    # ffmpeg + a resident, on-device Whisper model, also no Qwen model).
     reindex_status: dict = {
         "running": False,
         "stage": "idle",
@@ -668,6 +669,23 @@ def _run_ocr_stage() -> None:
     indexer_extra.run_ocr(FOOTAGE_ROOT, progress_cb=_on_progress)
 
 
+def _run_speech_stage() -> None:
+    """Run the incremental transcript pass and report it in reindex_status.
+
+    Runs after the OCR stage (final stage in the reindex sequence): spoken-
+    word search wants a clip's duration/folder recorded first, though the
+    transcript pass itself only needs ffmpeg (audio extraction) and a
+    resident, on-device Whisper model, so like the metadata and OCR stages
+    it never loads the Qwen model either.
+    """
+    state.reindex_status.update(stage="speech", done=0, total=0, message="speech")
+
+    def _on_progress(stage: str, done: int, total: int) -> None:
+        state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
+
+    indexer_extra.run_speech(FOOTAGE_ROOT, progress_cb=_on_progress)
+
+
 def _run_reindex() -> None:
     with state.reindex_lock:
         state.reindex_status.update(
@@ -689,14 +707,16 @@ def _run_reindex() -> None:
                     )
             proc.wait()
             if proc.returncode == 0:
-                # Metadata/phash and OCR passes run only after the vector
-                # index succeeds; there is little point recording metadata
-                # or on-screen text for a footage set whose scene index did
-                # not finish. Order matters: metadata before ocr, so a clip
-                # OCR reaches first already has its files row instead of
-                # OCR needing to insert one of its own.
+                # Metadata/phash, OCR, and transcript passes run only after
+                # the vector index succeeds; there is little point recording
+                # metadata, on-screen text, or speech for a footage set
+                # whose scene index did not finish. Order matters: metadata
+                # before ocr before speech, so each later pass's clip
+                # already has its files row instead of needing to insert one
+                # of its own.
                 _run_metadata_stage()
                 _run_ocr_stage()
+                _run_speech_stage()
                 state.reindex_status.update(message="done")
             else:
                 state.reindex_status.update(message="error")

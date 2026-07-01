@@ -1,12 +1,13 @@
-"""Incremental metadata, perceptual-hash, and OCR indexing passes.
+"""Incremental metadata, perceptual-hash, OCR, and transcript indexing passes.
 
 Runs after the existing sentrysearch vector index, as its own stage(s), and
 never loads the Qwen model: it only shells out to ffprobe and ffmpeg, plus
-(for OCR) the on-device Apple Vision recognizer via ocrmac. This keeps peak
-memory bounded (the 24GB ceiling is why qwen2b was chosen over the 8B
-model), since these passes can run either standalone or right after the
-resident search server's vector index without stacking a second model on
-top of it.
+(for OCR) the on-device Apple Vision recognizer via ocrmac, plus (for the
+transcript pass) the on-device whisper.cpp binding via pywhispercpp. This
+keeps peak memory bounded (the 24GB ceiling is why qwen2b was chosen over
+the 8B model), since these passes can run either standalone or right after
+the resident search server's vector index without stacking a second model
+on top of it.
 
 For each video not yet recorded in the sidecar, run() probes duration,
 resolution, and capture date with ffprobe, then computes a perceptual hash
@@ -18,11 +19,17 @@ run_ocr() is a separate, later stage: it samples frames at a fixed interval,
 recognizes any on-screen text with Apple Vision (fully on-device, no
 network), and stores non-empty recognized text with its timestamp in the
 sidecar's segments table for on-screen-text search.
+
+run_speech() is the final stage: it extracts each clip's audio to a 16 kHz
+mono WAV and transcribes it with a local, resident Whisper model (fully
+on-device, no network), storing each non-empty transcript segment with its
+start/end time in the same sidecar segments table, for spoken-word search.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -31,6 +38,7 @@ from pathlib import Path
 from shutil import which
 
 from ocrmac import ocrmac
+from pywhispercpp.model import Model
 
 from webui import sidecar
 
@@ -48,6 +56,18 @@ OCR_FRAME_INTERVAL_SEC = 2.0
 # tiny 9x8 thumbnail would be legible at (OCR needs enough pixels to read
 # text, unlike the dHash comparison, which only needs relative brightness).
 _OCR_FRAME_WIDTH = 640
+
+# Default local Whisper model for the transcript pass, overridable via
+# BROLL_WHISPER_MODEL. "base" is multilingual (not "base.en"), since footage
+# language is not guaranteed to be English; pywhispercpp downloads it once
+# on first use and caches it locally afterward.
+_DEFAULT_WHISPER_MODEL = "base"
+
+# Whisper.cpp reports segment timing in centiseconds (hundredths of a
+# second), not seconds; every t0/t1 read from a Segment must be divided by
+# this before being stored in the sidecar (which stores start/end in
+# seconds, matching the OCR pass's timestamps).
+_CENTISECONDS_PER_SECOND = 100.0
 
 # dHash parameters: downscale to (HASH_SIZE + 1) x HASH_SIZE grayscale, then
 # compare each pixel to its right neighbor. 8x8 (64 bits, 16 hex chars) is a
@@ -456,6 +476,136 @@ def run_ocr(root: str | Path, progress_cb=None) -> dict:
     return {"done": done, "total": total, "failed": failed}
 
 
+def _whisper_model_name() -> str:
+    """Return the configured Whisper model name, honoring BROLL_WHISPER_MODEL.
+
+    Read live (not cached at import time), matching sidecar.data_dir()'s
+    pattern, so tests can set the env var via monkeypatch without needing to
+    reload this module. Defaults to "base" (multilingual), since footage
+    language is not guaranteed to be English.
+    """
+    return os.environ.get("BROLL_WHISPER_MODEL", _DEFAULT_WHISPER_MODEL)
+
+
+def _extract_audio_wav(path: Path, out_path: Path) -> bool:
+    """Extract *path*'s audio to a 16 kHz mono WAV at *out_path*.
+
+    Returns whether the extraction produced a non-empty file. A clip with no
+    audio stream at all makes ffmpeg either error out or emit a 0-byte file
+    depending on the container; both are treated as "no usable audio" here
+    rather than distinguished, since run_speech's caller treats them
+    identically (no segments, but still mark_speech_done, and continue).
+    """
+    subprocess.run(
+        [
+            _ffmpeg_bin(),
+            "-y",
+            "-i",
+            str(path),
+            "-vn",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            str(out_path),
+        ],
+        capture_output=True,
+    )
+    return out_path.exists() and out_path.stat().st_size > 0
+
+
+def _transcribe_file(model, path: Path, resolved: str) -> None:
+    """Extract *path*'s audio and store any transcribed segments via
+    sidecar.add_segment, converting Whisper's centisecond t0/t1 to seconds.
+
+    A clip with no usable audio (see _extract_audio_wav) simply stores no
+    segments rather than raising, the same "no speech" outcome as a clip
+    whose audio contains no intelligible words; this function returning
+    normally either way is what lets run_speech's caller mark_speech_done
+    unconditionally afterward. The temp WAV is always removed (try/finally),
+    even if transcription raises, so a failed clip does not leak disk usage
+    across a long batch run.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        wav_path = Path(tmp) / "audio.wav"
+        try:
+            if not _extract_audio_wav(path, wav_path):
+                return
+            segments = model.transcribe(str(wav_path))
+            for seg in segments:
+                text = seg.text.strip()
+                if not text:
+                    continue
+                start = seg.t0 / _CENTISECONDS_PER_SECOND
+                end = seg.t1 / _CENTISECONDS_PER_SECOND
+                sidecar.add_segment(resolved, start=start, end=end, source="speech", text=text)
+        finally:
+            wav_path.unlink(missing_ok=True)
+
+
+def run_speech(root: str | Path, progress_cb=None) -> dict:
+    """Walk *root* and record transcript segments (with timestamps) for
+    files not yet marked speech_done in the sidecar.
+
+    Mirrors run_ocr()'s shape and resilience, as the final stage: skips any
+    file already speech_done (incremental, so a full library can be re-run
+    after every reindex without re-transcribing footage that has not
+    changed), transcribes each remaining clip's audio with a local, resident
+    Whisper model, and stores each non-empty segment via
+    sidecar.add_segment. A file with no intelligible speech (silence, music,
+    or no audio stream at all) is still marked speech_done, so it is not
+    retried every run; only a file that raises during audio extraction or
+    transcription is left unmarked; per-file failure isolation guarantees.
+    *progress_cb*, if given, is called with stage="speech", done, total on
+    every file processed (including skips and failures).
+
+    The Whisper model is loaded at most ONCE per call, lazily on the first
+    file that actually needs transcribing (not eagerly, so a run with
+    nothing new to do never pays the model's load cost), and reused for
+    every remaining clip in the batch; loading it per file would be far too
+    slow. This pass never loads the Qwen model: audio extraction here is
+    ffmpeg only, and transcription is whisper.cpp via pywhispercpp, entirely
+    on-device, no network upload of audio or footage. Runs independently of
+    the metadata and OCR passes (it does not require either to have already
+    recorded a files row for a clip; mark_speech_done() only takes effect on
+    a files row that exists, so a file with no row yet gets a bare one
+    inserted first, never overwriting metadata run() or run_ocr() already
+    recorded). Returns {"done", "total", "failed"}.
+    """
+    root = Path(root).resolve()
+    sidecar.init_db()
+    all_files = _iter_video_files(root)
+    total = len(all_files)
+    done = 0
+    failed = 0
+    model = None
+    for path in all_files:
+        resolved = str(path.resolve())
+        if not sidecar.is_speech_done(resolved):
+            try:
+                if model is None:
+                    model = Model(_whisper_model_name())
+                _transcribe_file(model, path, resolved)
+                if not sidecar.has_file(resolved):
+                    # Bare row so mark_speech_done (an UPDATE) has something
+                    # to set; only when absent, so this never clobbers
+                    # metadata or OCR text run()/run_ocr() already recorded.
+                    sidecar.upsert_file(resolved)
+                sidecar.mark_speech_done(resolved)
+            except Exception as exc:  # noqa: BLE001
+                # Same resilience philosophy as run()/run_ocr(): one
+                # unreadable or untranscribable file must not abort the rest
+                # of the batch. Leaving it unmarked (not calling
+                # mark_speech_done) means a later run retries it instead of
+                # silently losing its transcript forever.
+                failed += 1
+                print(f"[indexer_extra] speech skipping {path}: {exc}", file=sys.stderr)
+        done += 1
+        if progress_cb is not None:
+            progress_cb(stage="speech", done=done, total=total)
+    return {"done": done, "total": total, "failed": failed}
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         print("Usage: python -m webui.indexer_extra <footage_root>")
@@ -472,5 +622,12 @@ if __name__ == "__main__":
     if ocr_result["failed"]:
         print(
             f"[indexer_extra] OCR: {ocr_result['failed']} file(s) failed and were skipped",
+            file=sys.stderr,
+        )
+
+    speech_result = run_speech(sys.argv[1], progress_cb=_print_progress)
+    if speech_result["failed"]:
+        print(
+            f"[indexer_extra] speech: {speech_result['failed']} file(s) failed and were skipped",
             file=sys.stderr,
         )

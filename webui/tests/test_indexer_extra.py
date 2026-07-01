@@ -645,3 +645,485 @@ class TestRunOcrErrorIsolation:
         assert result["total"] == 2
         assert result["done"] == 2
         assert sidecar.search_segments("Fine", source="ocr")
+
+
+# ---------------------------------------------------------------------------
+# Transcript pass (run_speech)
+# ---------------------------------------------------------------------------
+#
+# Whisper is always monkeypatched here via a fake Model class: these tests
+# exercise centisecond-to-second conversion, sidecar wiring, model-reuse,
+# and error isolation, never real pywhispercpp/whisper.cpp inference. Real
+# transcription quality on real footage is smoke-tested separately by the
+# controller, per the task brief.
+
+
+def _segment(t0: float, t1: float, text: str):
+    """Build a fake pywhispercpp Segment: only .t0/.t1 (centiseconds) and
+    .text are read by run_speech, so a tiny namedtuple-like stand-in is
+    enough without depending on the real Segment class's constructor."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(t0=t0, t1=t1, text=text, probability=1.0)
+
+
+class _FakeWhisperModel:
+    """Stands in for pywhispercpp.model.Model. Records every construction
+    (model name) and transcribe() call so tests can assert the model is
+    built at most once per run and reused across every clip in the batch.
+
+    *segments_by_call* maps a 0-based transcribe() call index to the list of
+    fake segments that call should return; any call index beyond the mapping
+    returns []. *instances* (a module-level list) records one entry per
+    constructed model so a test can assert construction count and the model
+    name passed in.
+    """
+
+    instances: list = []
+
+    def __init__(self, model_name: str, *args, **kwargs):
+        self.model_name = model_name
+        self.transcribe_calls: list = []
+        _FakeWhisperModel.instances.append(self)
+
+    def transcribe(self, wav_path, *args, **kwargs):
+        self.transcribe_calls.append(wav_path)
+        call_index = len(self.transcribe_calls) - 1
+        mapping = getattr(self, "segments_by_call", {})
+        return mapping.get(call_index, [])
+
+
+@pytest.fixture(autouse=True)
+def _reset_fake_whisper_instances():
+    """Ensure _FakeWhisperModel.instances starts empty for every test in
+    this module, since it is a class-level list shared across instances."""
+    _FakeWhisperModel.instances = []
+    yield
+    _FakeWhisperModel.instances = []
+
+
+def _install_fake_whisper(monkeypatch, indexer_extra, segments_by_call: dict | None = None):
+    """Monkeypatch indexer_extra.Model with _FakeWhisperModel, pre-seeded to
+    return *segments_by_call* from its first (and typically only, in a
+    single-clip test) transcribe() call. Returns the fake class so a test
+    can inspect .instances after run_speech returns."""
+
+    def _factory(model_name, *args, **kwargs):
+        fake = _FakeWhisperModel(model_name, *args, **kwargs)
+        fake.segments_by_call = segments_by_call or {}
+        return fake
+
+    monkeypatch.setattr(indexer_extra, "Model", _factory)
+    return _FakeWhisperModel
+
+
+class TestRunSpeech:
+    def test_run_speech_stores_segments_with_seconds_converted_from_centiseconds(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        resolved = str(dest.resolve())
+
+        # t0=256 centiseconds -> 2.56s, t1=512 centiseconds -> 5.12s.
+        _install_fake_whisper(
+            monkeypatch, indexer_extra,
+            {0: [_segment(256, 512, "hello there")]},
+        )
+
+        result = indexer_extra.run_speech(str(root))
+
+        segments = sidecar.search_segments("hello", source="speech")
+        assert len(segments) == 1
+        assert segments[0]["file"] == resolved
+        assert segments[0]["text"] == "hello there"
+        assert segments[0]["start"] == pytest.approx(2.56)
+        assert segments[0]["end"] == pytest.approx(5.12)
+        assert sidecar.is_speech_done(resolved) is True
+        assert result["done"] == 1
+        assert result["total"] == 1
+        assert result["failed"] == 0
+
+    def test_run_speech_stores_multiple_segments_from_one_clip(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+
+        _install_fake_whisper(
+            monkeypatch, indexer_extra,
+            {0: [
+                _segment(0, 100, "first line"),
+                _segment(100, 250, "second line"),
+            ]},
+        )
+
+        indexer_extra.run_speech(str(root))
+
+        assert sidecar.counts()["speech"] == 2
+        first = sidecar.search_segments("first", source="speech")[0]
+        assert first["start"] == pytest.approx(0.0)
+        assert first["end"] == pytest.approx(1.0)
+        second = sidecar.search_segments("second", source="speech")[0]
+        assert second["start"] == pytest.approx(1.0)
+        assert second["end"] == pytest.approx(2.5)
+
+    def test_run_speech_skips_empty_text_segments(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        resolved = str(dest.resolve())
+
+        _install_fake_whisper(
+            monkeypatch, indexer_extra,
+            {0: [
+                _segment(0, 100, "   "),
+                _segment(100, 200, ""),
+                _segment(200, 300, "real text"),
+            ]},
+        )
+
+        indexer_extra.run_speech(str(root))
+
+        assert sidecar.counts()["speech"] == 1
+        segments = sidecar.search_segments("real", source="speech")
+        assert len(segments) == 1
+        assert sidecar.is_speech_done(resolved) is True
+
+    def test_run_speech_strips_segment_text(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+
+        _install_fake_whisper(
+            monkeypatch, indexer_extra,
+            {0: [_segment(0, 100, "  padded text  ")]},
+        )
+
+        indexer_extra.run_speech(str(root))
+
+        segments = sidecar.search_segments("padded", source="speech")
+        assert segments[0]["text"] == "padded text"
+
+    def test_run_speech_no_speech_stores_nothing_but_marks_done(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        resolved = str(dest.resolve())
+
+        _install_fake_whisper(monkeypatch, indexer_extra, {0: []})
+
+        result = indexer_extra.run_speech(str(root))
+
+        assert sidecar.counts()["speech"] == 0
+        assert sidecar.is_speech_done(resolved) is True
+        assert result["failed"] == 0
+
+    def test_run_speech_reads_model_name_from_env(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+
+        monkeypatch.setenv("BROLL_WHISPER_MODEL", "small")
+        fake_cls = _install_fake_whisper(monkeypatch, indexer_extra, {0: []})
+
+        indexer_extra.run_speech(str(root))
+
+        assert len(fake_cls.instances) == 1
+        assert fake_cls.instances[0].model_name == "small"
+
+    def test_run_speech_defaults_model_name_to_base(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+
+        monkeypatch.delenv("BROLL_WHISPER_MODEL", raising=False)
+        fake_cls = _install_fake_whisper(monkeypatch, indexer_extra, {0: []})
+
+        indexer_extra.run_speech(str(root))
+
+        assert fake_cls.instances[0].model_name == "base"
+
+    def test_run_speech_loads_model_once_and_reuses_across_multiple_files(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        first = root / sample_clip.name
+        first.write_bytes(sample_clip.read_bytes())
+        second = root / f"second_{sample_clip.name}"
+        second.write_bytes(sample_clip.read_bytes())
+
+        fake_cls = _install_fake_whisper(monkeypatch, indexer_extra, {0: [], 1: []})
+
+        result = indexer_extra.run_speech(str(root))
+
+        assert len(fake_cls.instances) == 1, "Model must be constructed at most once per run"
+        assert result["total"] == 2
+        assert result["done"] == 2
+
+    def test_run_speech_reports_progress_via_callback(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+
+        _install_fake_whisper(monkeypatch, indexer_extra, {0: []})
+
+        events = []
+        indexer_extra.run_speech(str(root), progress_cb=lambda **kw: events.append(kw))
+
+        assert events, "progress_cb should be called at least once"
+        for event in events:
+            assert set(event.keys()) == {"stage", "done", "total"}
+            assert event["stage"] == "speech"
+        assert events[-1]["done"] == 1
+        assert events[-1]["total"] == 1
+
+    def test_run_speech_does_not_import_qwen_embedder(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+
+        _install_fake_whisper(monkeypatch, indexer_extra, {0: []})
+
+        def _boom(*args, **kwargs):
+            raise AssertionError("run_speech must not construct LocalEmbedder")
+
+        monkeypatch.setattr("sentrysearch.local_embedder.LocalEmbedder", _boom)
+
+        indexer_extra.run_speech(str(root))  # must succeed without touching the embedder
+
+
+class TestRunSpeechNoAudio:
+    def test_no_audio_stream_stores_nothing_but_marks_done(
+        self, isolated_data_dir, tmp_path, monkeypatch
+    ):
+        """A clip with no audio stream (e.g. silent screen recording) must
+        not fail the batch: ffmpeg's audio extraction produces no usable
+        WAV, so run_speech treats it the same as a clip with no intelligible
+        speech, storing nothing but still marking it done so it is not
+        retried every run."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+
+        ffmpeg = _ffmpeg_exe()
+        if not ffmpeg:
+            pytest.skip("ffmpeg not available")
+
+        # Generate a genuinely video-only clip (no -f lavfi audio input), so
+        # ffmpeg's -vn audio extraction produces an empty/unusable WAV.
+        silent = root / "silent.mp4"
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=red:s=320x240:d=1",
+                "-frames:v", "25", str(silent),
+            ],
+            capture_output=True,
+            check=True,
+        )
+        resolved = str(silent.resolve())
+
+        # transcribe must never be reached for a clip with no audio: if
+        # run_speech's ffmpeg extraction step is broken and it accidentally
+        # feeds a bogus/empty path to Whisper anyway, this fake would return
+        # segments and the "stores nothing" assertion below would catch it.
+        _install_fake_whisper(monkeypatch, indexer_extra, {})
+
+        result = indexer_extra.run_speech(str(root))
+
+        assert sidecar.counts()["speech"] == 0
+        assert sidecar.is_speech_done(resolved) is True
+        assert result["failed"] == 0
+        assert result["done"] == 1
+        assert result["total"] == 1
+
+
+class TestRunSpeechIncremental:
+    def test_run_speech_skips_files_already_marked_speech_done(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        resolved = str(dest.resolve())
+
+        fake_cls = _install_fake_whisper(
+            monkeypatch, indexer_extra, {0: [_segment(0, 100, "first pass")]}
+        )
+
+        indexer_extra.run_speech(str(root))
+        assert len(fake_cls.instances) == 1
+        first_pass_transcribe_calls = len(fake_cls.instances[0].transcribe_calls)
+        assert first_pass_transcribe_calls == 1
+
+        indexer_extra.run_speech(str(root))
+        # A second run must not construct a new model or call transcribe
+        # again for a file already marked speech_done.
+        assert len(fake_cls.instances) == 1
+        assert len(fake_cls.instances[0].transcribe_calls) == first_pass_transcribe_calls
+        assert sidecar.counts()["speech"] == 1  # not duplicated either
+
+    def test_run_speech_skips_file_already_marked_done_by_someone_else(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        """A file already flagged speech_done (e.g. from a prior process) is
+        skipped even though this is the first call to run_speech in-process."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        resolved = str(dest.resolve())
+
+        sidecar.upsert_file(resolved, duration=1.0)
+        sidecar.mark_speech_done(resolved)
+
+        fake_cls = _install_fake_whisper(
+            monkeypatch, indexer_extra, {0: [_segment(0, 100, "should not run")]}
+        )
+
+        indexer_extra.run_speech(str(root))
+
+        assert fake_cls.instances == []
+        assert sidecar.counts()["speech"] == 0
+
+    def test_empty_run_does_not_construct_the_model(
+        self, isolated_data_dir, tmp_path, monkeypatch
+    ):
+        """run_speech on a root with no new files must not construct the
+        Whisper model at all, since loading it would be wasted work (and,
+        for a real Model, real disk/memory cost) for an empty batch."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+
+        fake_cls = _install_fake_whisper(monkeypatch, indexer_extra, {})
+
+        result = indexer_extra.run_speech(str(root))
+
+        assert fake_cls.instances == []
+        assert result["done"] == 0
+        assert result["total"] == 0
+
+
+class TestRunSpeechErrorIsolation:
+    def test_transcription_error_on_one_file_does_not_abort_the_batch(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        """A file whose transcription raises (e.g. a whisper.cpp hiccup, or
+        a corrupt audio extract) must be isolated the same way the OCR
+        pass's recognition-error isolation works: the failing file is
+        skipped (not marked speech_done, so a later run can retry it), the
+        other file in the batch still completes normally, and the batch as
+        a whole does not raise."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+
+        first = root / sample_clip.name
+        first.write_bytes(sample_clip.read_bytes())
+        second = root / f"second_{sample_clip.name}"
+        second.write_bytes(sample_clip.read_bytes())
+        resolved = {str(first.resolve()), str(second.resolve())}
+
+        class _FailsOnceModel(_FakeWhisperModel):
+            tripped = False
+
+            def transcribe(self, wav_path, *args, **kwargs):
+                if not _FailsOnceModel.tripped:
+                    _FailsOnceModel.tripped = True
+                    raise RuntimeError("whisper.cpp transcription failed")
+                return [_segment(0, 100, "fine")]
+
+        def _factory(model_name, *args, **kwargs):
+            return _FailsOnceModel(model_name, *args, **kwargs)
+
+        monkeypatch.setattr(indexer_extra, "Model", _factory)
+
+        result = indexer_extra.run_speech(str(root))
+
+        done_files = {p for p in resolved if sidecar.is_speech_done(p)}
+        assert len(done_files) == 1, "exactly one of the two files should complete"
+        assert result["failed"] == 1
+        assert result["total"] == 2
+        assert result["done"] == 2
+        assert sidecar.search_segments("fine", source="speech")
+
+    def test_invalid_video_file_is_treated_as_no_audio_not_a_failure(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        """A non-video file with a video extension makes ffmpeg's audio
+        extraction fail to produce a WAV, the same outward result as a
+        genuinely video-only clip with no audio track. Per spec, both
+        collapse into the same "no usable audio" continue path (store no
+        segments, still mark_speech_done): ffmpeg cannot distinguish
+        "corrupt file" from "no audio stream" from its exit code alone, so
+        this must not be counted as a batch failure, unlike run_ocr's
+        analogous test (there, invalid input fails an earlier ffprobe
+        duration lookup that run_speech never performs)."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+
+        valid = root / sample_clip.name
+        valid.write_bytes(sample_clip.read_bytes())
+        resolved_valid = str(valid.resolve())
+
+        broken = root / "broken.mp4"
+        broken.write_text("this is not a video file")
+        resolved_broken = str(broken.resolve())
+
+        _install_fake_whisper(
+            monkeypatch, indexer_extra, {0: [_segment(0, 100, "still works")]}
+        )
+
+        result = indexer_extra.run_speech(str(root))
+
+        assert sidecar.is_speech_done(resolved_valid) is True
+        segments = sidecar.search_segments("still", source="speech")
+        assert len(segments) == 1
+
+        assert sidecar.is_speech_done(resolved_broken) is True
+        assert sidecar.search_segments("still", source="speech") == segments  # not duplicated
+
+        assert result["failed"] == 0
+        assert result["total"] == 2
+        assert result["done"] == 2
