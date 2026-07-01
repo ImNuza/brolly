@@ -17,7 +17,6 @@ seeded here never touch the real ~/.sentrysearch/broll_data.
 from __future__ import annotations
 
 import importlib
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -2347,7 +2346,6 @@ class TestApiExportFolder:
             "/api/export",
             json={
                 "items": [{"file": str(clip_a), "start": 1.0}, {"file": str(clip_b), "start": None}],
-                "mode": "folder",
                 "name": "my-edit",
             },
         )
@@ -2355,7 +2353,6 @@ class TestApiExportFolder:
         assert resp.status_code == 200
         data = resp.json()
         assert data["ok"] is True
-        assert data["mode"] == "folder"
         assert data["count"] == 2
         dest = Path(data["path"])
         assert dest == export_root / "my-edit"
@@ -2366,14 +2363,15 @@ class TestApiExportFolder:
     def test_entries_resolve_to_the_original_source_files(
         self, app_module, footage_root, export_root, client
     ):
-        """Folder export links to (does not copy) the source files: each
-        entry, once resolved, must point back at the real clip on disk."""
+        """Folder export links to (does not copy) the source files by
+        default: each entry, once resolved, must point back at the real
+        clip on disk."""
         clip = footage_root / "clip.mp4"
         clip.write_bytes(b"fake video bytes")
 
         resp = client.post(
             "/api/export",
-            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder", "name": "out"},
+            json={"items": [{"file": str(clip), "start": 0.0}], "name": "out"},
         )
 
         assert resp.status_code == 200
@@ -2384,7 +2382,7 @@ class TestApiExportFolder:
         # reported as a link rather than an independent regular file.
         assert linked.is_symlink()
 
-    def test_response_reports_path_and_count(
+    def test_response_reports_path_count_and_copied(
         self, app_module, footage_root, export_root, client
     ):
         clip = footage_root / "clip.mp4"
@@ -2392,12 +2390,13 @@ class TestApiExportFolder:
 
         resp = client.post(
             "/api/export",
-            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder", "name": "out"},
+            json={"items": [{"file": str(clip), "start": 0.0}], "name": "out"},
         )
 
         data = resp.json()
-        assert set(data.keys()) == {"ok", "mode", "path", "count"}
+        assert set(data.keys()) == {"ok", "path", "count", "copied"}
         assert data["count"] == 1
+        assert data["copied"] is False
 
     def test_export_root_is_created_if_missing(
         self, app_module, footage_root, export_root, client
@@ -2408,7 +2407,7 @@ class TestApiExportFolder:
 
         resp = client.post(
             "/api/export",
-            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder", "name": "out"},
+            json={"items": [{"file": str(clip), "start": 0.0}], "name": "out"},
         )
 
         assert resp.status_code == 200
@@ -2422,7 +2421,7 @@ class TestApiExportFolder:
 
         resp = client.post(
             "/api/export",
-            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder"},
+            json={"items": [{"file": str(clip), "start": 0.0}]},
         )
 
         assert resp.status_code == 200
@@ -2450,7 +2449,6 @@ class TestApiExportFolder:
             "/api/export",
             json={
                 "items": [{"file": str(clip_a), "start": 0.0}, {"file": str(clip_b), "start": 0.0}],
-                "mode": "folder",
                 "name": "collision",
             },
         )
@@ -2472,15 +2470,15 @@ class TestApiExportFolder:
 
         client.post(
             "/api/export",
-            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder", "name": "out"},
+            json={"items": [{"file": str(clip), "start": 0.0}], "name": "out"},
         )
 
         assert clip.exists()
         assert clip.read_bytes() == b"original bytes"
 
 
-class TestApiExportFcpxml:
-    def test_writes_an_fcpxml_file_under_the_export_root(
+class TestApiExportCopyMode:
+    def test_copy_true_writes_real_files_not_symlinks(
         self, app_module, footage_root, export_root, client
     ):
         clip = footage_root / "clip.mp4"
@@ -2488,20 +2486,49 @@ class TestApiExportFcpxml:
 
         resp = client.post(
             "/api/export",
-            json={"items": [{"file": str(clip), "start": 5.0}], "mode": "fcpxml", "name": "edit-list"},
+            json={"items": [{"file": str(clip), "start": 0.0}], "name": "out", "copy": True},
         )
 
         assert resp.status_code == 200
-        data = resp.json()
-        assert data["ok"] is True
-        assert data["mode"] == "fcpxml"
-        assert data["count"] == 1
-        out = Path(data["path"])
-        assert out.exists()
-        assert out.suffix == ".fcpxml"
-        assert out.parent == export_root / "edit-list"
+        dest = Path(resp.json()["path"])
+        copied = dest / "clip.mp4"
+        assert copied.exists()
+        assert not copied.is_symlink()
 
-    def test_fcpxml_is_well_formed_xml(
+    def test_copy_true_bytes_match_the_source(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"exact source bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 0.0}], "name": "out", "copy": True},
+        )
+
+        dest = Path(resp.json()["path"])
+        copied = dest / "clip.mp4"
+        assert copied.read_bytes() == b"exact source bytes"
+
+    def test_copy_true_survives_source_removal(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"portable bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 0.0}], "name": "out", "copy": True},
+        )
+
+        dest = Path(resp.json()["path"])
+        copied = dest / "clip.mp4"
+        clip.unlink()
+
+        assert copied.exists()
+        assert copied.read_bytes() == b"portable bytes"
+
+    def test_copy_true_response_reports_copied_true(
         self, app_module, footage_root, export_root, client
     ):
         clip = footage_root / "clip.mp4"
@@ -2509,83 +2536,70 @@ class TestApiExportFcpxml:
 
         resp = client.post(
             "/api/export",
-            json={"items": [{"file": str(clip), "start": 2.5}], "mode": "fcpxml", "name": "edit-list"},
+            json={"items": [{"file": str(clip), "start": 0.0}], "name": "out", "copy": True},
         )
 
-        out = Path(resp.json()["path"])
-        # Must parse without error: a light structural assertion, since this
-        # is best-effort and not validated against a real NLE here.
-        ET.parse(out)
+        assert resp.json()["copied"] is True
 
-    def test_fcpxml_references_each_selected_clip_by_path(
+    def test_copy_false_still_writes_symlinks(
         self, app_module, footage_root, export_root, client
     ):
-        clip_a = footage_root / "a.mp4"
-        clip_a.write_bytes(b"fake video bytes a")
-        clip_b = footage_root / "b.mp4"
-        clip_b.write_bytes(b"fake video bytes b")
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 0.0}], "name": "out", "copy": False},
+        )
+
+        dest = Path(resp.json()["path"])
+        linked = dest / "clip.mp4"
+        assert linked.is_symlink()
+        assert resp.json()["copied"] is False
+
+    def test_copy_defaults_to_false_when_omitted(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 0.0}], "name": "out"},
+        )
+
+        dest = Path(resp.json()["path"])
+        linked = dest / "clip.mp4"
+        assert linked.is_symlink()
+        assert resp.json()["copied"] is False
+
+    def test_copy_true_disambiguates_same_basename_collisions(
+        self, app_module, footage_root, export_root, client
+    ):
+        folder_a = footage_root / "shoot-a"
+        folder_a.mkdir()
+        folder_b = footage_root / "shoot-b"
+        folder_b.mkdir()
+        clip_a = folder_a / "clip.mp4"
+        clip_a.write_bytes(b"from shoot a")
+        clip_b = folder_b / "clip.mp4"
+        clip_b.write_bytes(b"from shoot b")
 
         resp = client.post(
             "/api/export",
             json={
-                "items": [{"file": str(clip_a), "start": 0.0}, {"file": str(clip_b), "start": 3.0}],
-                "mode": "fcpxml",
-                "name": "edit-list",
+                "items": [{"file": str(clip_a), "start": 0.0}, {"file": str(clip_b), "start": 0.0}],
+                "name": "collision",
+                "copy": True,
             },
         )
 
-        out = Path(resp.json()["path"])
-        text = out.read_text()
-        assert str(clip_a) in text or clip_a.name in text
-        assert str(clip_b) in text or clip_b.name in text
-
-    def test_fcpxml_carries_the_start_in_point_where_given(
-        self, app_module, footage_root, export_root, client
-    ):
-        clip = footage_root / "clip.mp4"
-        clip.write_bytes(b"fake video bytes")
-
-        resp = client.post(
-            "/api/export",
-            json={"items": [{"file": str(clip), "start": 12.5}], "mode": "fcpxml", "name": "edit-list"},
-        )
-
-        out = Path(resp.json()["path"])
-        tree = ET.parse(out)
-        # The in-point must show up somewhere in the document as a rational
-        # FCPXML time value derived from start=12.5s; exact element shape is
-        # an implementation detail, so just confirm the number surfaces.
-        text = ET.tostring(tree.getroot(), encoding="unicode")
-        assert "12.5" in text or "25/2" in text or "125/10" in text or "375/30" in text
-
-    def test_fcpxml_omitted_start_defaults_without_erroring(
-        self, app_module, footage_root, export_root, client
-    ):
-        clip = footage_root / "clip.mp4"
-        clip.write_bytes(b"fake video bytes")
-
-        resp = client.post(
-            "/api/export",
-            json={"items": [{"file": str(clip), "start": None}], "mode": "fcpxml", "name": "edit-list"},
-        )
-
         assert resp.status_code == 200
-        ET.parse(Path(resp.json()["path"]))
-
-    def test_fcpxml_mode_does_not_create_symlinks(
-        self, app_module, footage_root, export_root, client
-    ):
-        clip = footage_root / "clip.mp4"
-        clip.write_bytes(b"fake video bytes")
-
-        resp = client.post(
-            "/api/export",
-            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "fcpxml", "name": "edit-list"},
-        )
-
-        dest = Path(resp.json()["path"]).parent
-        symlinks = [p for p in dest.iterdir() if p.is_symlink()]
-        assert symlinks == []
+        dest = Path(resp.json()["path"])
+        entries = list(dest.iterdir())
+        assert len(entries) == 2
+        contents = {p.read_bytes() for p in entries}
+        assert contents == {b"from shoot a", b"from shoot b"}
 
 
 class TestApiExportEmptySelection:
@@ -2593,22 +2607,22 @@ class TestApiExportEmptySelection:
         self, app_module, export_root, client
     ):
         resp = client.post(
-            "/api/export", json={"items": [], "mode": "folder", "name": "out"},
+            "/api/export", json={"items": [], "name": "out"},
         )
 
         assert resp.status_code == 400
         assert "select" in resp.json()["detail"].lower()
 
     def test_empty_selection_writes_nothing(self, app_module, export_root, client):
-        client.post("/api/export", json={"items": [], "mode": "folder", "name": "out"})
+        client.post("/api/export", json={"items": [], "name": "out"})
 
         assert not export_root.exists() or not any(export_root.iterdir())
 
-    def test_empty_selection_returns_400_for_fcpxml_mode_too(
+    def test_empty_selection_returns_400_in_copy_mode_too(
         self, app_module, export_root, client
     ):
         resp = client.post(
-            "/api/export", json={"items": [], "mode": "fcpxml", "name": "out"},
+            "/api/export", json={"items": [], "name": "out", "copy": True},
         )
 
         assert resp.status_code == 400
@@ -2623,7 +2637,7 @@ class TestApiExportNameSanitization:
 
         resp = client.post(
             "/api/export",
-            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder", "name": "../etc"},
+            json={"items": [{"file": str(clip), "start": 0.0}], "name": "../etc"},
         )
 
         assert resp.status_code == 200
@@ -2640,7 +2654,7 @@ class TestApiExportNameSanitization:
 
         resp = client.post(
             "/api/export",
-            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder", "name": "/etc/passwd"},
+            json={"items": [{"file": str(clip), "start": 0.0}], "name": "/etc/passwd"},
         )
 
         assert resp.status_code == 200
@@ -2655,7 +2669,7 @@ class TestApiExportNameSanitization:
 
         resp = client.post(
             "/api/export",
-            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder", "name": "a/b/c"},
+            json={"items": [{"file": str(clip), "start": 0.0}], "name": "a/b/c"},
         )
 
         assert resp.status_code == 200
@@ -2682,7 +2696,7 @@ class TestApiExportNameSanitization:
 
         resp = client.post(
             "/api/export",
-            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder", "name": "link"},
+            json={"items": [{"file": str(clip), "start": 0.0}], "name": "link"},
         )
 
         assert resp.status_code == 400
@@ -2699,7 +2713,6 @@ class TestApiExportNameSanitization:
             "/api/export",
             json={
                 "items": [{"file": str(clip), "start": 0.0}],
-                "mode": "folder",
                 "name": "../../../../etc",
             },
         )
@@ -2721,7 +2734,7 @@ class TestApiExportNameSanitization:
 
         resp = client.post(
             "/api/export",
-            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder", "name": ".."},
+            json={"items": [{"file": str(clip), "start": 0.0}], "name": ".."},
         )
 
         assert resp.status_code == 200
@@ -2737,7 +2750,7 @@ class TestApiExportNameSanitization:
 
         resp = client.post(
             "/api/export",
-            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder", "name": "."},
+            json={"items": [{"file": str(clip), "start": 0.0}], "name": "."},
         )
 
         assert resp.status_code == 200
@@ -2751,7 +2764,7 @@ class TestApiExportOutsideFootageRoot:
     ):
         resp = client.post(
             "/api/export",
-            json={"items": [{"file": "/etc/passwd", "start": 0.0}], "mode": "folder", "name": "out"},
+            json={"items": [{"file": "/etc/passwd", "start": 0.0}], "name": "out"},
         )
 
         assert resp.status_code == 403
@@ -2772,7 +2785,6 @@ class TestApiExportOutsideFootageRoot:
                     {"file": str(clip), "start": 0.0},
                     {"file": "/etc/passwd", "start": 0.0},
                 ],
-                "mode": "folder",
                 "name": "out",
             },
         )
@@ -2787,22 +2799,7 @@ class TestApiExportOutsideFootageRoot:
 
         resp = client.post(
             "/api/export",
-            json={"items": [{"file": str(missing), "start": 0.0}], "mode": "folder", "name": "out"},
+            json={"items": [{"file": str(missing), "start": 0.0}], "name": "out"},
         )
 
         assert resp.status_code == 404
-
-
-class TestApiExportInvalidMode:
-    def test_unsupported_mode_is_rejected(
-        self, app_module, footage_root, export_root, client
-    ):
-        clip = footage_root / "clip.mp4"
-        clip.write_bytes(b"fake video bytes")
-
-        resp = client.post(
-            "/api/export",
-            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "premiere-xml", "name": "out"},
-        )
-
-        assert resp.status_code == 422

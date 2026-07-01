@@ -91,18 +91,22 @@ named collection (for a project or a theme). Collections and favorites are saved
 on your Mac and are still there next time you open the app. Open a collection
 from the sidebar to see its clips with the same preview and reveal actions.
 
-## Sending clips to your editor
+## Sending clips to CapCut
 
-Select several results and export them:
+Select several results, turn on **Select**, and export them: the app gathers the
+selected clips into a folder. Import that folder into CapCut to bring the clips
+into your project.
 
-- **As a folder**: the app gathers the selected clips into a folder (as aliases,
-  so nothing is copied or duplicated).
-- **As an import list**: the app writes an FCPXML file your editor can import,
-  with each clip's in-point.
+Before exporting, choose how the folder should hold the clips:
+
+- **Aliases (default)**: lightweight links to the original files. Nothing is
+  copied or duplicated, so exporting is instant even for a large selection, but
+  the footage folder must stay connected and in place for CapCut to read them.
+- **Copies**: check "Copy files (portable)" to write real, independent copies
+  instead. The exported folder is then self-contained and can be moved, zipped,
+  or handed off, at the cost of using more disk space and taking longer to write.
 
 Exports go to `~/broll-exports` by default (change it with `BROLL_EXPORT_DIR`).
-Import lists are best-effort: open one in DaVinci or Premiere to confirm it comes
-in the way you expect before relying on it.
 
 ## Good to know
 

@@ -374,9 +374,10 @@
   .card.selected .select-check { background: var(--accent); border-color: transparent; color: #1a0d05; }
   .card.selected { outline: 2px solid var(--accent); outline-offset: -1px; }
 
-  /* Export tray: fixed bottom bar, shows the current selection and the two
-     export actions. Hidden entirely outside select mode or when nothing is
-     selected, mirroring the modal's .open convention. */
+  /* Export tray: fixed bottom bar, shows the current selection, the aliases-
+     vs-copies choice, and the export action. Hidden entirely outside select
+     mode or when nothing is selected, mirroring the modal's .open
+     convention. */
   .export-tray {
     position: fixed; left: 50%; bottom: 24px; z-index: 45;
     transform: translateX(-50%) translateY(120%);
@@ -391,12 +392,19 @@
     font-family: var(--mono); font-size: 12.5px; color: var(--muted); white-space: nowrap;
   }
   .export-tray .et-count b { color: var(--text); font-weight: 500; }
-  .export-tray input {
+  .export-tray input[type="text"] {
     font-family: var(--sans); font-size: 13.5px; color: var(--text);
     background: var(--bg-3); border: 1px solid var(--line-2); border-radius: 8px;
     padding: 9px 12px; outline: none; width: 160px; transition: border-color 0.2s ease;
   }
-  .export-tray input:focus { border-color: var(--accent); }
+  .export-tray input[type="text"]:focus { border-color: var(--accent); }
+  .export-tray .et-copy-toggle {
+    display: flex; align-items: center; gap: 7px; cursor: pointer; user-select: none;
+    font-family: var(--sans); font-size: 12.5px; color: var(--muted); white-space: nowrap;
+  }
+  .export-tray .et-copy-toggle input[type="checkbox"] {
+    width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer;
+  }
   .export-tray .et-acts { display: flex; gap: 8px; }
   .export-tray .et-clear {
     width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center;
@@ -750,10 +758,13 @@
 
   <div class="export-tray" id="exportTray">
     <div class="et-count" id="etCount"><b>0</b> selected</div>
-    <input id="etName" type="text" placeholder="export name..." autocomplete="off" />
+    <input id="etName" type="text" placeholder="export name..." autocomplete="off" title="Name of the destination folder" />
+    <label class="et-copy-toggle" title="Copy files so the folder is portable, instead of linking to them in place">
+      <input id="etCopy" type="checkbox" />
+      <span>Copy files (portable)</span>
+    </label>
     <div class="et-acts">
-      <button class="btn" id="etFolder" type="button" title="Gather the selected source files into a folder">Export as folder</button>
-      <button class="btn primary" id="etFcpxml" type="button" title="Write an FCPXML import list DaVinci or Premiere can open">Export as list</button>
+      <button class="btn primary" id="etFolder" type="button" title="Gather the selected clips into a folder to import into CapCut">Export folder</button>
       <button class="et-clear" id="etReveal" type="button" title="Reveal the last export in Finder" style="display:none;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></button>
     </div>
     <button class="et-clear" id="etClear" type="button" title="Clear selection"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
@@ -1330,11 +1341,12 @@
 
   // ---------------------------------------------------------------------
   // Export to editor: multi-select clips across one or more searches, then
-  // send the selection to /api/export as a symlinked folder (reliable) or a
-  // best-effort FCPXML import list. selectedItems is keyed by file so
-  // re-selecting the same clip from a later search (or from find-similar)
-  // never double-counts it; each entry keeps the card's matched start as the
-  // clip's in-point, same value copy-timecode and the preview seek use.
+  // gather the selection into a folder to import into CapCut, either as
+  // symlinks (lightweight, footage stays in place) or as portable copies.
+  // selectedItems is keyed by file so re-selecting the same clip from a
+  // later search (or from find-similar) never double-counts it; each entry
+  // keeps the card's matched start as the clip's in-point, same value
+  // copy-timecode and the preview seek use.
   // ---------------------------------------------------------------------
 
   function toggleSelectMode() {
@@ -1385,21 +1397,22 @@
   // no-op that prompts the user rather than a request the backend would
   // reject anyway (matching the spec's "prompt the user to select clips
   // first" for a no-selection export trigger).
-  async function triggerExport(mode) {
+  async function triggerExport() {
     if (selectedItems.size === 0) {
       toast("Select clips first, then export.");
       return;
     }
     const name = $("etName").value.trim();
+    const copy = $("etCopy").checked;
     const items = Array.from(selectedItems.values());
     try {
       const r = await fetch("/api/export", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ items, mode, name: name || null }),
+        body: JSON.stringify({ items, name: name || null, copy }),
       });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data.detail || "Export failed");
-      toast((mode === "folder" ? "Folder" : "List") + " exported: " + data.path);
+      toast((data.copied ? "Copied" : "Linked") + " to folder: " + data.path);
       lastExportPath = data.path;
       $("etReveal").style.display = "";
     } catch (e) {
@@ -1672,8 +1685,7 @@
   };
 
   $("selectModeBtn").onclick = toggleSelectMode;
-  $("etFolder").onclick = () => triggerExport("folder");
-  $("etFcpxml").onclick = () => triggerExport("fcpxml");
+  $("etFolder").onclick = () => triggerExport();
   $("etReveal").onclick = revealLastExport;
   $("etClear").onclick = () => {
     selectedItems.clear();

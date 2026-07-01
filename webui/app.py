@@ -11,16 +11,14 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
-import xml.etree.ElementTree as ET
 from contextlib import asynccontextmanager
 from pathlib import Path
 from shutil import which
-from typing import Literal
 from urllib.parse import quote
-from xml.dom import minidom
 
 from fastapi import FastAPI, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
@@ -50,10 +48,10 @@ PREVIEW_DIR = CACHE_DIR / "previews"
 WEB_DIR = Path(__file__).parent / "static"
 FONTS_DIR = WEB_DIR / "fonts"
 
-# Where /api/export writes: a destination subfolder per export (symlinked
-# clips or an FCPXML file), never anywhere else on disk. Read live via
-# os.environ.get like FOOTAGE_ROOT rather than cached, so tests can point it
-# at a tmp dir at module-reload time the same way they do for FOOTAGE_ROOT.
+# Where /api/export writes: a destination subfolder per export (symlinked or
+# copied clips), never anywhere else on disk. Read live via os.environ.get
+# like FOOTAGE_ROOT rather than cached, so tests can point it at a tmp dir at
+# module-reload time the same way they do for FOOTAGE_ROOT.
 EXPORT_ROOT = Path(
     os.environ.get("BROLL_EXPORT_DIR", str(Path.home() / "broll-exports"))
 ).resolve()
@@ -806,9 +804,9 @@ def _safe_reveal_path(file: str) -> Path:
     Reveal-in-Finder is meaningful for two distinct trees: a source clip
     under FOOTAGE_ROOT (the original behavior, still handled the same way as
     _safe_media_path) and an export destination under EXPORT_ROOT (the
-    folder or FCPXML file /api/export just wrote, so the export tray's
-    reveal action has somewhere valid to point). Neither guard is loosened:
-    a path outside both roots is still rejected exactly like before.
+    folder /api/export just wrote, so the export tray's reveal action has
+    somewhere valid to point). Neither guard is loosened: a path outside both
+    roots is still rejected exactly like before.
     """
     p = Path(file).resolve()
     for root in (FOOTAGE_ROOT, EXPORT_ROOT):
@@ -948,14 +946,15 @@ def remove_favorite(body: FavoriteBody) -> dict:
 
 # --- Export to editor -------------------------------------------------------
 #
-# Hands a selection of clips to a video editor: as a folder of symlinks (the
-# reliable path, gathering the real source files without copying gigabytes of
-# 4K video) or as a best-effort FCPXML import list carrying each clip's
-# in-point. Both write only under EXPORT_ROOT, guarded the same way every
-# other write/read boundary in this file is: a client-supplied name is
-# sanitized (_safe_export_name) before it becomes part of a filesystem path,
-# and every client-supplied `file` still goes through _safe_media_path, same
-# as any other endpoint that touches a client path.
+# Hands a selection of clips to a video editor (CapCut) as a folder: either
+# symlinks to the real source files (lightweight, gathers clips without
+# copying gigabytes of 4K video, but footage must stay in place) or portable
+# copies (self-contained, the folder can be moved). Writes only under
+# EXPORT_ROOT, guarded the same way every other write/read boundary in this
+# file is: a client-supplied name is sanitized (_safe_export_name) before it
+# becomes part of a filesystem path, and every client-supplied `file` still
+# goes through _safe_media_path, same as any other endpoint that touches a
+# client path.
 
 
 class ExportItem(BaseModel):
@@ -965,82 +964,8 @@ class ExportItem(BaseModel):
 
 class ExportBody(BaseModel):
     items: list[ExportItem]
-    mode: Literal["folder", "fcpxml"]
     name: str | None = None
-
-
-def _fcpxml_time(seconds: float, fps: int = 30) -> str:
-    """Format *seconds* as an FCPXML rational time value ("N/Ds"), the time
-    representation both DaVinci Resolve and Premiere expect on import.
-
-    A whole-frame count at *fps* keeps the fraction simple and avoids
-    accumulating rounding error across many clips; 30fps is a reasonable
-    fixed assumption here since the actual per-clip frame rate is not
-    plumbed through from ffprobe into the export payload (see design.md's
-    open question on frame-accurate timecode).
-    """
-    frames = round(max(0.0, seconds) * fps)
-    return f"{frames}/{fps}s"
-
-
-def _build_fcpxml(items: list[ExportItem]) -> str:
-    """Build a minimal, valid FCPXML 1.10 document referencing each item's
-    file (as a file:// asset) and its start as the clip's in-point on the
-    timeline.
-
-    Kept deliberately minimal: one asset plus one asset-clip per item, laid
-    out back-to-back on a single sequence. This is the best-effort import
-    list (see design.md Decision 8); FCPXML fidelity varies across NLE
-    versions and this has not been validated against a real DaVinci Resolve
-    or Premiere import, only confirmed to be well-formed, parseable XML.
-    """
-    fcpxml = ET.Element("fcpxml", version="1.10")
-    resources = ET.SubElement(fcpxml, "resources")
-
-    fmt_id = "r0"
-    ET.SubElement(
-        resources, "format", id=fmt_id, name="FFVideoFormat1080p30",
-        frameDuration="1/30s", width="1920", height="1080",
-    )
-
-    project = ET.SubElement(fcpxml, "project", name=DEFAULT_EXPORT_NAME)
-    sequence = ET.SubElement(project, "sequence", format=fmt_id)
-    spine = ET.SubElement(sequence, "spine")
-
-    offset_seconds = 0.0
-    for i, item in enumerate(items):
-        p = Path(item.file)
-        asset_id = f"asset{i}"
-        asset = ET.SubElement(
-            resources, "asset", id=asset_id, name=p.name, src=p.resolve().as_uri(),
-        )
-        ET.SubElement(asset, "media-rep", kind="original-media", src=p.resolve().as_uri())
-
-        # A duration is required by the format even though export does not
-        # know the clip's true out-point; a fixed 10s placeholder keeps every
-        # clip visible and non-zero-length on the timeline without needing
-        # ffprobe here, matching the "keep the structure minimal" guidance in
-        # the brief. The editor's own media probe corrects this once the
-        # asset is relinked, since export only hands off references, not
-        # trims (see design.md's "Non-Goals").
-        clip_duration = 10.0
-        start = item.start if item.start is not None else 0.0
-        ET.SubElement(
-            spine, "asset-clip",
-            ref=asset_id, name=p.name,
-            offset=_fcpxml_time(offset_seconds),
-            start=_fcpxml_time(start),
-            duration=_fcpxml_time(clip_duration),
-        )
-        offset_seconds += clip_duration
-
-    rough = ET.tostring(fcpxml, encoding="unicode")
-    pretty = minidom.parseString(rough).toprettyxml(indent="  ")
-    doctype = '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n\n'
-    # minidom's toprettyxml already emits its own XML declaration; drop it
-    # and use the FCPXML-conventional declaration plus DOCTYPE instead.
-    body = pretty.split("?>\n", 1)[1] if pretty.startswith("<?xml") else pretty
-    return doctype + body
+    copy: bool = False
 
 
 @app.post("/api/export")
@@ -1068,20 +993,21 @@ def export(body: ExportBody) -> dict:
         raise HTTPException(status_code=400, detail="Invalid export name")
     dest_dir.mkdir(parents=True, exist_ok=True)
 
-    if body.mode == "folder":
-        for p in safe_paths:
-            link_path = _unique_export_path(dest_dir, p.name)
+    for p in safe_paths:
+        entry_path = _unique_export_path(dest_dir, p.name)
+        if body.copy:
+            # A real copy: self-contained and portable, so the exported
+            # folder can be moved or handed off without keeping the source
+            # footage connected. shutil.copy2 preserves metadata (mtime etc.)
+            # like a Finder copy would.
+            shutil.copy2(p, entry_path)
+        else:
             # A symlink, not a copy: avoids duplicating gigabytes of 4K
-            # source video on every export. macOS Finder, DaVinci, and
-            # Premiere all follow symlinks transparently when importing.
-            link_path.symlink_to(p)
-        return {"ok": True, "mode": "folder", "path": str(dest_dir), "count": len(safe_paths)}
-
-    # mode == "fcpxml"
-    fcpxml_text = _build_fcpxml(body.items)
-    out_path = _unique_export_path(dest_dir, f"{dest_name}.fcpxml")
-    out_path.write_text(fcpxml_text)
-    return {"ok": True, "mode": "fcpxml", "path": str(out_path), "count": len(body.items)}
+            # source video on every export. macOS Finder and CapCut both
+            # follow symlinks transparently when importing, but the source
+            # footage must stay connected and in place.
+            entry_path.symlink_to(p)
+    return {"ok": True, "path": str(dest_dir), "count": len(safe_paths), "copied": body.copy}
 
 
 @app.get("/api/status")
