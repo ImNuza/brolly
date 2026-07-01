@@ -45,6 +45,8 @@ webui = [
     "uvicorn>=0.30",
     "pytest>=7.0",
     "python-multipart>=0.0.9",
+    "ocrmac",
+    "pywhispercpp",
 ]
 
 [project.scripts]
