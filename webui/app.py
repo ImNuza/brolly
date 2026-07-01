@@ -44,6 +44,13 @@ THUMB_DIR = CACHE_DIR / "thumbs"
 PREVIEW_DIR = CACHE_DIR / "previews"
 WEB_DIR = Path(__file__).parent / "static"
 
+# /api/search over-fetches from the store when a folder scope or filter is
+# active, since post-filtering can only drop candidates, never add them.
+# Without over-fetching, a narrow filter could return fewer than n results
+# even though enough matching clips exist further down the candidate list.
+OVERFETCH = 5
+MAX_CANDIDATES = 200
+
 
 def _ffmpeg_bin() -> str:
     """Prefer a system ffmpeg, fall back to the bundled imageio-ffmpeg."""
@@ -124,6 +131,81 @@ def _cache_key(*parts) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:20]
 
 
+def _folder_in_scope(clip_folder: str | None, folder: str) -> bool:
+    """Return whether *clip_folder* (a sidecar folder value) is under *folder*.
+
+    A clip is in scope when its folder equals *folder* exactly, or is nested
+    beneath it. Nesting is checked with a "folder + /" prefix, not a bare
+    startswith, so a scope of "shoot-a" does not also match a sibling folder
+    named "shoot-ab".
+    """
+    if clip_folder is None:
+        return False
+    return clip_folder == folder or clip_folder.startswith(folder + "/")
+
+
+def _date_in_range(captured_at: str | None, after: str | None, before: str | None) -> bool:
+    """Return whether the date portion of *captured_at* falls within
+    [*after*, *before*] (both bounds inclusive, either may be None).
+
+    captured_at may be a bare date ("2026-01-05") or a full ISO datetime
+    ("2026-01-15T10:00:00"); only the date portion is compared. A missing
+    captured_at fails the check, since the caller only reaches here when a
+    date filter is active and there is no date to compare against.
+    """
+    if not captured_at:
+        return False
+    captured_date = captured_at[:10]
+    if after and captured_date < after[:10]:
+        return False
+    if before and captured_date > before[:10]:
+        return False
+    return True
+
+
+def _hit_passes_filters(
+    source_file: str,
+    *,
+    folder: str | None,
+    min_dur: float | None,
+    max_dur: float | None,
+    after: str | None,
+    before: str | None,
+    min_res: int | None,
+) -> bool:
+    """Return whether the clip at *source_file* satisfies every active
+    folder/duration/date/resolution constraint.
+
+    Looks up sidecar metadata once per hit and reuses it for every active
+    filter. A clip with no sidecar row is dropped only when a filter that
+    needs metadata is active; with no filters active this function is never
+    called (callers skip straight to keeping the hit), so a plain query
+    still returns clips the M1 metadata pass has not reached yet.
+    """
+    meta = sidecar.get_file(source_file)
+    if meta is None:
+        return False
+
+    if folder and not _folder_in_scope(meta.get("folder"), folder):
+        return False
+
+    duration = meta.get("duration")
+    if min_dur is not None and (duration is None or duration < min_dur):
+        return False
+    if max_dur is not None and (duration is None or duration > max_dur):
+        return False
+
+    if (after or before) and not _date_in_range(meta.get("captured_at"), after, before):
+        return False
+
+    if min_res is not None:
+        height = meta.get("height")
+        if height is None or height < min_res:
+            return False
+
+    return True
+
+
 # --- Routes ---------------------------------------------------------------
 
 
@@ -132,16 +214,47 @@ def index() -> str:
     return (WEB_DIR / "index.html").read_text()
 
 
+@app.get("/api/folders")
+def folders() -> dict:
+    return {"folders": sidecar.list_folders()}
+
+
 @app.get("/api/search")
-def search(q: str, n: int = 24) -> dict:
+def search(
+    q: str,
+    n: int = 24,
+    folder: str | None = None,
+    min_dur: float | None = None,
+    max_dur: float | None = None,
+    after: str | None = None,
+    before: str | None = None,
+    min_res: int | None = None,
+) -> dict:
     q = (q or "").strip()
     if not q:
         return {"query": q, "results": []}
+
+    folder = (folder or "").strip() or None
+    filters_active = bool(
+        folder or min_dur is not None or max_dur is not None
+        or after or before or min_res is not None
+    )
+
     embedding = state.embedder.embed_query(q)
-    hits = state.store.search(embedding, n_results=n)
+    # Over-fetch when filtering, since post-filtering can only drop
+    # candidates: asking the store for just n would under-fill the result
+    # set whenever some of those n candidates fail a filter.
+    n_results = min(n * OVERFETCH, MAX_CANDIDATES) if filters_active else n
+    hits = state.store.search(embedding, n_results=n_results)
+
     results = []
     for h in hits:
         f = h["source_file"]
+        if filters_active and not _hit_passes_filters(
+            f, folder=folder, min_dur=min_dur, max_dur=max_dur,
+            after=after, before=before, min_res=min_res,
+        ):
+            continue
         start = float(h["start_time"])
         end = float(h["end_time"])
         mid = start + max(0.0, end - start) / 2
@@ -157,6 +270,8 @@ def search(q: str, n: int = 24) -> dict:
                 "preview": f"/api/preview?file={quote(f)}",
             }
         )
+        if len(results) >= n:
+            break
     return {"query": q, "results": results}
 
 

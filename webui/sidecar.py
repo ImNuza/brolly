@@ -222,6 +222,22 @@ def has_file(path: str) -> bool:
         con.close()
 
 
+def list_folders() -> list[str]:
+    """Return the distinct non-null folder values in files, sorted.
+
+    Used by GET /api/folders and the folder-scope control, so it only lists
+    folders that actually have at least one indexed clip.
+    """
+    con = connect()
+    try:
+        rows = con.execute(
+            "SELECT DISTINCT folder FROM files WHERE folder IS NOT NULL ORDER BY folder"
+        ).fetchall()
+        return [row["folder"] for row in rows]
+    finally:
+        con.close()
+
+
 # --- Segments (OCR and transcript text) --------------------------------------
 
 

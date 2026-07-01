@@ -154,6 +154,35 @@
   }
   .chip:hover { color: var(--text); border-color: var(--line-2); background: var(--bg-3); transform: translateY(-1px); }
 
+  /* Scope + filters bar */
+  .filters {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+    margin-top: 14px; padding: 14px 16px;
+    background: var(--bg-2); border: 1px solid var(--line); border-radius: 12px;
+  }
+  .filters .grp { display: flex; align-items: center; gap: 7px; }
+  .filters .lbl {
+    font-family: var(--mono); font-size: 11px; color: var(--faint);
+    letter-spacing: 0.08em; text-transform: uppercase;
+  }
+  .filters select, .filters input[type="number"], .filters input[type="date"] {
+    font-family: var(--mono); font-size: 12.5px; color: var(--text);
+    background: var(--bg-3); border: 1px solid var(--line-2); border-radius: 7px;
+    padding: 7px 10px; outline: none; transition: border-color 0.2s ease;
+  }
+  .filters select:focus, .filters input:focus { border-color: var(--accent); }
+  .filters input[type="number"] { width: 74px; }
+  .filters input[type="date"] { width: 138px; }
+  .filters .to { color: var(--faint); font-family: var(--mono); font-size: 11px; }
+  .filters .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 2px; }
+  .clear-filters-btn {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase;
+    color: var(--muted); background: transparent; border: 1px solid var(--line-2);
+    border-radius: 999px; padding: 7px 14px; cursor: pointer; transition: all 0.18s ease;
+    margin-left: auto;
+  }
+  .clear-filters-btn:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+
   /* Results meta line */
   .results-head {
     display: flex; align-items: baseline; justify-content: space-between;
@@ -321,6 +350,40 @@
       </div>
     </div>
 
+    <div class="filters">
+      <div class="grp">
+        <span class="lbl">Folder</span>
+        <select id="fFolder">
+          <option value="">All folders</option>
+        </select>
+      </div>
+      <div class="sep"></div>
+      <div class="grp">
+        <span class="lbl">Length</span>
+        <input id="fMinDur" type="number" min="0" step="1" placeholder="min s" />
+        <span class="to">to</span>
+        <input id="fMaxDur" type="number" min="0" step="1" placeholder="max s" />
+      </div>
+      <div class="sep"></div>
+      <div class="grp">
+        <span class="lbl">Shot</span>
+        <input id="fAfter" type="date" />
+        <span class="to">to</span>
+        <input id="fBefore" type="date" />
+      </div>
+      <div class="sep"></div>
+      <div class="grp">
+        <span class="lbl">Min res</span>
+        <select id="fMinRes">
+          <option value="">Any</option>
+          <option value="720">720p</option>
+          <option value="1080">1080p</option>
+          <option value="2160">2160p</option>
+        </select>
+      </div>
+      <button class="clear-filters-btn" id="clearFilters">Clear filters</button>
+    </div>
+
     <div class="results-head" id="rhead" style="display:none;">
       <div class="q" id="rq"></div>
       <div class="n" id="rn"></div>
@@ -403,10 +466,57 @@
     } catch (e) { $("count").textContent = ""; return false; }
   }
 
+  async function loadFolders() {
+    try {
+      const r = await fetch("/api/folders"); const data = await r.json();
+      const select = $("fFolder");
+      (data.folders || []).forEach((folder) => {
+        const opt = document.createElement("option");
+        opt.value = folder;
+        opt.textContent = folder;
+        select.appendChild(opt);
+      });
+    } catch (e) { /* folder list is a nice-to-have; leave "All folders" only */ }
+  }
+
+  function clearFilters() {
+    $("fFolder").value = "";
+    $("fMinDur").value = "";
+    $("fMaxDur").value = "";
+    $("fAfter").value = "";
+    $("fBefore").value = "";
+    $("fMinRes").value = "";
+    if ($("q").value.trim()) run();
+  }
+
   function skeletons(n) {
     let h = '<div class="grid">';
     for (let i = 0; i < n; i++) h += '<div class="skeleton"><div class="sk-thumb"></div><div class="sk-line" style="width:60%"></div></div>';
     return h + "</div>";
+  }
+
+  // Read the scope + filter controls into a params object shared by run()
+  // and the "clear filters" reset, so both stay in sync with what the
+  // controls actually offer.
+  function scopeAndFilterParams() {
+    const params = {};
+    const folder = $("fFolder").value;
+    if (folder) params.folder = folder;
+    const minDur = $("fMinDur").value;
+    if (minDur !== "") params.min_dur = minDur;
+    const maxDur = $("fMaxDur").value;
+    if (maxDur !== "") params.max_dur = maxDur;
+    const after = $("fAfter").value;
+    if (after) params.after = after;
+    const before = $("fBefore").value;
+    if (before) params.before = before;
+    const minRes = $("fMinRes").value;
+    if (minRes) params.min_res = minRes;
+    return params;
+  }
+
+  function hasActiveFilters(params) {
+    return Object.keys(params).length > 0;
   }
 
   async function run() {
@@ -416,20 +526,24 @@
     $("rq").textContent = "“" + q + "”";
     $("rn").textContent = "searching...";
     stage.innerHTML = skeletons(8);
+    const filterParams = scopeAndFilterParams();
+    const search = new URLSearchParams({ q, n: "24", ...filterParams });
     try {
-      const r = await fetch("/api/search?q=" + encodeURIComponent(q) + "&n=24");
+      const r = await fetch("/api/search?" + search.toString());
       const data = await r.json();
-      render(data.results || []);
+      render(data.results || [], hasActiveFilters(filterParams));
     } catch (e) {
       stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + e + "</p></div>";
       $("rn").textContent = "";
     }
   }
 
-  function render(results) {
+  function render(results, scopedOrFiltered) {
     $("rn").textContent = results.length + (results.length === 1 ? " clip" : " clips");
     if (!results.length) {
-      stage.innerHTML = '<div class="state"><div class="big">No matches</div><p>Try describing the scene differently.</p></div>';
+      stage.innerHTML = scopedOrFiltered
+        ? '<div class="state"><div class="big">No matches in scope</div><p>Nothing matched inside the selected folder and filters. Try widening the folder or clearing a filter.</p></div>'
+        : '<div class="state"><div class="big">No matches</div><p>Try describing the scene differently.</p></div>';
       return;
     }
     const grid = document.createElement("div");
@@ -488,6 +602,10 @@
 
   $("go").onclick = run;
   $("q").addEventListener("keydown", (e) => { if (e.key === "Enter") run(); });
+  $("clearFilters").onclick = clearFilters;
+  ["fFolder", "fMinDur", "fMaxDur", "fAfter", "fBefore", "fMinRes"].forEach((id) => {
+    $(id).addEventListener("change", () => { if ($("q").value.trim()) run(); });
+  });
   $("mclose").onclick = closeViewer;
   $("modal").addEventListener("click", (e) => { if (e.target === $("modal")) closeViewer(); });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeViewer(); });
@@ -502,6 +620,7 @@
   };
 
   refreshStatus();
+  loadFolders();
   $("q").focus();
 </script>
 </body>

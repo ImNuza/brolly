@@ -262,3 +262,34 @@ class TestCollectionsAndFavoritesSchema:
         ).fetchone()
         assert row is not None
         con.close()
+
+
+class TestListFolders:
+    def test_returns_distinct_sorted_folders(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/root.mp4", folder=".")
+        sidecar.upsert_file("/videos/shoot-a/a1.mp4", folder="shoot-a")
+        sidecar.upsert_file("/videos/shoot-a/a2.mp4", folder="shoot-a")
+        sidecar.upsert_file("/videos/shoot-a/day1/a3.mp4", folder="shoot-a/day1")
+        assert sidecar.list_folders() == [".", "shoot-a", "shoot-a/day1"]
+
+    def test_excludes_null_folder(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/unknown.mp4", folder=None)
+        sidecar.upsert_file("/videos/shoot-a/a1.mp4", folder="shoot-a")
+        assert sidecar.list_folders() == ["shoot-a"]
+
+    def test_returns_each_folder_once_regardless_of_clip_count(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/shoot-a/a1.mp4", folder="shoot-a")
+        sidecar.upsert_file("/videos/shoot-a/a2.mp4", folder="shoot-a")
+        sidecar.upsert_file("/videos/shoot-a/a3.mp4", folder="shoot-a")
+        assert sidecar.list_folders() == ["shoot-a"]
+
+    def test_empty_db_returns_empty_list(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        assert sidecar.list_folders() == []
