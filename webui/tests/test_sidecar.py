@@ -317,6 +317,100 @@ class TestSegmentsSearch:
         sidecar.add_segment("/videos/a.mp4", start=0.0, end=2.0, source="ocr", text="hello world")
         assert sidecar.search_segments("nonexistentword") == []
 
+    def test_search_segments_two_word_query_is_and(self, isolated_data_dir):
+        """A two-word query must require both tokens (FTS5 implicit AND),
+        not match a segment containing only one of them."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_segment(
+            "/videos/a.mp4", start=0.0, end=2.0, source="ocr", text="Grand Opening Sale"
+        )
+        sidecar.add_segment(
+            "/videos/b.mp4", start=0.0, end=2.0, source="ocr", text="Grand total due"
+        )
+        hits = sidecar.search_segments("grand opening")
+        assert len(hits) == 1
+        assert hits[0]["file"] == "/videos/a.mp4"
+
+    def test_search_segments_source_filter_composes_with_query(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_segment(
+            "/videos/a.mp4", start=0.0, end=2.0, source="ocr", text="pineapple pizza"
+        )
+        sidecar.add_segment(
+            "/videos/b.mp4", start=0.0, end=2.0, source="speech", text="pineapple smoothie"
+        )
+        sidecar.add_segment(
+            "/videos/c.mp4", start=0.0, end=2.0, source="ocr", text="totally unrelated"
+        )
+        hits = sidecar.search_segments("pineapple", source="ocr")
+        assert len(hits) == 1
+        assert hits[0]["file"] == "/videos/a.mp4"
+        assert hits[0]["source"] == "ocr"
+
+    def test_search_segments_empty_query_returns_empty_without_executing(
+        self, isolated_data_dir
+    ):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_segment("/videos/a.mp4", start=0.0, end=2.0, source="ocr", text="hello world")
+        assert sidecar.search_segments("   ") == []
+
+
+class TestSegmentsUsesFts5:
+    def test_detects_fts5_virtual_table_case_insensitively(self, isolated_data_dir):
+        """Regression for the case bug: the real schema creates the segments
+        table with `CREATE VIRTUAL TABLE segments USING fts5(...)` (uppercase
+        USING), so the detection must not depend on the needle's case
+        matching the source SQL's case after lowering the haystack.
+
+        If this sqlite3 build lacks the FTS5 extension, init_db() falls back
+        to the plain table and this must report False instead; either way,
+        the assertion below reflects the actual table that got created.
+        """
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        con = sidecar.connect()
+        try:
+            row = con.execute(
+                "SELECT sql FROM sqlite_master WHERE type IN ('table', 'virtual table') "
+                "AND name = 'segments'"
+            ).fetchone()
+            actually_fts5 = "using fts5" in (row["sql"] or "").lower()
+            assert sidecar._segments_uses_fts5(con) is actually_fts5
+            # This machine's segments table is confirmed FTS5 (see brief), so
+            # pin the regression down to True rather than only asserting
+            # self-consistency.
+            assert actually_fts5 is True
+        finally:
+            con.close()
+
+
+class TestSegmentsSearchHostileInput:
+    """search_segments must never raise sqlite3.OperationalError on user
+    input that is not valid FTS5 query syntax, once FTS5 MATCH is in use."""
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "C++",
+            "hello@alavana.com",
+            "100%",
+            "(booth",
+            '"',
+            "booth OR",
+        ],
+    )
+    def test_no_crash_on_hostile_input(self, isolated_data_dir, query):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_segment(
+            "/videos/a.mp4", start=0.0, end=2.0, source="ocr", text="Booth 12 grand opening"
+        )
+        hits = sidecar.search_segments(query)
+        assert isinstance(hits, list)
+
 
 class TestConnectTolerance:
     def test_connect_usable_from_multiple_call_sites(self, isolated_data_dir):

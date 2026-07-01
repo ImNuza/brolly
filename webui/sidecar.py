@@ -139,7 +139,7 @@ def _segments_uses_fts5(con: sqlite3.Connection) -> bool:
     if row is None:
         return False
     sql = row["sql"] or row[0]
-    return "USING fts5" in (sql or "").lower()
+    return "using fts5" in (sql or "").lower()
 
 
 def init_db() -> None:
@@ -324,18 +324,52 @@ def add_segment(file: str, *, start: float, end: float, source: str, text: str) 
         con.close()
 
 
+def _fts5_match_query(query: str) -> str:
+    """Turn arbitrary user text into a safe FTS5 MATCH string.
+
+    Splits on whitespace and wraps each token as its own FTS5 string
+    literal (doubling internal `"` per FTS5's escaping rule), with a
+    trailing `*` for prefix matching (so "puzz" matches "puzzle"). Quoting
+    makes everything inside a token literal text, not FTS5 operator syntax,
+    so punctuation like `C++`, `100%`, `(booth`, a lone `"`, or a bare `OR`
+    can never be parsed as query syntax. Tokens are joined with spaces,
+    which FTS5 treats as implicit AND: every token must appear.
+
+    Returns "" if *query* has no non-whitespace tokens; callers should treat
+    that as "nothing to search for" rather than executing a MATCH.
+    """
+    tokens = query.split()
+    return " ".join('"' + t.replace('"', '""') + '"*' for t in tokens)
+
+
 def search_segments(query: str, *, source: str | None = None) -> list[dict]:
     """Return segments whose text matches *query*, optionally filtered by source.
 
     Uses FTS5 MATCH when available, otherwise a case-insensitive LIKE scan
-    over the fallback plain table.
+    over the fallback plain table. The FTS5 path never raises on malformed
+    query syntax: *query* is converted to a safe, fully-quoted MATCH string
+    (see _fts5_match_query) and, as a final safety net, a MATCH that FTS5
+    still cannot parse is treated as no match rather than propagating.
     """
     con = connect()
     try:
         uses_fts5 = _segments_uses_fts5(con)
         if uses_fts5:
+            match_query = _fts5_match_query(query)
+            if not match_query:
+                return []
             sql = 'SELECT file, start, "end", source, text FROM segments WHERE segments MATCH ?'
-            params: list = [query]
+            params: list = [match_query]
+            if source is not None:
+                sql += " AND source = ?"
+                params.append(source)
+            try:
+                rows = con.execute(sql, params).fetchall()
+            except sqlite3.OperationalError:
+                # A query FTS5 still cannot parse is, from the user's view,
+                # simply no match rather than a crash.
+                return []
+            return [dict(r) for r in rows]
         else:
             sql = (
                 'SELECT file, start, "end", source, text FROM segments '
@@ -343,11 +377,11 @@ def search_segments(query: str, *, source: str | None = None) -> list[dict]:
             )
             escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             params = [f"%{escaped}%"]
-        if source is not None:
-            sql += " AND source = ?"
-            params.append(source)
-        rows = con.execute(sql, params).fetchall()
-        return [dict(r) for r in rows]
+            if source is not None:
+                sql += " AND source = ?"
+                params.append(source)
+            rows = con.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
     finally:
         con.close()
 
