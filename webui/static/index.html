@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>B-ROLL — semantic footage search</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Hanken+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+<style>
+  :root {
+    --bg: #0b0c0e;
+    --bg-2: #131418;
+    --bg-3: #1b1d24;
+    --line: rgba(255, 255, 255, 0.08);
+    --line-2: rgba(255, 255, 255, 0.14);
+    --text: #edecea;
+    --muted: #969aa6;
+    --faint: #5f636e;
+    --accent: #ff6a2b;
+    --accent-2: #ffb454;
+    --accent-soft: rgba(255, 106, 43, 0.14);
+    --good: #ffb454;
+    --serif: "Instrument Serif", ui-serif, Georgia, serif;
+    --sans: "Hanken Grotesk", ui-sans-serif, system-ui, sans-serif;
+    --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+    --radius: 14px;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html { scroll-behavior: smooth; }
+
+  body {
+    font-family: var(--sans);
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+    position: relative;
+  }
+
+  /* Atmosphere: amber glow, vignette, fine grain */
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    background:
+      radial-gradient(120% 80% at 50% -10%, rgba(255, 106, 43, 0.10), transparent 55%),
+      radial-gradient(100% 60% at 100% 110%, rgba(255, 180, 84, 0.05), transparent 60%);
+    pointer-events: none;
+    z-index: 0;
+  }
+  body::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.4'/%3E%3C/svg%3E");
+    opacity: 0.035;
+    mix-blend-mode: overlay;
+    pointer-events: none;
+    z-index: 1;
+  }
+
+  .wrap { position: relative; z-index: 2; max-width: 1320px; margin: 0 auto; padding: 0 32px; }
+
+  /* Header */
+  header {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    padding: 40px 0 22px;
+    gap: 24px;
+    flex-wrap: wrap;
+  }
+  .brand { display: flex; flex-direction: column; gap: 2px; }
+  .brand .tag {
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.32em;
+    text-transform: uppercase;
+    color: var(--faint);
+    display: flex; align-items: center; gap: 8px;
+  }
+  .rec {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 10px var(--accent);
+    animation: pulse 2.4s ease-in-out infinite;
+  }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+  .brand h1 {
+    font-family: var(--serif);
+    font-weight: 400;
+    font-size: 58px;
+    line-height: 0.92;
+    letter-spacing: 0.01em;
+  }
+  .brand h1 em { color: var(--accent); font-style: italic; }
+
+  .status {
+    display: flex; flex-direction: column; align-items: flex-end; gap: 10px;
+    font-family: var(--mono); font-size: 12px; color: var(--muted);
+  }
+  .status .count b { color: var(--text); font-weight: 500; }
+  .reindex-btn {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase;
+    color: var(--muted); background: transparent;
+    border: 1px solid var(--line-2); border-radius: 999px;
+    padding: 8px 16px; cursor: pointer; transition: all 0.2s ease;
+  }
+  .reindex-btn:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+  .reindex-btn:disabled { opacity: 0.5; cursor: default; }
+
+  /* Search */
+  .search {
+    position: relative; margin: 18px 0 8px;
+  }
+  .search-field {
+    display: flex; align-items: center; gap: 16px;
+    background: linear-gradient(180deg, var(--bg-2), #0f1013);
+    border: 1px solid var(--line-2);
+    border-radius: var(--radius);
+    padding: 20px 22px;
+    transition: border-color 0.25s ease, box-shadow 0.25s ease;
+  }
+  .search-field:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 4px var(--accent-soft), 0 20px 60px -30px rgba(255,106,43,0.5);
+  }
+  .search-field svg { flex: none; color: var(--faint); transition: color 0.25s; }
+  .search-field:focus-within svg { color: var(--accent); }
+  #q {
+    flex: 1; background: none; border: none; outline: none;
+    color: var(--text); font-family: var(--sans); font-size: 20px; font-weight: 400;
+  }
+  #q::placeholder { color: var(--faint); }
+  .go {
+    font-family: var(--mono); font-size: 12px; letter-spacing: 0.1em; text-transform: uppercase;
+    background: var(--accent); color: #1a0d05; font-weight: 500;
+    border: none; border-radius: 8px; padding: 10px 18px; cursor: pointer;
+    transition: transform 0.15s ease, background 0.2s;
+  }
+  .go:hover { background: var(--accent-2); transform: translateY(-1px); }
+  .go:active { transform: translateY(0); }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; align-items: center; }
+  .chips .lbl { font-family: var(--mono); font-size: 11px; color: var(--faint); letter-spacing: 0.1em; text-transform: uppercase; margin-right: 4px; }
+  .chip {
+    font-size: 13px; color: var(--muted); background: var(--bg-2);
+    border: 1px solid var(--line); border-radius: 999px; padding: 6px 14px;
+    cursor: pointer; transition: all 0.18s ease;
+  }
+  .chip:hover { color: var(--text); border-color: var(--line-2); background: var(--bg-3); transform: translateY(-1px); }
+
+  /* Results meta line */
+  .results-head {
+    display: flex; align-items: baseline; justify-content: space-between;
+    margin: 34px 0 18px; min-height: 20px;
+  }
+  .results-head .q {
+    font-family: var(--serif); font-size: 26px; font-style: italic; color: var(--text);
+  }
+  .results-head .n { font-family: var(--mono); font-size: 12px; color: var(--faint); }
+
+  /* Grid */
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    gap: 18px;
+    padding-bottom: 80px;
+  }
+  .card {
+    background: var(--bg-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    overflow: hidden;
+    cursor: pointer;
+    opacity: 0;
+    transform: translateY(14px);
+    animation: rise 0.5s cubic-bezier(0.2, 0.7, 0.2, 1) forwards;
+    transition: border-color 0.2s ease, transform 0.2s ease, box-shadow 0.3s ease;
+  }
+  @keyframes rise { to { opacity: 1; transform: translateY(0); } }
+  .card:hover {
+    border-color: var(--line-2);
+    transform: translateY(-3px);
+    box-shadow: 0 24px 50px -30px rgba(0,0,0,0.9);
+  }
+  .thumb {
+    position: relative; aspect-ratio: 16 / 9; background: #000;
+    overflow: hidden;
+  }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; opacity: 0; transition: opacity 0.5s ease, transform 0.4s ease; }
+  .thumb img.loaded { opacity: 1; }
+  .card:hover .thumb img { transform: scale(1.05); }
+  .thumb .play {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    opacity: 0; transition: opacity 0.25s ease; background: rgba(0,0,0,0.25);
+  }
+  .card:hover .thumb .play { opacity: 1; }
+  .play span {
+    width: 52px; height: 52px; border-radius: 50%;
+    background: rgba(20,20,22,0.7); backdrop-filter: blur(6px);
+    border: 1px solid rgba(255,255,255,0.25);
+    display: grid; place-items: center; color: #fff;
+  }
+  .score {
+    position: absolute; top: 10px; left: 10px;
+    font-family: var(--mono); font-size: 11px; font-weight: 500;
+    padding: 4px 8px; border-radius: 6px;
+    background: rgba(10,10,12,0.7); backdrop-filter: blur(6px);
+    border: 1px solid var(--line);
+    color: var(--muted);
+  }
+  .score.hi { color: #1a0d05; background: var(--accent); border-color: transparent; }
+  .score.mid { color: var(--accent-2); border-color: rgba(255,180,84,0.4); }
+  .dur {
+    position: absolute; bottom: 10px; right: 10px;
+    font-family: var(--mono); font-size: 11px; color: #d8d8da;
+    background: rgba(10,10,12,0.72); padding: 3px 7px; border-radius: 5px;
+  }
+  .meta { padding: 12px 14px 14px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .meta .name { font-family: var(--mono); font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .meta .acts { display: flex; gap: 6px; flex: none; }
+  .icon-btn {
+    width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center;
+    background: var(--bg-3); border: 1px solid var(--line); color: var(--muted);
+    cursor: pointer; transition: all 0.16s ease;
+  }
+  .icon-btn:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+
+  /* States */
+  .state { text-align: center; padding: 80px 20px; color: var(--faint); }
+  .state .big { font-family: var(--serif); font-style: italic; font-size: 30px; color: var(--muted); margin-bottom: 10px; }
+  .state p { font-size: 14px; }
+  .skeleton { background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+  .skeleton .sk-thumb { aspect-ratio: 16/9; background: linear-gradient(90deg, var(--bg-2), var(--bg-3), var(--bg-2)); background-size: 200% 100%; animation: shimmer 1.3s infinite; }
+  .skeleton .sk-line { height: 12px; margin: 14px; border-radius: 4px; background: linear-gradient(90deg, var(--bg-2), var(--bg-3), var(--bg-2)); background-size: 200% 100%; animation: shimmer 1.3s infinite; }
+  @keyframes shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+
+  /* Modal */
+  .modal {
+    position: fixed; inset: 0; z-index: 50; display: none;
+    align-items: center; justify-content: center; padding: 32px;
+    background: rgba(6,7,9,0.82); backdrop-filter: blur(10px);
+    opacity: 0; transition: opacity 0.25s ease;
+  }
+  .modal.open { display: flex; opacity: 1; }
+  .viewer {
+    width: min(920px, 100%); background: var(--bg-2);
+    border: 1px solid var(--line-2); border-radius: 16px; overflow: hidden;
+    transform: scale(0.97); transition: transform 0.28s cubic-bezier(0.2,0.7,0.2,1);
+    box-shadow: 0 40px 120px -40px rgba(0,0,0,0.9);
+  }
+  .modal.open .viewer { transform: scale(1); }
+  .viewer video { width: 100%; display: block; background: #000; max-height: 62vh; }
+  .viewer .vmeta { padding: 16px 20px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  .viewer .vname { font-family: var(--mono); font-size: 15px; color: var(--text); }
+  .viewer .vsub { font-family: var(--mono); font-size: 12px; color: var(--faint); margin-top: 3px; }
+  .viewer .vacts { display: flex; gap: 10px; }
+  .btn {
+    font-family: var(--sans); font-size: 13px; font-weight: 500;
+    padding: 10px 16px; border-radius: 9px; cursor: pointer; border: 1px solid var(--line-2);
+    background: var(--bg-3); color: var(--text); transition: all 0.18s ease;
+    display: inline-flex; align-items: center; gap: 8px;
+  }
+  .btn:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .btn.primary { background: var(--accent); color: #1a0d05; border-color: transparent; }
+  .btn.primary:hover { background: var(--accent-2); }
+  .modal-close {
+    position: absolute; top: 24px; right: 28px; width: 42px; height: 42px; border-radius: 50%;
+    background: var(--bg-2); border: 1px solid var(--line-2); color: var(--muted);
+    cursor: pointer; display: grid; place-items: center; transition: all 0.18s;
+  }
+  .modal-close:hover { color: var(--text); border-color: var(--accent); }
+
+  .toast {
+    position: fixed; bottom: 28px; left: 50%; transform: translateX(-50%) translateY(20px);
+    background: var(--bg-3); border: 1px solid var(--line-2); color: var(--text);
+    font-family: var(--mono); font-size: 13px; padding: 12px 20px; border-radius: 10px;
+    z-index: 60; opacity: 0; transition: all 0.28s ease; pointer-events: none;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  ::selection { background: var(--accent); color: #1a0d05; }
+  ::-webkit-scrollbar { width: 12px; }
+  ::-webkit-scrollbar-track { background: var(--bg); }
+  ::-webkit-scrollbar-thumb { background: var(--bg-3); border-radius: 10px; border: 3px solid var(--bg); }
+  ::-webkit-scrollbar-thumb:hover { background: #2a2d36; }
+
+  @media (max-width: 640px) {
+    .brand h1 { font-size: 42px; }
+    .wrap { padding: 0 18px; }
+    .grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+  }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <div class="tag"><span class="rec"></span> semantic footage search</div>
+        <h1>B&#8209;<em>roll</em></h1>
+      </div>
+      <div class="status">
+        <div class="count" id="count">&nbsp;</div>
+        <button class="reindex-btn" id="reindex">Re-index</button>
+      </div>
+    </header>
+
+    <div class="search">
+      <div class="search-field">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+        <input id="q" type="text" autocomplete="off" spellcheck="false" placeholder="Describe a scene..." />
+        <button class="go" id="go">Search</button>
+      </div>
+      <div class="chips" id="chips">
+        <span class="lbl">Try</span>
+      </div>
+    </div>
+
+    <div class="results-head" id="rhead" style="display:none;">
+      <div class="q" id="rq"></div>
+      <div class="n" id="rn"></div>
+    </div>
+
+    <div id="stage">
+      <div class="state" id="welcome">
+        <div class="big">What are you looking for?</div>
+        <p>Describe a moment in plain language and get the clips that match, ranked by relevance.</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal" id="modal">
+    <button class="modal-close" id="mclose"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+    <div class="viewer">
+      <video id="vplayer" controls autoplay playsinline></video>
+      <div class="vmeta">
+        <div>
+          <div class="vname" id="vname"></div>
+          <div class="vsub" id="vsub"></div>
+        </div>
+        <div class="vacts">
+          <button class="btn" id="vcopy"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> Copy path</button>
+          <button class="btn primary" id="vreveal"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg> Reveal in Finder</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+<script>
+  const EXAMPLES = [
+    "people taking photos of boats on the river at night",
+    "someone handing over a box",
+    "two people talking with a laptop",
+    "a couple walking in through glass doors",
+    "papers scattered on the floor",
+    "a busy product booth",
+  ];
+
+  const $ = (id) => document.getElementById(id);
+  const stage = $("stage"), rhead = $("rhead");
+  let current = null;
+
+  // Build example chips
+  const chips = $("chips");
+  EXAMPLES.forEach((ex) => {
+    const c = document.createElement("span");
+    c.className = "chip";
+    c.textContent = ex;
+    c.onclick = () => { $("q").value = ex; run(); };
+    chips.appendChild(c);
+  });
+
+  function toast(msg) {
+    const t = $("toast"); t.textContent = msg; t.classList.add("show");
+    clearTimeout(t._t); t._t = setTimeout(() => t.classList.remove("show"), 1900);
+  }
+
+  function fmtDur(s) {
+    s = Math.round(s || 0);
+    const m = Math.floor(s / 60), r = s % 60;
+    return m + ":" + String(r).padStart(2, "0");
+  }
+
+  async function refreshStatus() {
+    try {
+      const r = await fetch("/api/status"); const s = await r.json();
+      const rx = s.reindex || {};
+      if (rx.running) {
+        $("count").innerHTML = "indexing <b>" + rx.done + "/" + rx.total + "</b>...";
+        $("reindex").disabled = true;
+      } else {
+        $("count").innerHTML = "<b>" + s.indexed_clips + "</b> clips indexed";
+        $("reindex").disabled = false;
+      }
+      return rx.running;
+    } catch (e) { $("count").textContent = ""; return false; }
+  }
+
+  function skeletons(n) {
+    let h = '<div class="grid">';
+    for (let i = 0; i < n; i++) h += '<div class="skeleton"><div class="sk-thumb"></div><div class="sk-line" style="width:60%"></div></div>';
+    return h + "</div>";
+  }
+
+  async function run() {
+    const q = $("q").value.trim();
+    if (!q) return;
+    rhead.style.display = "flex";
+    $("rq").textContent = "“" + q + "”";
+    $("rn").textContent = "searching...";
+    stage.innerHTML = skeletons(8);
+    try {
+      const r = await fetch("/api/search?q=" + encodeURIComponent(q) + "&n=24");
+      const data = await r.json();
+      render(data.results || []);
+    } catch (e) {
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + e + "</p></div>";
+      $("rn").textContent = "";
+    }
+  }
+
+  function render(results) {
+    $("rn").textContent = results.length + (results.length === 1 ? " clip" : " clips");
+    if (!results.length) {
+      stage.innerHTML = '<div class="state"><div class="big">No matches</div><p>Try describing the scene differently.</p></div>';
+      return;
+    }
+    const grid = document.createElement("div");
+    grid.className = "grid";
+    results.forEach((res, i) => {
+      const scoreClass = res.score >= 0.5 ? "hi" : res.score >= 0.4 ? "mid" : "";
+      const card = document.createElement("div");
+      card.className = "card";
+      card.style.animationDelay = (i * 45) + "ms";
+      card.innerHTML =
+        '<div class="thumb">' +
+          '<img loading="lazy" alt="' + res.filename + '" src="' + res.thumb + '" />' +
+          '<div class="score ' + scoreClass + '">' + res.score.toFixed(2) + '</div>' +
+          '<div class="dur">' + fmtDur(res.duration) + '</div>' +
+          '<div class="play"><span><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span></div>' +
+        '</div>' +
+        '<div class="meta">' +
+          '<span class="name">' + res.filename + '</span>' +
+          '<span class="acts">' +
+            '<button class="icon-btn" title="Reveal in Finder" data-act="reveal"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></button>' +
+            '<button class="icon-btn" title="Copy path" data-act="copy"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>' +
+          '</span>' +
+        '</div>';
+      card.querySelector("img").addEventListener("load", (e) => e.target.classList.add("loaded"));
+      card.querySelector(".thumb").addEventListener("click", () => openViewer(res));
+      card.querySelector('[data-act="reveal"]').addEventListener("click", (e) => { e.stopPropagation(); reveal(res.file); });
+      card.querySelector('[data-act="copy"]').addEventListener("click", (e) => { e.stopPropagation(); copyPath(res.file); });
+      grid.appendChild(card);
+    });
+    stage.innerHTML = "";
+    stage.appendChild(grid);
+  }
+
+  function openViewer(res) {
+    current = res;
+    $("vname").textContent = res.filename;
+    $("vsub").textContent = "score " + res.score.toFixed(2) + "  ·  " + fmtDur(res.duration) + "  ·  " + res.file;
+    $("vplayer").src = res.preview;
+    $("modal").classList.add("open");
+  }
+  function closeViewer() {
+    $("modal").classList.remove("open");
+    const v = $("vplayer"); v.pause(); v.removeAttribute("src"); v.load();
+  }
+
+  async function reveal(file) {
+    try {
+      await fetch("/api/reveal", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ file }) });
+      toast("Revealed in Finder");
+    } catch (e) { toast("Could not reveal file"); }
+  }
+  async function copyPath(file) {
+    try { await navigator.clipboard.writeText(file); toast("Path copied"); }
+    catch (e) { toast("Copy failed"); }
+  }
+
+  $("go").onclick = run;
+  $("q").addEventListener("keydown", (e) => { if (e.key === "Enter") run(); });
+  $("mclose").onclick = closeViewer;
+  $("modal").addEventListener("click", (e) => { if (e.target === $("modal")) closeViewer(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeViewer(); });
+  $("vcopy").onclick = () => current && copyPath(current.file);
+  $("vreveal").onclick = () => current && reveal(current.file);
+
+  $("reindex").onclick = async () => {
+    if (!confirm("Re-index the footage folder? This scans for new clips and can take a while.")) return;
+    await fetch("/api/reindex", { method: "POST" });
+    toast("Re-indexing started");
+    const poll = setInterval(async () => { const running = await refreshStatus(); if (!running) clearInterval(poll); }, 2000);
+  };
+
+  refreshStatus();
+  $("q").focus();
+</script>
+</body>
+</html>

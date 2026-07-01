@@ -14,9 +14,15 @@ dependencies = [
 
 [project.optional-dependencies]
 tesla = ["geopy"]
+# NOTE: torchvision was capped <0.22, which pinned torch to 2.6. But torchcodec
+# (>=0.6, used by qwen-vl-utils for video decode) needs a newer torch or it
+# fails to load its native lib (missing _aoti_torch_abi_version ABI symbol).
+# torchvision pins its own matching torch, so leaving it uncapped lets uv
+# resolve a consistent torch/torchvision/torchcodec set. Verified on macOS
+# arm64 with torch 2.12.1 / torchvision 0.27.1 / torchcodec 0.14.0 / ffmpeg 8.
 local = [
     "torch>=2.0",
-    "torchvision>=0.15,<0.22",
+    "torchvision>=0.15",
     "transformers>=5.3",
     "accelerate",
     "qwen-vl-utils",
@@ -24,7 +30,7 @@ local = [
 ]
 local-quantized = [
     "torch>=2.0",
-    "torchvision>=0.15,<0.22",
+    "torchvision>=0.15",
     "transformers>=5.3",
     "accelerate",
     "qwen-vl-utils",
@@ -33,6 +39,10 @@ local-quantized = [
 ]
 qwen-cloud = [
     "dashscope>=1.25.17",
+]
+webui = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
 ]
 
 [project.scripts]
