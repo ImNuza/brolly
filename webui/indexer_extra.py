@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -73,6 +74,15 @@ _CENTISECONDS_PER_SECOND = 100.0
 # compare each pixel to its right neighbor. 8x8 (64 bits, 16 hex chars) is a
 # common, cheap default that tolerates minor recompression differences.
 _HASH_SIZE = 8
+
+# Matches a string that, once stripped, is entirely wrapped in a single pair
+# of brackets, parentheses, or asterisks: Whisper's non-lexical sound
+# annotations such as "[Music]", "[BLANK_AUDIO]", "[inaudible]",
+# "(car engine starts)", and "*laughs*" all take this shape. Anchored at
+# both ends (^...$) so a sentence that merely contains a bracket mid-string,
+# e.g. "see [the] sign", is not matched: the string as a whole must start
+# and end with the wrapping character, not just contain one somewhere.
+_NON_SPEECH_MARKER_RE = re.compile(r"^[\[(\*].*[\])\*]$")
 
 
 def _ffprobe_bin() -> str:
@@ -514,6 +524,31 @@ def _extract_audio_wav(path: Path, out_path: Path) -> bool:
     return out_path.exists() and out_path.stat().st_size > 0
 
 
+def _is_non_speech_marker(text: str) -> bool:
+    """Return whether *text* is a non-lexical sound annotation rather than
+    real speech, e.g. "[Music]", "[BLANK_AUDIO]", "[inaudible]",
+    "(car engine starts)", or "*laughs*".
+
+    Whisper emits these bracketed/parenthesized/asterisked annotations for
+    non-speech audio (music, silence, background noise) instead of leaving
+    the segment text empty, so an empty-text check alone does not catch
+    them; storing them as searchable transcript segments would pollute
+    lexical search with noise that was never spoken. An empty or
+    whitespace-only string also counts as a marker, matching the existing
+    "no real text" treatment elsewhere in this module. Deliberately
+    conservative: only text that is entirely wrapped in one of these
+    delimiters is flagged, so a real sentence that merely contains a
+    bracket mid-string (e.g. "see [the] sign") is never treated as a
+    marker. A plain module-level function (not nested, no side effects), so
+    it stays importable and reusable by the controller's separate cleanup
+    of already-stored noise segments.
+    """
+    stripped = text.strip()
+    if not stripped:
+        return True
+    return bool(_NON_SPEECH_MARKER_RE.match(stripped))
+
+
 def _transcribe_file(model, path: Path, resolved: str) -> None:
     """Extract *path*'s audio and store any transcribed segments via
     sidecar.add_segment, converting Whisper's centisecond t0/t1 to seconds.
@@ -522,9 +557,14 @@ def _transcribe_file(model, path: Path, resolved: str) -> None:
     segments rather than raising, the same "no speech" outcome as a clip
     whose audio contains no intelligible words; this function returning
     normally either way is what lets run_speech's caller mark_speech_done
-    unconditionally afterward. The temp WAV is always removed (try/finally),
-    even if transcription raises, so a failed clip does not leak disk usage
-    across a long batch run.
+    unconditionally afterward. A segment whose text is empty or is a
+    non-speech marker (see _is_non_speech_marker; e.g. Whisper's "[Music]"
+    or "[BLANK_AUDIO]" annotations) is skipped the same way, since neither
+    is intelligible speech worth indexing; a clip whose every segment is
+    skipped for either reason still reaches the end of this function
+    normally, so it is still marked speech_done, not retried every run. The
+    temp WAV is always removed (try/finally), even if transcription raises,
+    so a failed clip does not leak disk usage across a long batch run.
     """
     with tempfile.TemporaryDirectory() as tmp:
         wav_path = Path(tmp) / "audio.wav"
@@ -534,7 +574,7 @@ def _transcribe_file(model, path: Path, resolved: str) -> None:
             segments = model.transcribe(str(wav_path))
             for seg in segments:
                 text = seg.text.strip()
-                if not text:
+                if not text or _is_non_speech_marker(text):
                     continue
                 start = seg.t0 / _CENTISECONDS_PER_SECOND
                 end = seg.t1 / _CENTISECONDS_PER_SECOND
@@ -606,28 +646,46 @@ def run_speech(root: str | Path, progress_cb=None) -> dict:
     return {"done": done, "total": total, "failed": failed}
 
 
-if __name__ == "__main__":
-    if len(sys.argv) != 2:
+def main(argv: list[str]) -> None:
+    """Run every pass this module owns against *argv[0]* (the footage root):
+    metadata, then on-screen text (OCR), then transcripts, in that order.
+
+    This is the entry point for `python -m webui.indexer_extra <root>`, so a
+    command-line index is complete without a caller having to invoke each
+    pass separately (vectors are a separate stage, sentrysearch index,
+    driven by broll.sh before this module runs). Each pass reports its own
+    staged per-file progress via the same progress_cb shape run()/run_ocr()/
+    run_speech() already accept, then, once that pass returns, this prints
+    one summary line for it (done/total/failed) unconditionally, whether or
+    not any files in that pass failed, so a caller scanning the output can
+    always see each stage's outcome at a glance rather than only when
+    something went wrong.
+    """
+    if len(argv) != 1:
         print("Usage: python -m webui.indexer_extra <footage_root>")
         raise SystemExit(1)
+    root = argv[0]
 
     def _print_progress(stage: str, done: int, total: int) -> None:
         print(f"[{stage}] {done}/{total}")
 
-    result = run(sys.argv[1], progress_cb=_print_progress)
-    if result["failed"]:
-        print(f"[indexer_extra] {result['failed']} file(s) failed and were skipped", file=sys.stderr)
+    def _print_summary(stage: str, result: dict) -> None:
+        print(f"[{stage}] done={result['done']} total={result['total']} failed={result['failed']}")
+        if result["failed"]:
+            print(
+                f"[indexer_extra] {stage}: {result['failed']} file(s) failed and were skipped",
+                file=sys.stderr,
+            )
 
-    ocr_result = run_ocr(sys.argv[1], progress_cb=_print_progress)
-    if ocr_result["failed"]:
-        print(
-            f"[indexer_extra] OCR: {ocr_result['failed']} file(s) failed and were skipped",
-            file=sys.stderr,
-        )
+    result = run(root, progress_cb=_print_progress)
+    _print_summary("metadata", result)
 
-    speech_result = run_speech(sys.argv[1], progress_cb=_print_progress)
-    if speech_result["failed"]:
-        print(
-            f"[indexer_extra] speech: {speech_result['failed']} file(s) failed and were skipped",
-            file=sys.stderr,
-        )
+    ocr_result = run_ocr(root, progress_cb=_print_progress)
+    _print_summary("ocr", ocr_result)
+
+    speech_result = run_speech(root, progress_cb=_print_progress)
+    _print_summary("speech", speech_result)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -717,7 +717,76 @@ def _install_fake_whisper(monkeypatch, indexer_extra, segments_by_call: dict | N
     return _FakeWhisperModel
 
 
+class TestIsNonSpeechMarker:
+    """_is_non_speech_marker flags Whisper's non-lexical sound annotations
+    (e.g. [Music], (car engine starts)) so run_speech can skip storing them
+    as searchable transcript segments, without ever flagging real speech
+    that merely contains a bracket or parenthesis mid-sentence."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "[Music]",
+            "[BLANK_AUDIO]",
+            "[inaudible]",
+            "(car engine starts)",
+            "*laughs*",
+            "   ",
+            "",
+        ],
+    )
+    def test_flags_non_speech_markers(self, text):
+        from webui import indexer_extra
+
+        assert indexer_extra._is_non_speech_marker(text) is True
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Wait, let's pull the car tray.",
+            "hello there",
+            "see [the] sign",
+        ],
+    )
+    def test_does_not_flag_real_speech(self, text):
+        from webui import indexer_extra
+
+        assert indexer_extra._is_non_speech_marker(text) is False
+
+
 class TestRunSpeech:
+    def test_run_speech_skips_non_speech_marker_segments(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        """A canned transcript mixing a real sentence with a [Music] marker
+        must only store the real sentence; the marker segment is dropped
+        while the file is still marked speech_done, the same "not real
+        speech" outcome as an empty-text segment."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        resolved = str(dest.resolve())
+
+        _install_fake_whisper(
+            monkeypatch, indexer_extra,
+            {0: [
+                _segment(0, 100, "Wait, let's pull the car tray."),
+                _segment(100, 200, "[Music]"),
+            ]},
+        )
+
+        result = indexer_extra.run_speech(str(root))
+
+        assert sidecar.counts()["speech"] == 1
+        segments = sidecar.search_segments("car tray", source="speech")
+        assert len(segments) == 1
+        assert segments[0]["text"] == "Wait, let's pull the car tray."
+        assert sidecar.search_segments("Music", source="speech") == []
+        assert sidecar.is_speech_done(resolved) is True
+        assert result["failed"] == 0
+
     def test_run_speech_stores_segments_with_seconds_converted_from_centiseconds(
         self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
     ):
@@ -1127,3 +1196,174 @@ class TestRunSpeechErrorIsolation:
         assert result["failed"] == 0
         assert result["total"] == 2
         assert result["done"] == 2
+
+
+# ---------------------------------------------------------------------------
+# CLI orchestration (main / __main__)
+# ---------------------------------------------------------------------------
+#
+# `python -m webui.indexer_extra <root>` must run every pass this module
+# owns (metadata, then OCR, then transcripts), in that order, so a
+# command-line index is complete without a caller having to invoke each
+# pass separately. Vectors are a separate stage (sentrysearch index, driven
+# by broll.sh), not part of this module. Each pass here is monkeypatched
+# directly, since this section tests orchestration (order, argument
+# plumbing, output), never real ffmpeg/Whisper/Vision behavior, which the
+# pass-specific test classes above already cover.
+
+
+class TestMain:
+    def test_main_runs_metadata_then_ocr_then_speech_in_order(
+        self, isolated_data_dir, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        calls: list[str] = []
+
+        def _fake_run(root, progress_cb=None):
+            calls.append("metadata")
+            return {"done": 1, "total": 1, "failed": 0}
+
+        def _fake_run_ocr(root, progress_cb=None):
+            calls.append("ocr")
+            return {"done": 2, "total": 2, "failed": 0}
+
+        def _fake_run_speech(root, progress_cb=None):
+            calls.append("speech")
+            return {"done": 3, "total": 3, "failed": 0}
+
+        monkeypatch.setattr(indexer_extra, "run", _fake_run)
+        monkeypatch.setattr(indexer_extra, "run_ocr", _fake_run_ocr)
+        monkeypatch.setattr(indexer_extra, "run_speech", _fake_run_speech)
+
+        indexer_extra.main(["/some/footage/root"])
+
+        assert calls == ["metadata", "ocr", "speech"]
+
+    def test_main_passes_the_given_root_to_every_pass(
+        self, isolated_data_dir, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        roots_seen: list[str] = []
+
+        def _record(root, progress_cb=None):
+            roots_seen.append(root)
+            return {"done": 0, "total": 0, "failed": 0}
+
+        monkeypatch.setattr(indexer_extra, "run", _record)
+        monkeypatch.setattr(indexer_extra, "run_ocr", _record)
+        monkeypatch.setattr(indexer_extra, "run_speech", _record)
+
+        indexer_extra.main(["/my/footage"])
+
+        assert roots_seen == ["/my/footage", "/my/footage", "/my/footage"]
+
+    def test_main_wires_a_progress_callback_into_every_pass(
+        self, isolated_data_dir, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        stages_reported: list[str] = []
+
+        def _fake_pass(root, progress_cb=None):
+            assert progress_cb is not None
+            progress_cb(stage="whatever", done=1, total=1)
+            return {"done": 1, "total": 1, "failed": 0}
+
+        def _capture(**kw):
+            stages_reported.append(kw["stage"])
+
+        monkeypatch.setattr(indexer_extra, "run", _fake_pass)
+        monkeypatch.setattr(indexer_extra, "run_ocr", _fake_pass)
+        monkeypatch.setattr(indexer_extra, "run_speech", _fake_pass)
+
+        # main() builds its own progress printer; this test only needs to
+        # confirm every pass actually receives a callable progress_cb, which
+        # the assert inside _fake_pass already does. Running it end to end
+        # (capturing stdout) is covered by the summary-output test below.
+        indexer_extra.main(["/some/root"])
+
+    def test_main_prints_a_one_line_done_total_failed_summary_per_pass(
+        self, isolated_data_dir, monkeypatch, capsys
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+
+        monkeypatch.setattr(
+            indexer_extra, "run", lambda root, progress_cb=None: {"done": 5, "total": 5, "failed": 1}
+        )
+        monkeypatch.setattr(
+            indexer_extra, "run_ocr", lambda root, progress_cb=None: {"done": 4, "total": 4, "failed": 0}
+        )
+        monkeypatch.setattr(
+            indexer_extra, "run_speech", lambda root, progress_cb=None: {"done": 3, "total": 3, "failed": 2}
+        )
+
+        indexer_extra.main(["/some/root"])
+
+        out = capsys.readouterr().out
+        lines = out.splitlines()
+
+        # One summary line per pass, each self-contained (done/total/failed
+        # all on the same line), regardless of whether that pass failed.
+        metadata_lines = [ln for ln in lines if "metadata" in ln and "done" in ln]
+        ocr_lines = [ln for ln in lines if "ocr" in ln and "done" in ln]
+        speech_lines = [ln for ln in lines if "speech" in ln and "done" in ln]
+
+        assert len(metadata_lines) == 1
+        assert "5" in metadata_lines[0] and "1" in metadata_lines[0]
+        assert len(ocr_lines) == 1
+        assert "4" in ocr_lines[0]
+        assert len(speech_lines) == 1
+        assert "3" in speech_lines[0] and "2" in speech_lines[0]
+
+    def test_main_prints_a_summary_line_even_when_nothing_failed(
+        self, isolated_data_dir, monkeypatch, capsys
+    ):
+        """A pass with zero failures must still get its one-line summary
+        (done/total/failed all present, failed=0), not just a silent
+        success with nothing printed."""
+        sidecar, indexer_extra = isolated_data_dir
+
+        monkeypatch.setattr(
+            indexer_extra, "run", lambda root, progress_cb=None: {"done": 2, "total": 2, "failed": 0}
+        )
+        monkeypatch.setattr(
+            indexer_extra, "run_ocr", lambda root, progress_cb=None: {"done": 2, "total": 2, "failed": 0}
+        )
+        monkeypatch.setattr(
+            indexer_extra, "run_speech", lambda root, progress_cb=None: {"done": 2, "total": 2, "failed": 0}
+        )
+
+        indexer_extra.main(["/some/root"])
+
+        out = capsys.readouterr().out
+        assert "metadata" in out
+        assert "ocr" in out
+        assert "speech" in out
+
+    def test_main_requires_exactly_one_argument(self, isolated_data_dir):
+        sidecar, indexer_extra = isolated_data_dir
+
+        with pytest.raises(SystemExit):
+            indexer_extra.main([])
+
+        with pytest.raises(SystemExit):
+            indexer_extra.main(["one", "two"])
+
+    def test_main_does_not_import_qwen_embedder(self, isolated_data_dir, monkeypatch):
+        sidecar, indexer_extra = isolated_data_dir
+
+        monkeypatch.setattr(
+            indexer_extra, "run", lambda root, progress_cb=None: {"done": 0, "total": 0, "failed": 0}
+        )
+        monkeypatch.setattr(
+            indexer_extra, "run_ocr", lambda root, progress_cb=None: {"done": 0, "total": 0, "failed": 0}
+        )
+        monkeypatch.setattr(
+            indexer_extra, "run_speech", lambda root, progress_cb=None: {"done": 0, "total": 0, "failed": 0}
+        )
+
+        def _boom(*args, **kwargs):
+            raise AssertionError("main must not construct LocalEmbedder")
+
+        monkeypatch.setattr("sentrysearch.local_embedder.LocalEmbedder", _boom)
+
+        indexer_extra.main(["/some/root"])  # must succeed without touching the embedder
