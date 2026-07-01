@@ -1,6 +1,6 @@
-# B-roll Search: How to Use It
+# Brolly: How to Use It
 
-Find your B-roll three ways, all from one search box on your Mac:
+Brolly finds your B-roll footage three ways, all from one search box on your Mac:
 
 - **Describe a scene** ("someone handing over a box", "boats on the river at night").
 - **Search on-screen text** (a booth name, a slide title, a product box).

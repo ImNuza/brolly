@@ -1,4 +1,4 @@
-"""FastAPI backend for the B-roll semantic search UI.
+"""FastAPI backend for Brolly, a local semantic search UI for B-roll footage.
 
 Wraps the sentrysearch local (Qwen3-VL) embedder and ChromaDB store behind a
 small HTTP API and keeps the model resident, so every search is fast instead of
@@ -134,7 +134,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="B-roll Search", lifespan=lifespan)
+app = FastAPI(title="Brolly", lifespan=lifespan)
 
 
 # --- Helpers --------------------------------------------------------------

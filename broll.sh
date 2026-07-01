@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# B-roll semantic search: one-time setup, indexing, and launching the local web UI.
+# Brolly: local semantic search over B-roll footage. One-time setup, indexing, and launching the web UI.
 # Usage:
 #   ./broll.sh setup            Install deps (uv, Python 3.12, ffmpeg, PyTorch) once
 #   ./broll.sh index [FOLDER]   Index footage (uses broll.conf if FOLDER is omitted)
@@ -69,12 +69,12 @@ case "${1:-help}" in
     ensure_uv
     export BROLL_MODEL="$MODEL"
     if [ -n "${BROLL_FOOTAGE:-}" ]; then export BROLL_FOOTAGE; fi
-    echo "Starting B-roll search at http://localhost:$PORT (Ctrl+C to stop)..."
+    echo "Starting Brolly at http://localhost:$PORT (Ctrl+C to stop)..."
     ( until curl -sf "http://127.0.0.1:$PORT/api/status" >/dev/null 2>&1; do sleep 1; done; open "http://localhost:$PORT" ) &
     exec "$UV" run --extra local --extra webui uvicorn webui.app:app --host 127.0.0.1 --port "$PORT"
     ;;
   *)
-    echo "B-roll semantic search"
+    echo "Brolly: semantic search over B-roll footage"
     echo ""
     echo "Usage:"
     echo "  ./broll.sh setup            One-time: install uv, Python 3.12, ffmpeg, and dependencies"
