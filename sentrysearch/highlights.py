@@ -120,12 +120,18 @@ def rank_highlights(
     against_embedding: np.ndarray | None = None,
     against_mode: str = "within",
     against_pool: int = 50,
+    source_files: set[str] | None = None,
 ) -> list[dict]:
     """Return up to *count* result dicts (source_file/start_time/end_time/score).
 
     When *against_embedding* is given:
       - "within": restrict scoring to the top-*against_pool* matches of the query.
       - "global": score over the full index, then weight by query similarity.
+
+    When *source_files* is given, restrict candidates to chunks whose
+    source_file is in that set (e.g. a folder scope). When None (the
+    default), every indexed chunk is eligible, unchanged from before this
+    parameter existed.
     """
     if method not in SCORING_METHODS:
         raise ValueError(f"method must be one of {SCORING_METHODS}")
@@ -139,6 +145,11 @@ def rank_highlights(
 
     Xn = _normalize(X)
     candidate_mask = np.ones(n, dtype=bool)
+
+    if source_files is not None:
+        candidate_mask &= np.array(
+            [m["source_file"] in source_files for m in metas], dtype=bool
+        )
 
     query_sim: np.ndarray | None = None
     if against_embedding is not None:

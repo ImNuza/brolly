@@ -160,6 +160,17 @@
   }
   .chip:hover { color: var(--text); border-color: var(--line-2); background: var(--bg-3); transform: translateY(-1px); }
 
+  /* Highlights: surfaces distinctive clips without typing a query */
+  .highlights-btn {
+    display: inline-flex; align-items: center; gap: 8px; margin-top: 14px;
+    font-family: var(--mono); font-size: 12px; letter-spacing: 0.06em;
+    color: var(--accent-2); background: var(--accent-soft);
+    border: 1px solid rgba(255, 180, 84, 0.35); border-radius: 999px;
+    padding: 9px 16px; cursor: pointer; transition: all 0.18s ease;
+  }
+  .highlights-btn:hover { border-color: var(--accent); color: var(--text); transform: translateY(-1px); }
+  .highlights-btn.active { background: var(--accent); border-color: transparent; color: #1a0d05; }
+
   /* Scope + filters bar */
   .filters {
     display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
@@ -203,6 +214,12 @@
     font-family: var(--serif); font-size: 26px; font-style: italic; color: var(--text);
   }
   .results-head .n { font-family: var(--mono); font-size: 12px; color: var(--faint); }
+  /* Marks the results-head as highlights rather than a text/image query
+     match, so it is visually distinct from the quoted "q" query label. */
+  .highlights-label {
+    font-family: var(--mono); font-size: 15px; letter-spacing: 0.06em;
+    text-transform: uppercase; font-style: normal; color: var(--accent-2);
+  }
 
   /* Grid */
   .grid {
@@ -407,6 +424,11 @@
       </div>
     </div>
 
+    <button class="highlights-btn" id="highlightsBtn" type="button" title="Show the most visually distinctive clips, no query needed">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.582a.5.5 0 0 1 0 .962L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/></svg>
+      Highlights
+    </button>
+
     <div class="filters">
       <div class="grp">
         <span class="lbl">Folder</span>
@@ -454,7 +476,7 @@
     <div id="stage">
       <div class="state" id="welcome">
         <div class="big">What are you looking for?</div>
-        <p>Describe a moment in plain language and get the clips that match, ranked by relevance.</p>
+        <p>Describe a moment in plain language and get the clips that match, ranked by relevance. Or skip the query and hit Highlights to surface the most visually distinctive clips instead.</p>
       </div>
     </div>
   </div>
@@ -677,6 +699,35 @@
     }
   }
 
+  // Highlights: the most visually distinctive clips, no text query needed.
+  // Scoped to the current folder selection if one is set, otherwise the
+  // whole library. Reuses the same grid rendering as a text/image/similar
+  // search, but the results-head label makes clear these are not query
+  // matches, just the standout clips.
+  async function runHighlights() {
+    $("q").value = "";
+    rhead.style.display = "flex";
+    $("rq").innerHTML = '<span class="highlights-label">Highlights</span>';
+    $("rn").textContent = "finding standout clips...";
+    stage.innerHTML = skeletons(8);
+    const folder = $("fFolder").value;
+    const params = { n: "24" };
+    if (folder) params.folder = folder;
+    const search = new URLSearchParams(params);
+    try {
+      const r = await fetch("/api/highlights?" + search.toString());
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}));
+        throw new Error(err.detail || "Could not load highlights");
+      }
+      const data = await r.json();
+      render(data.results || [], Boolean(folder));
+    } catch (e) {
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + e.message + "</p></div>";
+      $("rn").textContent = "";
+    }
+  }
+
   function render(results, scopedOrFiltered) {
     $("rn").textContent = results.length + (results.length === 1 ? " clip" : " clips");
     if (!results.length) {
@@ -814,6 +865,7 @@
 
   $("go").onclick = run;
   $("q").addEventListener("keydown", (e) => { if (e.key === "Enter") run(); });
+  $("highlightsBtn").onclick = runHighlights;
   $("clearFilters").onclick = clearFilters;
   ["fFolder", "fMinDur", "fMaxDur", "fAfter", "fBefore", "fMinRes", "fGroup"].forEach((id) => {
     $(id).addEventListener("change", () => { if ($("q").value.trim()) run(); });

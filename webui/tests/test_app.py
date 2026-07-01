@@ -43,17 +43,31 @@ class FakeStore:
     trimmed to n_results the same way the real store trims to n.
     get_chunk_embedding() answers from an optional seeded {(file, start):
     embedding} map, returning None for anything not seeded, matching the
-    real store's "no match" behavior."""
+    real store's "no match" behavior. get_stats() answers from an optional
+    seeded source_files list, defaulting to empty like a fresh index."""
 
-    def __init__(self, hits: list[dict], chunk_embeddings: dict | None = None):
+    def __init__(
+        self,
+        hits: list[dict],
+        chunk_embeddings: dict | None = None,
+        source_files: list[str] | None = None,
+    ):
         self._hits = hits
         self._chunk_embeddings = chunk_embeddings or {}
+        self._source_files = source_files or []
 
     def search(self, query_embedding: list[float], n_results: int = 5) -> list[dict]:
         return self._hits[:n_results]
 
     def get_chunk_embedding(self, source_file: str, start_time: float) -> list[float] | None:
         return self._chunk_embeddings.get((source_file, start_time))
+
+    def get_stats(self) -> dict:
+        return {
+            "total_chunks": len(self._source_files),
+            "unique_source_files": len(self._source_files),
+            "source_files": self._source_files,
+        }
 
 
 def _hit(source_file: str, start: float, end: float, score: float) -> dict:
@@ -1395,3 +1409,223 @@ class TestApiSimilar:
         )
 
         assert resp.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# /api/highlights: query-less distinctive-clip surfacing (M2.4)
+# ---------------------------------------------------------------------------
+
+
+def _highlight(source_file: str, start: float, end: float, score: float) -> dict:
+    """A canned rank_highlights() result dict, in the shape that function
+    actually returns: source_file/start_time/end_time/similarity_score."""
+    return {
+        "source_file": source_file,
+        "start_time": start,
+        "end_time": end,
+        "similarity_score": score,
+    }
+
+
+class RecordingRankHighlights:
+    """A fake standing in for rank_highlights: returns a canned result list
+    and records every kwarg it was called with (particularly source_files),
+    so a test can assert on what the endpoint passed through."""
+
+    def __init__(self, results: list[dict]):
+        self._results = results
+        self.calls: list[dict] = []
+
+    def __call__(self, store, **kwargs) -> list[dict]:
+        self.calls.append(kwargs)
+        return self._results
+
+
+class TestApiHighlights:
+    def test_maps_canned_results_to_standard_card_shape(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """Each rank_highlights dict (source_file/start_time/end_time/
+        similarity_score) must map onto the same card shape /api/search
+        returns, with similarity_score becoming score."""
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/a.mp4", folder=".", duration=6.0)
+        fake_rank = RecordingRankHighlights([_highlight("/videos/a.mp4", 1.0, 4.0, 0.83)])
+        monkeypatch.setattr(app_module, "rank_highlights", fake_rank)
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+
+        resp = client.get("/api/highlights")
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert set(data.keys()) == {"results"}
+        assert len(data["results"]) == 1
+        result = data["results"][0]
+        assert set(result.keys()) == {
+            "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
+            "ranges",
+        }
+        assert result["file"] == "/videos/a.mp4"
+        assert result["filename"] == "a.mp4"
+        assert result["start"] == 1.0
+        assert result["end"] == 4.0
+        assert result["duration"] == 3.0
+        assert result["score"] == 0.83
+
+    def test_no_query_field_in_response(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """Highlights is query-less: unlike /api/search, the response has no
+        `query` field."""
+        fake_rank = RecordingRankHighlights([])
+        monkeypatch.setattr(app_module, "rank_highlights", fake_rank)
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+
+        resp = client.get("/api/highlights")
+
+        assert resp.status_code == 200
+        assert "query" not in resp.json()
+
+    def test_empty_results_returns_empty_list_not_error(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """When rank_highlights returns [] (empty index, or folder too small
+        to rank), the endpoint must return {"results": []}, not error."""
+        fake_rank = RecordingRankHighlights([])
+        monkeypatch.setattr(app_module, "rank_highlights", fake_rank)
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+
+        resp = client.get("/api/highlights")
+
+        assert resp.status_code == 200
+        assert resp.json() == {"results": []}
+
+    def test_n_and_method_params_are_forwarded(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        fake_rank = RecordingRankHighlights([])
+        monkeypatch.setattr(app_module, "rank_highlights", fake_rank)
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+
+        resp = client.get("/api/highlights", params={"n": 10, "method": "lof"})
+
+        assert resp.status_code == 200
+        assert fake_rank.calls[0]["count"] == 10
+        assert fake_rank.calls[0]["method"] == "lof"
+
+    def test_default_params_used_when_omitted(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        fake_rank = RecordingRankHighlights([])
+        monkeypatch.setattr(app_module, "rank_highlights", fake_rank)
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+
+        resp = client.get("/api/highlights")
+
+        assert resp.status_code == 200
+        assert fake_rank.calls[0]["count"] == 24
+        assert fake_rank.calls[0]["method"] == "knn"
+
+    def test_no_folder_passes_source_files_none(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """Whole-library highlights: no folder scope means source_files=None
+        is passed through to rank_highlights, unrestricted."""
+        fake_rank = RecordingRankHighlights([])
+        monkeypatch.setattr(app_module, "rank_highlights", fake_rank)
+        monkeypatch.setattr(
+            app_module.state, "store",
+            FakeStore([], source_files=["/videos/a.mp4", "/videos/b.mp4"]),
+        )
+
+        resp = client.get("/api/highlights")
+
+        assert resp.status_code == 200
+        assert fake_rank.calls[0]["source_files"] is None
+
+    def test_empty_folder_param_treated_as_whole_library(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        fake_rank = RecordingRankHighlights([])
+        monkeypatch.setattr(app_module, "rank_highlights", fake_rank)
+        monkeypatch.setattr(
+            app_module.state, "store",
+            FakeStore([], source_files=["/videos/a.mp4"]),
+        )
+
+        resp = client.get("/api/highlights", params={"folder": ""})
+
+        assert resp.status_code == 200
+        assert fake_rank.calls[0]["source_files"] is None
+
+    def test_folder_scope_restricts_source_files_to_in_scope_clips(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """Seed sidecar rows across folders and a store whose get_stats()
+        reports all indexed source files; the endpoint must resolve that
+        down to exactly the in-scope subset and pass it as source_files."""
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/root.mp4", folder=".")
+        sidecar.upsert_file("/videos/shoot-a/a1.mp4", folder="shoot-a")
+        sidecar.upsert_file("/videos/shoot-a/day1/a2.mp4", folder="shoot-a/day1")
+        sidecar.upsert_file("/videos/shoot-b/b1.mp4", folder="shoot-b")
+
+        fake_rank = RecordingRankHighlights([])
+        monkeypatch.setattr(app_module, "rank_highlights", fake_rank)
+        monkeypatch.setattr(
+            app_module.state, "store",
+            FakeStore([], source_files=[
+                "/videos/root.mp4", "/videos/shoot-a/a1.mp4",
+                "/videos/shoot-a/day1/a2.mp4", "/videos/shoot-b/b1.mp4",
+            ]),
+        )
+
+        resp = client.get("/api/highlights", params={"folder": "shoot-a"})
+
+        assert resp.status_code == 200
+        passed = fake_rank.calls[0]["source_files"]
+        assert passed == {"/videos/shoot-a/a1.mp4", "/videos/shoot-a/day1/a2.mp4"}
+
+    def test_folder_scope_ignores_source_file_missing_sidecar_row(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """A source_file the store knows about but the sidecar has no row
+        for (e.g. indexed before the M1 metadata pass reached it) must be
+        skipped rather than crashing the folder-scope lookup."""
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/shoot-a/known.mp4", folder="shoot-a")
+        # "/videos/shoot-a/unknown.mp4" is in the store's source_files but
+        # deliberately has no sidecar row.
+
+        fake_rank = RecordingRankHighlights([])
+        monkeypatch.setattr(app_module, "rank_highlights", fake_rank)
+        monkeypatch.setattr(
+            app_module.state, "store",
+            FakeStore([], source_files=[
+                "/videos/shoot-a/known.mp4", "/videos/shoot-a/unknown.mp4",
+            ]),
+        )
+
+        resp = client.get("/api/highlights", params={"folder": "shoot-a"})
+
+        assert resp.status_code == 200
+        assert fake_rank.calls[0]["source_files"] == {"/videos/shoot-a/known.mp4"}
+
+    def test_folder_with_no_matches_returns_empty(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/shoot-a/a1.mp4", folder="shoot-a")
+
+        fake_rank = RecordingRankHighlights([])
+        monkeypatch.setattr(app_module, "rank_highlights", fake_rank)
+        monkeypatch.setattr(
+            app_module.state, "store",
+            FakeStore([], source_files=["/videos/shoot-a/a1.mp4"]),
+        )
+
+        resp = client.get("/api/highlights", params={"folder": "shoot-c-nonexistent"})
+
+        assert resp.status_code == 200
+        assert resp.json() == {"results": []}
+        assert fake_rank.calls[0]["source_files"] == set()

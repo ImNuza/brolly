@@ -23,6 +23,7 @@ from fastapi import FastAPI, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
+from sentrysearch.highlights import rank_highlights
 from sentrysearch.local_embedder import LocalEmbedder
 from sentrysearch.store import SentryStore
 
@@ -529,6 +530,46 @@ def similar(
         exclude_file=str(p),
     )
     return {"query": f"similar to {os.path.basename(file)}", "results": results}
+
+
+def _highlight_result(h: dict) -> dict:
+    """Map one rank_highlights() dict (source_file/start_time/end_time/
+    similarity_score) onto the same per-file card shape /api/search
+    returns, via _build_result, so highlights render in the existing grid
+    with no special-casing on the frontend."""
+    ranges = [_range_dict(float(h["start_time"]), float(h["end_time"]), h["similarity_score"])]
+    return _build_result(h["source_file"], ranges)
+
+
+def _in_scope_source_files(folder: str) -> set[str]:
+    """Return the subset of state.store's indexed source files whose
+    sidecar folder is in scope for *folder*.
+
+    A source file the store knows about but with no sidecar row (not yet
+    reached by the M1 metadata pass) is skipped, since there is no folder to
+    check it against.
+    """
+    all_files = state.store.get_stats()["source_files"]
+    in_scope = set()
+    for sf in all_files:
+        meta = sidecar.get_file(sf)
+        if meta is not None and _folder_in_scope(meta.get("folder"), folder):
+            in_scope.add(sf)
+    return in_scope
+
+
+@app.get("/api/highlights")
+def highlights(n: int = 24, folder: str | None = None, method: str = "knn") -> dict:
+    """Surface the most visually distinctive clips without a text query,
+    optionally scoped to a folder. Query-less counterpart to /api/search:
+    same result-card shape, but no `query` field in the response.
+    """
+    folder = (folder or "").strip() or None
+    source_files = _in_scope_source_files(folder) if folder else None
+
+    raw_results = rank_highlights(state.store, count=n, method=method, source_files=source_files)
+    results = [_highlight_result(h) for h in raw_results]
+    return {"results": results}
 
 
 @app.get("/api/thumb")

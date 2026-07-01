@@ -177,3 +177,55 @@ class TestRankHighlights:
         )
         # The top hit should be that outlier (start_time = 21 * 30)
         assert results[0]["start_time"] == 630.0
+
+    def test_source_files_restricts_candidates_to_named_files(self, tmp_store):
+        """A small set of chunks spanning two source files: passing
+        source_files={file_a} must restrict candidates (and therefore every
+        returned result) to that one file, even though file_b's chunks would
+        otherwise also be eligible."""
+        rng = np.random.default_rng(3)
+        dim = 16
+        pad_to = 768
+        file_a_vecs = 0.02 * rng.standard_normal((4, dim)).astype(np.float32)
+        file_a_vecs[:, 0] += 1.0
+        file_b_vecs = 0.02 * rng.standard_normal((4, dim)).astype(np.float32)
+        file_b_vecs[:, 1] += 1.0
+        idx = 0
+        for i, vec in enumerate(file_a_vecs):
+            full = np.zeros(pad_to, dtype=np.float32)
+            full[:dim] = vec
+            _add_chunk(tmp_store, idx, full, source="file_a.mp4", start=i * 10.0)
+            idx += 1
+        for i, vec in enumerate(file_b_vecs):
+            full = np.zeros(pad_to, dtype=np.float32)
+            full[:dim] = vec
+            _add_chunk(tmp_store, idx, full, source="file_b.mp4", start=i * 10.0)
+            idx += 1
+
+        results = rank_highlights(
+            tmp_store, count=5, method="knn", neighbors=3,
+            dedupe_threshold=1.0, source_files={"file_a.mp4"},
+        )
+
+        assert results
+        assert all(r["source_file"] == "file_a.mp4" for r in results)
+
+    def test_source_files_none_is_unchanged_behavior(self, tmp_store):
+        """source_files=None (the default) must behave exactly like omitting
+        the parameter: whole-index ranking, unrestricted."""
+        self._populate(tmp_store)
+        baseline = rank_highlights(tmp_store, count=3, method="knn", neighbors=5,
+                                    dedupe_threshold=1.0)
+        explicit_none = rank_highlights(tmp_store, count=3, method="knn", neighbors=5,
+                                         dedupe_threshold=1.0, source_files=None)
+        assert baseline == explicit_none
+
+    def test_source_files_empty_after_mask_returns_empty(self, tmp_store):
+        """A source_files set that matches nothing in the index must return
+        an empty list, the same way the existing empty-candidate guard does,
+        rather than raising."""
+        self._populate(tmp_store)
+        results = rank_highlights(
+            tmp_store, count=3, source_files={"nonexistent_file.mp4"},
+        )
+        assert results == []
