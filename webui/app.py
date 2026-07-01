@@ -12,13 +12,14 @@ import hashlib
 import os
 import re
 import subprocess
+import tempfile
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from shutil import which
 from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
@@ -356,6 +357,63 @@ def folders() -> dict:
     return {"folders": sidecar.list_folders()}
 
 
+def _grouped_search(
+    embedding: list[float],
+    *,
+    n: int,
+    folder: str | None,
+    min_dur: float | None,
+    max_dur: float | None,
+    after: str | None,
+    before: str | None,
+    min_res: int | None,
+    group: bool,
+    exclude_file: str | None = None,
+) -> list[dict]:
+    """Run the shared search-and-grouping pipeline for any query embedding
+    (text, reference image, or an existing chunk's own embedding), so text
+    search, image search, and find-similar all render identically.
+
+    *exclude_file*, when given, drops every hit from that source file before
+    grouping. Find-similar uses this to keep the query clip's own file out
+    of its own results, since embedding a chunk and searching for it would
+    otherwise always return that same clip as the trivial top hit.
+    """
+    folder = (folder or "").strip() or None
+    filters_active = bool(
+        folder or min_dur is not None or max_dur is not None
+        or after or before or min_res is not None
+    )
+
+    # Always over-fetch: per-file grouping collapses multiple chunk hits from
+    # the same clip into one result, and an active filter (or exclude_file)
+    # can additionally drop candidates outright. Either way, post-processing
+    # can only shrink the n chunk hits down to fewer than n file results,
+    # never grow them, so asking the store for just n would under-fill the
+    # result set whenever some of the top n chunks share a file or fail a
+    # filter.
+    n_results = min(n * OVERFETCH, MAX_CANDIDATES)
+    hits = state.store.search(embedding, n_results=n_results)
+
+    if exclude_file is not None:
+        hits = [h for h in hits if h["source_file"] != exclude_file]
+
+    passing_hits = [
+        h for h in hits
+        if not filters_active or _hit_passes_filters(
+            h["source_file"], folder=folder, min_dur=min_dur, max_dur=max_dur,
+            after=after, before=before, min_res=min_res,
+        )
+    ]
+    # Group by file (one result per clip, ranked by that clip's best chunk),
+    # then trim to n FILES, not n chunks, so a clip that matched several
+    # times still only takes one of the n result slots.
+    results = _group_hits_by_file(passing_hits)[:n]
+    if group:
+        results = _cluster_duplicate_takes(results)
+    return results
+
+
 @app.get("/api/search")
 def search(
     q: str,
@@ -372,36 +430,105 @@ def search(
     if not q:
         return {"query": q, "results": []}
 
-    folder = (folder or "").strip() or None
-    filters_active = bool(
-        folder or min_dur is not None or max_dur is not None
-        or after or before or min_res is not None
-    )
-
     embedding = state.embedder.embed_query(q)
-    # Always over-fetch: per-file grouping collapses multiple chunk hits from
-    # the same clip into one result, and an active filter can additionally
-    # drop candidates outright. Either way, post-processing can only shrink
-    # the n chunk hits down to fewer than n file results, never grow them, so
-    # asking the store for just n would under-fill the result set whenever
-    # some of the top n chunks share a file or fail a filter.
-    n_results = min(n * OVERFETCH, MAX_CANDIDATES)
-    hits = state.store.search(embedding, n_results=n_results)
-
-    passing_hits = [
-        h for h in hits
-        if not filters_active or _hit_passes_filters(
-            h["source_file"], folder=folder, min_dur=min_dur, max_dur=max_dur,
-            after=after, before=before, min_res=min_res,
-        )
-    ]
-    # Group by file (one result per clip, ranked by that clip's best chunk),
-    # then trim to n FILES, not n chunks, so a clip that matched several
-    # times still only takes one of the n result slots.
-    results = _group_hits_by_file(passing_hits)[:n]
-    if group:
-        results = _cluster_duplicate_takes(results)
+    results = _grouped_search(
+        embedding, n=n, folder=folder, min_dur=min_dur, max_dur=max_dur,
+        after=after, before=before, min_res=min_res, group=group,
+    )
     return {"query": q, "results": results}
+
+
+_SUPPORTED_IMAGE_SUFFIXES = {
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".tif", ".tiff",
+}
+
+
+def _is_supported_image_upload(content_type: str | None, filename: str | None) -> bool:
+    """Return whether an uploaded file looks like a supported image: either
+    its content type starts with "image/", or its filename suffix is one of
+    the supported extensions. Either signal alone is enough, since browsers
+    and API clients are not always consistent about sending a content type."""
+    if content_type and content_type.startswith("image/"):
+        return True
+    if filename:
+        suffix = Path(filename).suffix.lower()
+        if suffix in _SUPPORTED_IMAGE_SUFFIXES:
+            return True
+    return False
+
+
+@app.post("/api/search_image")
+async def search_image(
+    file: UploadFile,
+    n: int = Form(24),
+    folder: str | None = Form(None),
+    min_dur: float | None = Form(None),
+    max_dur: float | None = Form(None),
+    after: str | None = Form(None),
+    before: str | None = Form(None),
+    min_res: int | None = Form(None),
+    group: bool = Form(False),
+) -> dict:
+    """Search by a reference image: embed the upload locally into the same
+    vector space as text search, then run the shared grouped-search pipeline.
+
+    The upload is written to a temp file only so embed_image (which needs a
+    filesystem path) can read it; the temp file is always removed afterward
+    and the image bytes are never sent anywhere off-device.
+    """
+    if not _is_supported_image_upload(file.content_type, file.filename):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported image type. Use jpg, jpeg, png, webp, gif, bmp, heic, tif, or tiff.",
+        )
+
+    suffix = Path(file.filename).suffix if file.filename else ""
+    fd, temp_path_str = tempfile.mkstemp(suffix=suffix)
+    temp_path = Path(temp_path_str)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(await file.read())
+        embedding = state.embedder.embed_image(str(temp_path))
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+    results = _grouped_search(
+        embedding, n=n, folder=folder, min_dur=min_dur, max_dur=max_dur,
+        after=after, before=before, min_res=min_res, group=group,
+    )
+    return {"query": file.filename or "image", "results": results}
+
+
+@app.get("/api/similar")
+def similar(
+    file: str,
+    start: float,
+    n: int = 24,
+    folder: str | None = None,
+    min_dur: float | None = None,
+    max_dur: float | None = None,
+    after: str | None = None,
+    before: str | None = None,
+    min_res: int | None = None,
+    group: bool = False,
+) -> dict:
+    """Find clips visually similar to an existing result's matched chunk.
+
+    The query clip's own file is excluded from the results (see
+    _grouped_search's exclude_file), since it would otherwise always be the
+    trivial top hit.
+    """
+    p = _safe_media_path(file)
+    embedding = state.store.get_chunk_embedding(str(p), start)
+    if embedding is None:
+        raise HTTPException(status_code=404, detail="No indexed chunk at that file and start time")
+
+    results = _grouped_search(
+        embedding, n=n, folder=folder, min_dur=min_dur, max_dur=max_dur,
+        after=after, before=before, min_res=min_res, group=group,
+        exclude_file=str(p),
+    )
+    return {"query": f"similar to {os.path.basename(file)}", "results": results}
 
 
 @app.get("/api/thumb")

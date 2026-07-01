@@ -260,6 +260,28 @@ class SentryStore:
         """Return the deterministic chunk ID used by this store."""
         return _make_chunk_id(source_file, start_time)
 
+    def get_chunk_embedding(self, source_file: str, start_time: float) -> list[float] | None:
+        """Return the stored embedding for the chunk at (source_file,
+        start_time), or None if no chunk matches.
+
+        Used by find-similar: the caller already knows which chunk a result
+        came from (from a prior search response) and needs that chunk's own
+        embedding to run a fresh similarity search against it.
+        """
+        results = self._collection.get(
+            where={"$and": [
+                {"source_file": source_file},
+                {"start_time": float(start_time)},
+            ]},
+            include=["embeddings"],
+            limit=1,
+        )
+        embeddings = results.get("embeddings")
+        if embeddings is None or len(embeddings) == 0:
+            return None
+        embedding = embeddings[0]
+        return embedding.tolist() if hasattr(embedding, "tolist") else list(embedding)
+
     def remove_file(self, source_file: str) -> int:
         """Remove all chunks for a given source file. Returns count removed."""
         results = self._collection.get(where={"source_file": source_file})

@@ -135,6 +135,35 @@ class TestSentryStore:
         removed = tmp_store.remove_file("nope.mp4")
         assert removed == 0
 
+    def test_get_chunk_embedding_returns_matching_vector(self, tmp_store):
+        emb = _make_embedding(seed=7.0)
+        tmp_store.add_chunk("c1", emb, {
+            "source_file": "v.mp4", "start_time": 5.0, "end_time": 8.0,
+        })
+        result = tmp_store.get_chunk_embedding("v.mp4", 5.0)
+        assert result is not None
+        assert len(result) == len(emb)
+        assert result == pytest.approx(emb)
+
+    def test_get_chunk_embedding_no_match_returns_none(self, tmp_store):
+        tmp_store.add_chunk("c1", _make_embedding(), {
+            "source_file": "v.mp4", "start_time": 5.0, "end_time": 8.0,
+        })
+        assert tmp_store.get_chunk_embedding("v.mp4", 99.0) is None
+        assert tmp_store.get_chunk_embedding("other.mp4", 5.0) is None
+
+    def test_get_chunk_embedding_distinguishes_same_file_different_start(self, tmp_store):
+        emb_a = _make_embedding(seed=1.0)
+        emb_b = _make_embedding(seed=2.0)
+        tmp_store.add_chunk("a", emb_a, {
+            "source_file": "v.mp4", "start_time": 0.0, "end_time": 30.0,
+        })
+        tmp_store.add_chunk("b", emb_b, {
+            "source_file": "v.mp4", "start_time": 30.0, "end_time": 60.0,
+        })
+        result = tmp_store.get_chunk_embedding("v.mp4", 30.0)
+        assert result == pytest.approx(emb_b)
+
     def test_self_similarity_near_one(self, tmp_store):
         emb = _make_embedding(seed=42.0)
         tmp_store.add_chunk("self", emb, {

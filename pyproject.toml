@@ -44,6 +44,7 @@ webui = [
     "fastapi>=0.115",
     "uvicorn>=0.30",
     "pytest>=7.0",
+    "python-multipart>=0.0.9",
 ]
 
 [project.scripts]

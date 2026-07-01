@@ -28,21 +28,32 @@ from fastapi.testclient import TestClient
 
 
 class FakeEmbedder:
-    """Stands in for LocalEmbedder: embed_query returns a fixed dummy vector."""
+    """Stands in for LocalEmbedder: embed_query/embed_image return a fixed
+    dummy vector, so tests never load the real Qwen3-VL model."""
 
     def embed_query(self, query_text: str, verbose: bool = False) -> list[float]:
         return [0.1, 0.2, 0.3]
 
+    def embed_image(self, image_path: str, verbose: bool = False) -> list[float]:
+        return [0.4, 0.5, 0.6]
+
 
 class FakeStore:
     """Stands in for SentryStore: search() returns a pre-seeded hit list,
-    trimmed to n_results the same way the real store trims to n."""
+    trimmed to n_results the same way the real store trims to n.
+    get_chunk_embedding() answers from an optional seeded {(file, start):
+    embedding} map, returning None for anything not seeded, matching the
+    real store's "no match" behavior."""
 
-    def __init__(self, hits: list[dict]):
+    def __init__(self, hits: list[dict], chunk_embeddings: dict | None = None):
         self._hits = hits
+        self._chunk_embeddings = chunk_embeddings or {}
 
     def search(self, query_embedding: list[float], n_results: int = 5) -> list[dict]:
         return self._hits[:n_results]
+
+    def get_chunk_embedding(self, source_file: str, start_time: float) -> list[float] | None:
+        return self._chunk_embeddings.get((source_file, start_time))
 
 
 def _hit(source_file: str, start: float, end: float, score: float) -> dict:
@@ -76,9 +87,25 @@ def isolated_data_dir(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def app_module(isolated_data_dir):
+def footage_root(tmp_path, monkeypatch):
+    """Point BROLL_FOOTAGE at a tmp dir, so tests that need a real file under
+    FOOTAGE_ROOT (for _safe_media_path's existence + containment check) never
+    touch the real BRolls/ footage folder. Depended on by app_module (below)
+    so the env var is always set before FOOTAGE_ROOT is computed at reload
+    time, regardless of whether the requesting test cares about it."""
+    root = tmp_path / "footage_root"
+    root.mkdir()
+    monkeypatch.setenv("BROLL_FOOTAGE", str(root))
+    return root
+
+
+@pytest.fixture
+def app_module(isolated_data_dir, footage_root):
     """Reload webui.app after sidecar is reloaded, so app's own `from webui
-    import sidecar` binding points at the same reloaded module instance."""
+    import sidecar` binding points at the same reloaded module instance.
+    Also depends on footage_root so FOOTAGE_ROOT (a module-level constant
+    computed at import time) always resolves to the tmp footage_root, never
+    the real BRolls/ folder."""
     from webui import app as app_module
 
     importlib.reload(app_module)
@@ -92,9 +119,32 @@ def client(app_module):
     return TestClient(app_module.app)
 
 
-def _install_fakes(app_module, monkeypatch, hits: list[dict]) -> None:
+def _install_fakes(
+    app_module, monkeypatch, hits: list[dict], chunk_embeddings: dict | None = None,
+) -> None:
     monkeypatch.setattr(app_module.state, "embedder", FakeEmbedder())
-    monkeypatch.setattr(app_module.state, "store", FakeStore(hits))
+    monkeypatch.setattr(app_module.state, "store", FakeStore(hits, chunk_embeddings))
+
+
+def _tiny_png_bytes() -> bytes:
+    """Build a minimal, valid 1x1 RGB PNG from scratch (stdlib zlib/struct
+    only, no Pillow dependency), for /api/search_image tests that need real
+    image bytes rather than an arbitrary byte string."""
+    import struct
+    import zlib
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data)) + tag + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    sig = b"\x89PNG\r\n\x1a\n"
+    ihdr = _chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+    raw_scanline = b"\x00" + b"\xff\x00\x00"  # filter byte + one red RGB pixel
+    idat = _chunk(b"IDAT", zlib.compress(raw_scanline, 9))
+    iend = _chunk(b"IEND", b"")
+    return sig + ihdr + idat + iend
 
 
 # ---------------------------------------------------------------------------
@@ -1013,3 +1063,335 @@ class TestApiSearchDuplicateGrouping:
         assert len(results) == 1
         assert results[0]["file"] == "/videos/shoot-a/take1.mp4"
         assert results[0].get("take_count", 1) == 1
+
+
+# ---------------------------------------------------------------------------
+# /api/search_image: search by reference image (M2.3)
+# ---------------------------------------------------------------------------
+
+
+class TestApiSearchImage:
+    def test_valid_image_returns_grouped_results(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """A supported image upload is embedded locally and routed through
+        the same grouped-result pipeline as /api/search, so the response
+        shape matches text search exactly."""
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/a.mp4", folder=".", duration=6.0)
+        hits = [_hit("/videos/a.mp4", 1.0, 4.0, 0.77)]
+        _install_fakes(app_module, monkeypatch, hits)
+
+        resp = client.post(
+            "/api/search_image",
+            files={"file": ("reference.png", _tiny_png_bytes(), "image/png")},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert set(data.keys()) == {"query", "results"}
+        assert len(data["results"]) == 1
+        result = data["results"][0]
+        assert set(result.keys()) == {
+            "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
+            "ranges",
+        }
+        assert result["file"] == "/videos/a.mp4"
+        assert result["score"] == 0.77
+
+    def test_query_field_reflects_uploaded_filename(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        _install_fakes(app_module, monkeypatch, [])
+
+        resp = client.post(
+            "/api/search_image",
+            files={"file": ("my-reference.png", _tiny_png_bytes(), "image/png")},
+        )
+
+        assert resp.status_code == 200
+        assert "my-reference.png" in resp.json()["query"]
+
+    def test_embed_image_receives_a_real_temp_file_then_it_is_removed(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """embed_image must be called with a path to a real file on disk (so
+        the model can actually load it), and that temp file must be deleted
+        afterward so no upload lingers on disk once the request completes."""
+        import os
+
+        seen_paths = []
+
+        class RecordingEmbedder(FakeEmbedder):
+            def embed_image(self, image_path: str, verbose: bool = False) -> list[float]:
+                assert os.path.exists(image_path)
+                seen_paths.append(image_path)
+                return [0.4, 0.5, 0.6]
+
+        monkeypatch.setattr(app_module.state, "embedder", RecordingEmbedder())
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+
+        resp = client.post(
+            "/api/search_image",
+            files={"file": ("reference.png", _tiny_png_bytes(), "image/png")},
+        )
+
+        assert resp.status_code == 200
+        assert len(seen_paths) == 1
+        assert not os.path.exists(seen_paths[0])
+
+    def test_unsupported_upload_rejected_with_400_and_runs_no_search(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """A non-image upload (a .txt payload here) must be rejected before
+        any embedding or search happens."""
+        called = {"embed_image": False}
+
+        class TrackingEmbedder(FakeEmbedder):
+            def embed_image(self, image_path: str, verbose: bool = False) -> list[float]:
+                called["embed_image"] = True
+                return super().embed_image(image_path)
+
+        monkeypatch.setattr(app_module.state, "embedder", TrackingEmbedder())
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+
+        resp = client.post(
+            "/api/search_image",
+            files={"file": ("notes.txt", b"just some plain text", "text/plain")},
+        )
+
+        assert resp.status_code == 400
+        assert called["embed_image"] is False
+
+    def test_unsupported_extension_with_missing_content_type_still_rejected(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """Validation also falls back to the filename suffix, so an upload
+        with no usable content type is still correctly rejected."""
+        called = {"embed_image": False}
+
+        class TrackingEmbedder(FakeEmbedder):
+            def embed_image(self, image_path: str, verbose: bool = False) -> list[float]:
+                called["embed_image"] = True
+                return super().embed_image(image_path)
+
+        monkeypatch.setattr(app_module.state, "embedder", TrackingEmbedder())
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+
+        resp = client.post(
+            "/api/search_image",
+            files={"file": ("archive.zip", b"PK\x03\x04fake zip bytes", "application/octet-stream")},
+        )
+
+        assert resp.status_code == 400
+        assert called["embed_image"] is False
+
+    def test_supported_extension_accepted_even_with_generic_content_type(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """A supported file extension (.jpg here) is accepted even when the
+        browser/client sends a generic content type, since validation checks
+        content type OR extension, not both."""
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/a.mp4", folder=".", duration=6.0)
+        _install_fakes(app_module, monkeypatch, [_hit("/videos/a.mp4", 0.0, 3.0, 0.5)])
+
+        resp = client.post(
+            "/api/search_image",
+            files={
+                "file": ("reference.jpg", _tiny_png_bytes(), "application/octet-stream"),
+            },
+        )
+
+        assert resp.status_code == 200
+
+    def test_folder_and_filter_params_apply_to_image_search(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """/api/search_image accepts the same optional folder/filter/group
+        params as /api/search and routes them through the same helpers."""
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/shoot-a/in.mp4", folder="shoot-a", duration=5.0)
+        sidecar.upsert_file("/videos/shoot-b/out.mp4", folder="shoot-b", duration=5.0)
+        hits = [
+            _hit("/videos/shoot-a/in.mp4", 0.0, 5.0, 0.9),
+            _hit("/videos/shoot-b/out.mp4", 0.0, 5.0, 0.95),
+        ]
+        _install_fakes(app_module, monkeypatch, hits)
+
+        resp = client.post(
+            "/api/search_image",
+            data={"folder": "shoot-a"},
+            files={"file": ("reference.png", _tiny_png_bytes(), "image/png")},
+        )
+
+        assert resp.status_code == 200
+        files = [r["file"] for r in resp.json()["results"]]
+        assert files == ["/videos/shoot-a/in.mp4"]
+
+    def test_n_param_trims_grouped_results(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        hits = []
+        for i in range(5):
+            path = f"/videos/clip{i:03d}.mp4"
+            sidecar.upsert_file(path, folder=".", duration=5.0)
+            hits.append(_hit(path, 0.0, 5.0, 0.9 - i * 0.01))
+        _install_fakes(app_module, monkeypatch, hits)
+
+        resp = client.post(
+            "/api/search_image",
+            data={"n": "2"},
+            files={"file": ("reference.png", _tiny_png_bytes(), "image/png")},
+        )
+
+        assert resp.status_code == 200
+        assert len(resp.json()["results"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# /api/similar: find similar clips to an existing result (M2.3)
+# ---------------------------------------------------------------------------
+
+
+class TestApiSimilar:
+    def test_seeded_chunk_returns_grouped_results_excluding_own_file(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        """The query clip's own file must never appear in its own find
+        similar results, since it would otherwise be the trivial top hit."""
+        sidecar = isolated_data_dir
+        query_file = footage_root / "query.mp4"
+        query_file.write_bytes(b"fake video bytes")
+        other_file = footage_root / "other.mp4"
+        other_file.write_bytes(b"fake video bytes")
+
+        sidecar.upsert_file(str(query_file), folder=".", duration=6.0)
+        sidecar.upsert_file(str(other_file), folder=".", duration=6.0)
+
+        seeded_embedding = [0.9, 0.1, 0.0]
+        hits = [
+            _hit(str(query_file), 2.0, 5.0, 1.0),
+            _hit(str(other_file), 0.0, 3.0, 0.82),
+        ]
+        _install_fakes(
+            app_module, monkeypatch, hits,
+            chunk_embeddings={(str(query_file), 2.0): seeded_embedding},
+        )
+
+        resp = client.get(
+            "/api/similar", params={"file": str(query_file), "start": 2.0},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert set(data.keys()) == {"query", "results"}
+        files = [r["file"] for r in data["results"]]
+        assert files == [str(other_file)]
+        assert str(query_file) not in files
+
+    def test_result_shape_matches_standard_grouped_results(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        query_file = footage_root / "query.mp4"
+        query_file.write_bytes(b"fake video bytes")
+        other_file = footage_root / "other.mp4"
+        other_file.write_bytes(b"fake video bytes")
+
+        sidecar.upsert_file(str(query_file), folder=".", duration=6.0)
+        sidecar.upsert_file(str(other_file), folder=".", duration=6.0)
+
+        hits = [_hit(str(other_file), 1.0, 4.0, 0.7)]
+        _install_fakes(
+            app_module, monkeypatch, hits,
+            chunk_embeddings={(str(query_file), 0.0): [0.5, 0.5, 0.5]},
+        )
+
+        resp = client.get("/api/similar", params={"file": str(query_file), "start": 0.0})
+
+        assert resp.status_code == 200
+        result = resp.json()["results"][0]
+        assert set(result.keys()) == {
+            "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
+            "ranges",
+        }
+
+    def test_query_field_notes_it_is_a_similarity_search(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        query_file = footage_root / "reference-clip.mp4"
+        query_file.write_bytes(b"fake video bytes")
+        sidecar.upsert_file(str(query_file), folder=".", duration=6.0)
+
+        _install_fakes(
+            app_module, monkeypatch, [],
+            chunk_embeddings={(str(query_file), 0.0): [0.5, 0.5, 0.5]},
+        )
+
+        resp = client.get("/api/similar", params={"file": str(query_file), "start": 0.0})
+
+        assert resp.status_code == 200
+        query_text = resp.json()["query"]
+        assert "reference-clip.mp4" in query_text
+        assert "-" * 3 not in query_text  # no em dash / triple-hyphen stand-in
+
+    def test_folder_and_filter_params_apply(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        query_file = footage_root / "query.mp4"
+        query_file.write_bytes(b"fake video bytes")
+        in_scope = footage_root / "in.mp4"
+        in_scope.write_bytes(b"fake video bytes")
+        out_of_scope = footage_root / "out.mp4"
+        out_of_scope.write_bytes(b"fake video bytes")
+
+        sidecar.upsert_file(str(query_file), folder="shoot-a", duration=6.0)
+        sidecar.upsert_file(str(in_scope), folder="shoot-a", duration=6.0)
+        sidecar.upsert_file(str(out_of_scope), folder="shoot-b", duration=6.0)
+
+        hits = [
+            _hit(str(in_scope), 0.0, 3.0, 0.9),
+            _hit(str(out_of_scope), 0.0, 3.0, 0.95),
+        ]
+        _install_fakes(
+            app_module, monkeypatch, hits,
+            chunk_embeddings={(str(query_file), 0.0): [0.5, 0.5, 0.5]},
+        )
+
+        resp = client.get(
+            "/api/similar",
+            params={"file": str(query_file), "start": 0.0, "folder": "shoot-a"},
+        )
+
+        assert resp.status_code == 200
+        files = [r["file"] for r in resp.json()["results"]]
+        assert files == [str(in_scope)]
+
+    def test_unknown_chunk_returns_404(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        query_file = footage_root / "query.mp4"
+        query_file.write_bytes(b"fake video bytes")
+        isolated_data_dir.upsert_file(str(query_file), folder=".", duration=6.0)
+        _install_fakes(app_module, monkeypatch, [])  # no chunk_embeddings seeded
+
+        resp = client.get(
+            "/api/similar", params={"file": str(query_file), "start": 123.0},
+        )
+
+        assert resp.status_code == 404
+
+    def test_file_outside_footage_root_returns_403(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        _install_fakes(app_module, monkeypatch, [])
+
+        resp = client.get(
+            "/api/similar", params={"file": "/etc/passwd", "start": 0.0},
+        )
+
+        assert resp.status_code == 403
