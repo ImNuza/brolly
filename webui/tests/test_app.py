@@ -17,6 +17,8 @@ seeded here never touch the real ~/.sentrysearch/broll_data.
 from __future__ import annotations
 
 import importlib
+import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -114,12 +116,27 @@ def footage_root(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def app_module(isolated_data_dir, footage_root):
+def export_root(tmp_path, monkeypatch):
+    """Point BROLL_EXPORT_DIR at a tmp dir, so /api/export tests never write
+    under the real default (~/broll-exports). Depended on by app_module
+    (below) so the env var is always set before EXPORT_ROOT (a module-level
+    constant computed at import time) is computed at reload time, regardless
+    of whether the requesting test cares about it. Unlike footage_root, the
+    directory itself is NOT pre-created here: the endpoint is responsible for
+    creating the export root on demand, and a test asserting that behavior
+    needs the directory to not already exist."""
+    root = tmp_path / "export_root"
+    monkeypatch.setenv("BROLL_EXPORT_DIR", str(root))
+    return root
+
+
+@pytest.fixture
+def app_module(isolated_data_dir, footage_root, export_root):
     """Reload webui.app after sidecar is reloaded, so app's own `from webui
     import sidecar` binding points at the same reloaded module instance.
-    Also depends on footage_root so FOOTAGE_ROOT (a module-level constant
-    computed at import time) always resolves to the tmp footage_root, never
-    the real BRolls/ folder."""
+    Also depends on footage_root and export_root so FOOTAGE_ROOT/EXPORT_ROOT
+    (module-level constants computed at import time) always resolve to tmp
+    dirs, never the real BRolls/ folder or the real ~/broll-exports."""
     from webui import app as app_module
 
     importlib.reload(app_module)
@@ -1955,6 +1972,64 @@ class TestApiSearchTextCardShape:
 
 
 # ---------------------------------------------------------------------------
+# /api/reveal: open Finder at a file, scoped to FOOTAGE_ROOT (original
+# behavior) or EXPORT_ROOT (M4.2, so the export tray's reveal action has
+# somewhere valid to point at a just-written destination).
+# ---------------------------------------------------------------------------
+
+
+class TestApiReveal:
+    def test_reveals_a_file_under_footage_root(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        called = {}
+
+        def fake_run(cmd, **kwargs):
+            called["cmd"] = cmd
+
+        monkeypatch.setattr(app_module.subprocess, "run", fake_run)
+
+        resp = client.post("/api/reveal", json={"file": str(clip)})
+
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True}
+        assert called["cmd"] == ["open", "-R", str(clip.resolve())]
+
+    def test_reveals_a_path_under_export_root(
+        self, app_module, export_root, client, monkeypatch
+    ):
+        """The export tray's reveal action targets an /api/export
+        destination, which lives under EXPORT_ROOT, not FOOTAGE_ROOT."""
+        export_root.mkdir(parents=True, exist_ok=True)
+        dest = export_root / "my-edit"
+        dest.mkdir()
+        called = {}
+
+        def fake_run(cmd, **kwargs):
+            called["cmd"] = cmd
+
+        monkeypatch.setattr(app_module.subprocess, "run", fake_run)
+
+        resp = client.post("/api/reveal", json={"file": str(dest)})
+
+        assert resp.status_code == 200
+        assert called["cmd"] == ["open", "-R", str(dest.resolve())]
+
+    def test_path_outside_both_roots_returns_403(self, app_module, client):
+        resp = client.post("/api/reveal", json={"file": "/etc/passwd"})
+        assert resp.status_code == 403
+
+    def test_missing_path_under_footage_root_returns_404(
+        self, app_module, footage_root, client
+    ):
+        missing = footage_root / "does-not-exist.mp4"
+        resp = client.post("/api/reveal", json={"file": str(missing)})
+        assert resp.status_code == 404
+
+
+# ---------------------------------------------------------------------------
 # /api/collections: create, list, delete (M4.1)
 # ---------------------------------------------------------------------------
 
@@ -2251,3 +2326,459 @@ class TestApiFavorites:
         client.post("/api/favorites", json={"file": str(clip)})
 
         assert len(client.get("/api/favorites").json()["results"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# /api/export: send a selection to a video editor, as a symlinked folder or
+# a best-effort FCPXML import list (M4.2)
+# ---------------------------------------------------------------------------
+
+
+class TestApiExportFolder:
+    def test_creates_destination_subfolder_with_one_entry_per_clip(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip_a = footage_root / "a.mp4"
+        clip_a.write_bytes(b"fake video bytes a")
+        clip_b = footage_root / "b.mp4"
+        clip_b.write_bytes(b"fake video bytes b")
+
+        resp = client.post(
+            "/api/export",
+            json={
+                "items": [{"file": str(clip_a), "start": 1.0}, {"file": str(clip_b), "start": None}],
+                "mode": "folder",
+                "name": "my-edit",
+            },
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is True
+        assert data["mode"] == "folder"
+        assert data["count"] == 2
+        dest = Path(data["path"])
+        assert dest == export_root / "my-edit"
+        assert dest.is_dir()
+        entries = sorted(p.name for p in dest.iterdir())
+        assert entries == ["a.mp4", "b.mp4"]
+
+    def test_entries_resolve_to_the_original_source_files(
+        self, app_module, footage_root, export_root, client
+    ):
+        """Folder export links to (does not copy) the source files: each
+        entry, once resolved, must point back at the real clip on disk."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder", "name": "out"},
+        )
+
+        assert resp.status_code == 200
+        dest = Path(resp.json()["path"])
+        linked = dest / "clip.mp4"
+        assert linked.resolve() == clip.resolve()
+        # A real symlink, not a copy: readable content matches, and it is
+        # reported as a link rather than an independent regular file.
+        assert linked.is_symlink()
+
+    def test_response_reports_path_and_count(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder", "name": "out"},
+        )
+
+        data = resp.json()
+        assert set(data.keys()) == {"ok", "mode", "path", "count"}
+        assert data["count"] == 1
+
+    def test_export_root_is_created_if_missing(
+        self, app_module, footage_root, export_root, client
+    ):
+        assert not export_root.exists()
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder", "name": "out"},
+        )
+
+        assert resp.status_code == 200
+        assert export_root.exists()
+
+    def test_missing_name_uses_a_stable_default(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder"},
+        )
+
+        assert resp.status_code == 200
+        dest = Path(resp.json()["path"])
+        assert dest.parent == export_root
+        assert dest.name  # some non-empty default folder name
+        assert dest.is_dir()
+
+    def test_repeated_export_with_same_name_disambiguates_rather_than_overwrites(
+        self, app_module, footage_root, export_root, client
+    ):
+        """Two clips with the same basename in one selection (or two exports
+        into the same destination name) must not silently clobber one
+        another's symlink."""
+        folder_a = footage_root / "shoot-a"
+        folder_a.mkdir()
+        folder_b = footage_root / "shoot-b"
+        folder_b.mkdir()
+        clip_a = folder_a / "clip.mp4"
+        clip_a.write_bytes(b"from shoot a")
+        clip_b = folder_b / "clip.mp4"
+        clip_b.write_bytes(b"from shoot b")
+
+        resp = client.post(
+            "/api/export",
+            json={
+                "items": [{"file": str(clip_a), "start": 0.0}, {"file": str(clip_b), "start": 0.0}],
+                "mode": "folder",
+                "name": "collision",
+            },
+        )
+
+        assert resp.status_code == 200
+        dest = Path(resp.json()["path"])
+        entries = list(dest.iterdir())
+        assert len(entries) == 2
+        # Both original files must still be reachable, resolved back to two
+        # distinct sources, not one entry overwriting the other.
+        resolved = {p.resolve() for p in entries}
+        assert resolved == {clip_a.resolve(), clip_b.resolve()}
+
+    def test_does_not_modify_or_move_the_source_file(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"original bytes")
+
+        client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder", "name": "out"},
+        )
+
+        assert clip.exists()
+        assert clip.read_bytes() == b"original bytes"
+
+
+class TestApiExportFcpxml:
+    def test_writes_an_fcpxml_file_under_the_export_root(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 5.0}], "mode": "fcpxml", "name": "edit-list"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is True
+        assert data["mode"] == "fcpxml"
+        assert data["count"] == 1
+        out = Path(data["path"])
+        assert out.exists()
+        assert out.suffix == ".fcpxml"
+        assert out.parent == export_root / "edit-list"
+
+    def test_fcpxml_is_well_formed_xml(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 2.5}], "mode": "fcpxml", "name": "edit-list"},
+        )
+
+        out = Path(resp.json()["path"])
+        # Must parse without error: a light structural assertion, since this
+        # is best-effort and not validated against a real NLE here.
+        ET.parse(out)
+
+    def test_fcpxml_references_each_selected_clip_by_path(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip_a = footage_root / "a.mp4"
+        clip_a.write_bytes(b"fake video bytes a")
+        clip_b = footage_root / "b.mp4"
+        clip_b.write_bytes(b"fake video bytes b")
+
+        resp = client.post(
+            "/api/export",
+            json={
+                "items": [{"file": str(clip_a), "start": 0.0}, {"file": str(clip_b), "start": 3.0}],
+                "mode": "fcpxml",
+                "name": "edit-list",
+            },
+        )
+
+        out = Path(resp.json()["path"])
+        text = out.read_text()
+        assert str(clip_a) in text or clip_a.name in text
+        assert str(clip_b) in text or clip_b.name in text
+
+    def test_fcpxml_carries_the_start_in_point_where_given(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 12.5}], "mode": "fcpxml", "name": "edit-list"},
+        )
+
+        out = Path(resp.json()["path"])
+        tree = ET.parse(out)
+        # The in-point must show up somewhere in the document as a rational
+        # FCPXML time value derived from start=12.5s; exact element shape is
+        # an implementation detail, so just confirm the number surfaces.
+        text = ET.tostring(tree.getroot(), encoding="unicode")
+        assert "12.5" in text or "25/2" in text or "125/10" in text or "375/30" in text
+
+    def test_fcpxml_omitted_start_defaults_without_erroring(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": None}], "mode": "fcpxml", "name": "edit-list"},
+        )
+
+        assert resp.status_code == 200
+        ET.parse(Path(resp.json()["path"]))
+
+    def test_fcpxml_mode_does_not_create_symlinks(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "fcpxml", "name": "edit-list"},
+        )
+
+        dest = Path(resp.json()["path"]).parent
+        symlinks = [p for p in dest.iterdir() if p.is_symlink()]
+        assert symlinks == []
+
+
+class TestApiExportEmptySelection:
+    def test_empty_items_returns_400_with_prompt_message(
+        self, app_module, export_root, client
+    ):
+        resp = client.post(
+            "/api/export", json={"items": [], "mode": "folder", "name": "out"},
+        )
+
+        assert resp.status_code == 400
+        assert "select" in resp.json()["detail"].lower()
+
+    def test_empty_selection_writes_nothing(self, app_module, export_root, client):
+        client.post("/api/export", json={"items": [], "mode": "folder", "name": "out"})
+
+        assert not export_root.exists() or not any(export_root.iterdir())
+
+    def test_empty_selection_returns_400_for_fcpxml_mode_too(
+        self, app_module, export_root, client
+    ):
+        resp = client.post(
+            "/api/export", json={"items": [], "mode": "fcpxml", "name": "out"},
+        )
+
+        assert resp.status_code == 400
+
+
+class TestApiExportNameSanitization:
+    def test_path_traversal_name_does_not_escape_export_root(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder", "name": "../etc"},
+        )
+
+        assert resp.status_code == 200
+        dest = Path(resp.json()["path"])
+        # However sanitized, the destination must resolve inside export_root.
+        dest.resolve().relative_to(export_root.resolve())
+        assert not (export_root.parent / "etc").exists()
+
+    def test_absolute_path_name_does_not_escape_export_root(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder", "name": "/etc/passwd"},
+        )
+
+        assert resp.status_code == 200
+        dest = Path(resp.json()["path"])
+        dest.resolve().relative_to(export_root.resolve())
+
+    def test_name_with_slashes_does_not_create_nested_directories_outside_root(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder", "name": "a/b/c"},
+        )
+
+        assert resp.status_code == 200
+        dest = Path(resp.json()["path"])
+        dest.resolve().relative_to(export_root.resolve())
+        # Sanitized to a single path segment directly under export_root, not
+        # an escaping or arbitrarily nested path.
+        assert dest.parent == export_root
+
+    def test_multiple_traversal_segments_still_contained(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={
+                "items": [{"file": str(clip), "start": 0.0}],
+                "mode": "folder",
+                "name": "../../../../etc",
+            },
+        )
+
+        assert resp.status_code == 200
+        dest = Path(resp.json()["path"])
+        dest.resolve().relative_to(export_root.resolve())
+
+    def test_bare_dot_dot_name_falls_back_to_default_rather_than_climbing_a_directory(
+        self, app_module, footage_root, export_root, client
+    ):
+        """A name of exactly ".." is the one case Path(...).name does NOT
+        strip down to a safe leftover: Path("..").name is literally "..",
+        the traversal token itself, not "" or ".". Regression test for that
+        specific gap: it must still resolve inside export_root, not one
+        level above it."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder", "name": ".."},
+        )
+
+        assert resp.status_code == 200
+        dest = Path(resp.json()["path"])
+        dest.resolve().relative_to(export_root.resolve())
+        assert not (export_root.parent / "clip.mp4").exists()
+
+    def test_dot_name_falls_back_to_default(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder", "name": "."},
+        )
+
+        assert resp.status_code == 200
+        dest = Path(resp.json()["path"])
+        dest.resolve().relative_to(export_root.resolve())
+
+
+class TestApiExportOutsideFootageRoot:
+    def test_file_outside_footage_root_returns_403(
+        self, app_module, footage_root, export_root, client
+    ):
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": "/etc/passwd", "start": 0.0}], "mode": "folder", "name": "out"},
+        )
+
+        assert resp.status_code == 403
+
+    def test_one_bad_item_rejects_the_whole_export_and_writes_nothing(
+        self, app_module, footage_root, export_root, client
+    ):
+        """A mixed selection (one valid clip, one outside FOOTAGE_ROOT) must
+        fail the whole request rather than partially exporting, so the user
+        never gets a silently incomplete export folder."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={
+                "items": [
+                    {"file": str(clip), "start": 0.0},
+                    {"file": "/etc/passwd", "start": 0.0},
+                ],
+                "mode": "folder",
+                "name": "out",
+            },
+        )
+
+        assert resp.status_code == 403
+        assert not export_root.exists() or not any(export_root.iterdir())
+
+    def test_missing_file_under_footage_root_returns_404(
+        self, app_module, footage_root, export_root, client
+    ):
+        missing = footage_root / "does-not-exist.mp4"
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(missing), "start": 0.0}], "mode": "folder", "name": "out"},
+        )
+
+        assert resp.status_code == 404
+
+
+class TestApiExportInvalidMode:
+    def test_unsupported_mode_is_rejected(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "premiere-xml", "name": "out"},
+        )
+
+        assert resp.status_code == 422

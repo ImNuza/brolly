@@ -313,6 +313,64 @@
   }
   .collections-btn:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
 
+  /* Select-mode toggle, same treatment as collections-btn; turns active
+     styling on while multi-select for export is on. */
+  .select-btn {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase;
+    color: var(--muted); background: transparent;
+    border: 1px solid var(--line-2); border-radius: 999px;
+    padding: 8px 16px; cursor: pointer; transition: all 0.2s ease;
+  }
+  .select-btn:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+  .select-btn.active { color: #1a0d05; background: var(--accent); border-color: transparent; }
+
+  /* Selection checkbox overlaid on a card's thumbnail, only shown while
+     select mode is active. Clicking the thumb in select mode toggles
+     selection instead of opening the preview (see the thumb click handler). */
+  .card.selectable .thumb { cursor: default; }
+  .select-check {
+    position: absolute; top: 10px; right: 10px; z-index: 2;
+    width: 26px; height: 26px; border-radius: 7px;
+    background: rgba(10,10,12,0.75); backdrop-filter: blur(6px);
+    border: 1.5px solid var(--line-2);
+    display: none; align-items: center; justify-content: center;
+    color: transparent; transition: all 0.16s ease;
+  }
+  .card.selectable .select-check { display: flex; }
+  .card.selected .select-check { background: var(--accent); border-color: transparent; color: #1a0d05; }
+  .card.selected { outline: 2px solid var(--accent); outline-offset: -1px; }
+
+  /* Export tray: fixed bottom bar, shows the current selection and the two
+     export actions. Hidden entirely outside select mode or when nothing is
+     selected, mirroring the modal's .open convention. */
+  .export-tray {
+    position: fixed; left: 50%; bottom: 24px; z-index: 45;
+    transform: translateX(-50%) translateY(120%);
+    display: flex; align-items: center; gap: 14px;
+    background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 14px;
+    padding: 14px 18px; box-shadow: 0 30px 80px -30px rgba(0,0,0,0.9);
+    transition: transform 0.28s cubic-bezier(0.2,0.7,0.2,1);
+    max-width: calc(100vw - 40px);
+  }
+  .export-tray.open { transform: translateX(-50%) translateY(0); }
+  .export-tray .et-count {
+    font-family: var(--mono); font-size: 12.5px; color: var(--muted); white-space: nowrap;
+  }
+  .export-tray .et-count b { color: var(--text); font-weight: 500; }
+  .export-tray input {
+    font-family: var(--sans); font-size: 13.5px; color: var(--text);
+    background: var(--bg-3); border: 1px solid var(--line-2); border-radius: 8px;
+    padding: 9px 12px; outline: none; width: 160px; transition: border-color 0.2s ease;
+  }
+  .export-tray input:focus { border-color: var(--accent); }
+  .export-tray .et-acts { display: flex; gap: 8px; }
+  .export-tray .et-clear {
+    width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center;
+    background: var(--bg-3); border: 1px solid var(--line); color: var(--muted);
+    cursor: pointer; transition: all 0.16s ease; flex: none;
+  }
+  .export-tray .et-clear:hover { color: var(--text); border-color: var(--accent); }
+
   /* Collections sidebar: a slide-in panel listing Favorites + user collections */
   .sidebar-overlay {
     position: fixed; inset: 0; z-index: 40; display: none;
@@ -532,6 +590,7 @@
       <div class="status">
         <div class="count" id="count">&nbsp;</div>
         <div style="display:flex; gap:8px;">
+          <button class="select-btn" id="selectModeBtn" type="button" title="Select clips to export to an editor">Select</button>
           <button class="collections-btn" id="collectionsBtn" type="button">Collections</button>
           <button class="reindex-btn" id="reindex">Re-index</button>
         </div>
@@ -655,6 +714,17 @@
     </div>
   </div>
 
+  <div class="export-tray" id="exportTray">
+    <div class="et-count" id="etCount"><b>0</b> selected</div>
+    <input id="etName" type="text" placeholder="export name..." autocomplete="off" />
+    <div class="et-acts">
+      <button class="btn" id="etFolder" type="button" title="Gather the selected source files into a folder">Export as folder</button>
+      <button class="btn primary" id="etFcpxml" type="button" title="Write an FCPXML import list DaVinci or Premiere can open">Export as list</button>
+      <button class="et-clear" id="etReveal" type="button" title="Reveal the last export in Finder" style="display:none;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></button>
+    </div>
+    <button class="et-clear" id="etClear" type="button" title="Clear selection"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+  </div>
+
   <div class="toast" id="toast"></div>
 
 <script>
@@ -678,6 +748,17 @@
   // favorited on later searches (including a card re-render triggered by a
   // fresh search after the toggle).
   let favoritedFiles = new Set();
+
+  // Export selection: whether select mode is on (checkboxes visible on
+  // cards) and which clips are currently picked, keyed by file path so
+  // toggling a card twice is idempotent and export-tray-count math is a
+  // plain Map size. Each entry keeps the card's primary start (the matched
+  // in-point) alongside the file, so /api/export gets a timecode without a
+  // second lookup. Selection persists across a fresh search or mode toggle
+  // (cleared only by the tray's own clear action or a completed export), so
+  // picking clips across several searches into one export works.
+  let selectMode = false;
+  let selectedItems = new Map();
 
   // Search mode: "scene" hits /api/search (vector, the default), "ocr" and
   // "speech" hit /api/search_text (lexical FTS over sidecar segments) with
@@ -946,7 +1027,17 @@
     }
   }
 
+  // The arguments render() was last called with, so toggling select mode
+  // can redraw the same grid (picking up/losing each card's checkbox)
+  // without a network round trip. null until the first render() call.
+  let lastRender = null;
+
+  function reRenderCurrentResults() {
+    if (lastRender) render(lastRender.results, lastRender.scopedOrFiltered);
+  }
+
   function render(results, scopedOrFiltered) {
+    lastRender = { results, scopedOrFiltered };
     $("rn").textContent = results.length + (results.length === 1 ? " clip" : " clips");
     if (!results.length) {
       stage.innerHTML = scopedOrFiltered
@@ -965,12 +1056,16 @@
       // more useful here than a bare score.
       const isTextResult = Array.isArray(res.matched);
       const secondaryRanges = (res.ranges || []).slice(1);
+      const isSelected = selectedItems.has(res.file);
       const card = document.createElement("div");
-      card.className = "card";
+      card.className = "card" + (selectMode ? " selectable" : "") + (isSelected ? " selected" : "");
       card.style.animationDelay = (i * 45) + "ms";
       card.innerHTML =
         '<div class="thumb">' +
           '<img loading="lazy" alt="' + res.filename + '" src="' + res.thumb + '" />' +
+          '<div class="select-check" data-act="select">' +
+            '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>' +
+          '</div>' +
           '<div class="score ' + scoreClass + '">' + res.score.toFixed(2) + '</div>' +
           (takeCount > 1
             ? '<div class="takes-badge" data-act="toggle-takes">' + takeCount + ' takes</div>'
@@ -996,6 +1091,7 @@
       card.querySelector("img").addEventListener("load", (e) => e.target.classList.add("loaded"));
       card.querySelector(".thumb").addEventListener("click", (e) => {
         if (e.target.closest('[data-act="toggle-takes"]')) return;
+        if (selectMode) { toggleSelected(res, card); return; }
         openViewer(res);
       });
       card.querySelector('[data-act="find-similar"]').addEventListener("click", (e) => { e.stopPropagation(); findSimilar(res); });
@@ -1158,6 +1254,95 @@
       }
       btn.classList.toggle("favorited", !wasFavorited);
     } catch (e) { toast("Could not update favorite"); }
+  }
+
+  // ---------------------------------------------------------------------
+  // Export to editor: multi-select clips across one or more searches, then
+  // send the selection to /api/export as a symlinked folder (reliable) or a
+  // best-effort FCPXML import list. selectedItems is keyed by file so
+  // re-selecting the same clip from a later search (or from find-similar)
+  // never double-counts it; each entry keeps the card's matched start as the
+  // clip's in-point, same value copy-timecode and the preview seek use.
+  // ---------------------------------------------------------------------
+
+  function toggleSelectMode() {
+    selectMode = !selectMode;
+    $("selectModeBtn").classList.toggle("active", selectMode);
+    if (!selectMode) {
+      selectedItems.clear();
+      updateExportTray();
+    }
+    // Re-render the current grid so every card picks up/loses its checkbox;
+    // there is no separate "selectable" data source to diff against, so a
+    // full re-render is simplest and the grid is small enough (n<=24) that
+    // this is cheap.
+    reRenderCurrentResults();
+  }
+
+  function toggleSelected(res, cardEl) {
+    if (selectedItems.has(res.file)) {
+      selectedItems.delete(res.file);
+      cardEl.classList.remove("selected");
+    } else {
+      selectedItems.set(res.file, { file: res.file, start: res.start });
+      cardEl.classList.add("selected");
+    }
+    updateExportTray();
+  }
+
+  function updateExportTray() {
+    const count = selectedItems.size;
+    $("etCount").innerHTML = "<b>" + count + "</b> selected";
+    const open = selectMode && count > 0;
+    $("exportTray").classList.toggle("open", open);
+    // A stale reveal button (pointing at a previous export unrelated to the
+    // now-current selection) is confusing once the tray closes or the
+    // selection changes; only a fresh export from THIS selection should
+    // re-show it (see triggerExport).
+    if (!open) {
+      $("etReveal").style.display = "none";
+      lastExportPath = null;
+    }
+  }
+
+  // Path of the most recent successful export, so the tray's reveal action
+  // can point at it without threading the value through the tray's markup.
+  let lastExportPath = null;
+
+  // Posts the current selection to /api/export. An empty selection is a
+  // no-op that prompts the user rather than a request the backend would
+  // reject anyway (matching the spec's "prompt the user to select clips
+  // first" for a no-selection export trigger).
+  async function triggerExport(mode) {
+    if (selectedItems.size === 0) {
+      toast("Select clips first, then export.");
+      return;
+    }
+    const name = $("etName").value.trim();
+    const items = Array.from(selectedItems.values());
+    try {
+      const r = await fetch("/api/export", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ items, mode, name: name || null }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.detail || "Export failed");
+      toast((mode === "folder" ? "Folder" : "List") + " exported: " + data.path);
+      lastExportPath = data.path;
+      $("etReveal").style.display = "";
+    } catch (e) {
+      toast(e.message || "Export failed");
+    }
+  }
+
+  async function revealLastExport() {
+    if (!lastExportPath) return;
+    try {
+      await fetch("/api/reveal", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ file: lastExportPath }),
+      });
+    } catch (e) { /* best-effort, same as the card/viewer reveal action */ }
   }
 
   // ---------------------------------------------------------------------
@@ -1387,6 +1572,16 @@
     await fetch("/api/reindex", { method: "POST" });
     toast("Re-indexing started");
     const poll = setInterval(async () => { const running = await refreshStatus(); if (!running) clearInterval(poll); }, 2000);
+  };
+
+  $("selectModeBtn").onclick = toggleSelectMode;
+  $("etFolder").onclick = () => triggerExport("folder");
+  $("etFcpxml").onclick = () => triggerExport("fcpxml");
+  $("etReveal").onclick = revealLastExport;
+  $("etClear").onclick = () => {
+    selectedItems.clear();
+    updateExportTray();
+    reRenderCurrentResults();
   };
 
   $("collectionsBtn").onclick = openSidebar;
