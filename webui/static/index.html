@@ -508,12 +508,15 @@
   // clipboard, so it can be pasted straight into an editor's go-to-time field.
   function fmtTimecode(s) {
     s = Math.max(0, s || 0);
-    const h = Math.floor(s / 3600);
-    const m = Math.floor((s % 3600) / 60);
-    const sec = Math.floor(s % 60);
-    const ms = Math.round((s - Math.floor(s)) * 1000);
-    return String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0") + ":" +
-      String(sec).padStart(2, "0") + "." + String(ms).padStart(3, "0");
+    const totalMs = Math.round(s * 1000);
+    const ms = totalMs % 1000;
+    const totalSec = Math.floor(totalMs / 1000);
+    const sec = totalSec % 60;
+    const min = Math.floor(totalSec / 60) % 60;
+    const hr = Math.floor(totalSec / 3600);
+    const p2 = (n) => String(n).padStart(2, "0");
+    const p3 = (n) => String(n).padStart(3, "0");
+    return `${p2(hr)}:${p2(min)}:${p2(sec)}.${p3(ms)}`;
   }
 
   async function refreshStatus() {
