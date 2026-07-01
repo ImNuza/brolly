@@ -1,0 +1,1706 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Brolly: semantic footage search</title>
+<style>
+  /* Self-hosted fonts (Instrument Serif, Hanken Grotesk, JetBrains Mono),
+     served from /static/fonts/ by the app itself. Previously loaded from
+     fonts.googleapis.com/fonts.gstatic.com, which broke the tool's
+     fully-offline promise; each family below is a single latin-subset
+     variable-font woff2 (the same file Google's own CDN serves for every
+     static weight in that family), so one @font-face per style is enough
+     to cover the weights used elsewhere in this stylesheet. All three
+     families are OFL/Apache licensed and redistributable. */
+  @font-face {
+    font-family: "Instrument Serif";
+    font-style: normal;
+    font-weight: 400;
+    font-display: swap;
+    src: url("/static/fonts/instrument-serif-latin-normal.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: "Instrument Serif";
+    font-style: italic;
+    font-weight: 400;
+    font-display: swap;
+    src: url("/static/fonts/instrument-serif-latin-italic.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: "Hanken Grotesk";
+    font-style: normal;
+    font-weight: 400 700;
+    font-display: swap;
+    src: url("/static/fonts/hanken-grotesk-latin.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: "JetBrains Mono";
+    font-style: normal;
+    font-weight: 400 500;
+    font-display: swap;
+    src: url("/static/fonts/jetbrains-mono-latin.woff2") format("woff2");
+  }
+
+  :root {
+    --bg: #0b0c0e;
+    --bg-2: #131418;
+    --bg-3: #1b1d24;
+    --line: rgba(255, 255, 255, 0.08);
+    --line-2: rgba(255, 255, 255, 0.14);
+    --text: #edecea;
+    --muted: #969aa6;
+    --faint: #5f636e;
+    --accent: #ff6a2b;
+    --accent-2: #ffb454;
+    --accent-soft: rgba(255, 106, 43, 0.14);
+    --good: #ffb454;
+    --serif: "Instrument Serif", ui-serif, Georgia, serif;
+    --sans: "Hanken Grotesk", ui-sans-serif, system-ui, sans-serif;
+    --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+    --radius: 14px;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html { scroll-behavior: smooth; }
+
+  body {
+    font-family: var(--sans);
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+    position: relative;
+  }
+
+  /* Atmosphere: amber glow, vignette, fine grain */
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    background:
+      radial-gradient(120% 80% at 50% -10%, rgba(255, 106, 43, 0.10), transparent 55%),
+      radial-gradient(100% 60% at 100% 110%, rgba(255, 180, 84, 0.05), transparent 60%);
+    pointer-events: none;
+    z-index: 0;
+  }
+  body::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.4'/%3E%3C/svg%3E");
+    opacity: 0.035;
+    mix-blend-mode: overlay;
+    pointer-events: none;
+    z-index: 1;
+  }
+
+  .wrap { position: relative; z-index: 2; max-width: 1320px; margin: 0 auto; padding: 0 32px; }
+
+  /* Header */
+  header {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    padding: 40px 0 22px;
+    gap: 24px;
+    flex-wrap: wrap;
+  }
+  .brand { display: flex; flex-direction: column; gap: 2px; }
+  .brand .tag {
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.32em;
+    text-transform: uppercase;
+    color: var(--faint);
+    display: flex; align-items: center; gap: 8px;
+  }
+  .rec {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 10px var(--accent);
+    animation: pulse 2.4s ease-in-out infinite;
+  }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+  .brand h1 {
+    font-family: var(--serif);
+    font-weight: 400;
+    font-size: 58px;
+    line-height: 0.92;
+    letter-spacing: 0.01em;
+  }
+  .brand h1 em { color: var(--accent); font-style: italic; }
+
+  .status {
+    display: flex; flex-direction: column; align-items: flex-end; gap: 10px;
+    font-family: var(--mono); font-size: 12px; color: var(--muted);
+  }
+  .status .count b { color: var(--text); font-weight: 500; }
+  .reindex-btn {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase;
+    color: var(--muted); background: transparent;
+    border: 1px solid var(--line-2); border-radius: 999px;
+    padding: 8px 16px; cursor: pointer; transition: all 0.2s ease;
+  }
+  .reindex-btn:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+  .reindex-btn:disabled { opacity: 0.5; cursor: default; }
+
+  /* Search */
+  .search {
+    position: relative; margin: 18px 0 8px;
+  }
+  .search-field {
+    display: flex; align-items: center; gap: 16px;
+    background: linear-gradient(180deg, var(--bg-2), #0f1013);
+    border: 1px solid var(--line-2);
+    border-radius: var(--radius);
+    padding: 20px 22px;
+    transition: border-color 0.25s ease, box-shadow 0.25s ease;
+  }
+  .search-field:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 4px var(--accent-soft), 0 20px 60px -30px rgba(255,106,43,0.5);
+  }
+  .search-field.drag-over {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 4px var(--accent-soft), 0 20px 60px -30px rgba(255,106,43,0.5);
+    background: linear-gradient(180deg, var(--bg-3), #0f1013);
+  }
+  .search-field > svg { flex: none; color: var(--faint); transition: color 0.25s; }
+  .search-field:focus-within > svg { color: var(--accent); }
+  #imageSearchBtn { flex: none; }
+  #q {
+    flex: 1; background: none; border: none; outline: none;
+    color: var(--text); font-family: var(--sans); font-size: 20px; font-weight: 400;
+  }
+  #q::placeholder { color: var(--faint); }
+  .go {
+    font-family: var(--mono); font-size: 12px; letter-spacing: 0.1em; text-transform: uppercase;
+    background: var(--accent); color: #1a0d05; font-weight: 500;
+    border: none; border-radius: 8px; padding: 10px 18px; cursor: pointer;
+    transition: transform 0.15s ease, background 0.2s;
+  }
+  .go:hover { background: var(--accent-2); transform: translateY(-1px); }
+  .go:active { transform: translateY(0); }
+
+  /* Search-mode selector: Scene (vector) vs On-screen text / Spoken (lexical
+     FTS over sidecar segments). Sits right under the search field so the
+     active mode is always visible before a query is run. */
+  .modes { display: flex; gap: 8px; margin-top: 14px; }
+  .mode-btn {
+    font-family: var(--mono); font-size: 12px; letter-spacing: 0.06em;
+    color: var(--muted); background: var(--bg-2);
+    border: 1px solid var(--line); border-radius: 999px;
+    padding: 8px 16px; cursor: pointer; transition: all 0.18s ease;
+    display: inline-flex; align-items: center; gap: 7px;
+  }
+  .mode-btn:hover { color: var(--text); border-color: var(--line-2); background: var(--bg-3); }
+  .mode-btn.active { color: #1a0d05; background: var(--accent); border-color: transparent; }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; align-items: center; }
+  .chips .lbl { font-family: var(--mono); font-size: 11px; color: var(--faint); letter-spacing: 0.1em; text-transform: uppercase; margin-right: 4px; }
+  .chip {
+    font-size: 13px; color: var(--muted); background: var(--bg-2);
+    border: 1px solid var(--line); border-radius: 999px; padding: 6px 14px;
+    cursor: pointer; transition: all 0.18s ease;
+  }
+  .chip:hover { color: var(--text); border-color: var(--line-2); background: var(--bg-3); transform: translateY(-1px); }
+
+  /* Highlights: surfaces distinctive clips without typing a query */
+  .highlights-btn {
+    display: inline-flex; align-items: center; gap: 8px; margin-top: 14px;
+    font-family: var(--mono); font-size: 12px; letter-spacing: 0.06em;
+    color: var(--accent-2); background: var(--accent-soft);
+    border: 1px solid rgba(255, 180, 84, 0.35); border-radius: 999px;
+    padding: 9px 16px; cursor: pointer; transition: all 0.18s ease;
+  }
+  .highlights-btn:hover { border-color: var(--accent); color: var(--text); transform: translateY(-1px); }
+  .highlights-btn.active { background: var(--accent); border-color: transparent; color: #1a0d05; }
+
+  /* Scope + filters bar */
+  .filters {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+    margin-top: 14px; padding: 14px 16px;
+    background: var(--bg-2); border: 1px solid var(--line); border-radius: 12px;
+  }
+  .filters .grp { display: flex; align-items: center; gap: 7px; }
+  .filters .lbl {
+    font-family: var(--mono); font-size: 11px; color: var(--faint);
+    letter-spacing: 0.08em; text-transform: uppercase;
+  }
+  .filters select, .filters input[type="number"], .filters input[type="date"] {
+    font-family: var(--mono); font-size: 12.5px; color: var(--text);
+    background: var(--bg-3); border: 1px solid var(--line-2); border-radius: 7px;
+    padding: 7px 10px; outline: none; transition: border-color 0.2s ease;
+  }
+  .filters select:focus, .filters input:focus { border-color: var(--accent); }
+  .filters input[type="number"] { width: 74px; }
+  .filters input[type="date"] { width: 138px; }
+  .filters .to { color: var(--faint); font-family: var(--mono); font-size: 11px; }
+  .filters .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 2px; }
+  .clear-filters-btn {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase;
+    color: var(--muted); background: transparent; border: 1px solid var(--line-2);
+    border-radius: 999px; padding: 7px 14px; cursor: pointer; transition: all 0.18s ease;
+    margin-left: auto;
+  }
+  .clear-filters-btn:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+  .group-toggle { cursor: pointer; user-select: none; }
+  .group-toggle input[type="checkbox"] {
+    width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer;
+  }
+  .group-toggle .lbl { cursor: pointer; }
+
+  /* Results meta line */
+  .results-head {
+    display: flex; align-items: baseline; justify-content: space-between;
+    margin: 34px 0 18px; min-height: 20px;
+  }
+  .results-head .q {
+    font-family: var(--serif); font-size: 26px; font-style: italic; color: var(--text);
+  }
+  .results-head .n { font-family: var(--mono); font-size: 12px; color: var(--faint); }
+  /* Marks the results-head as highlights rather than a text/image query
+     match, so it is visually distinct from the quoted "q" query label. */
+  .highlights-label {
+    font-family: var(--mono); font-size: 15px; letter-spacing: 0.06em;
+    text-transform: uppercase; font-style: normal; color: var(--accent-2);
+  }
+
+  /* Grid */
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    gap: 18px;
+    padding-bottom: 80px;
+  }
+  .card {
+    background: var(--bg-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    overflow: hidden;
+    cursor: pointer;
+    opacity: 0;
+    transform: translateY(14px);
+    animation: rise 0.5s cubic-bezier(0.2, 0.7, 0.2, 1) forwards;
+    transition: border-color 0.2s ease, transform 0.2s ease, box-shadow 0.3s ease;
+  }
+  @keyframes rise { to { opacity: 1; transform: translateY(0); } }
+  .card:hover {
+    border-color: var(--line-2);
+    transform: translateY(-3px);
+    box-shadow: 0 24px 50px -30px rgba(0,0,0,0.9);
+  }
+  .thumb {
+    position: relative; aspect-ratio: 16 / 9; background: #000;
+    overflow: hidden;
+  }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; opacity: 0; transition: opacity 0.5s ease, transform 0.4s ease; }
+  .thumb img.loaded { opacity: 1; }
+  .card:hover .thumb img { transform: scale(1.05); }
+  .thumb .play {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    opacity: 0; transition: opacity 0.25s ease; background: rgba(0,0,0,0.25);
+  }
+  .card:hover .thumb .play { opacity: 1; }
+  .play span {
+    width: 52px; height: 52px; border-radius: 50%;
+    background: rgba(20,20,22,0.7); backdrop-filter: blur(6px);
+    border: 1px solid rgba(255,255,255,0.25);
+    display: grid; place-items: center; color: #fff;
+  }
+  .score {
+    position: absolute; top: 10px; left: 10px;
+    font-family: var(--mono); font-size: 11px; font-weight: 500;
+    padding: 4px 8px; border-radius: 6px;
+    background: rgba(10,10,12,0.7); backdrop-filter: blur(6px);
+    border: 1px solid var(--line);
+    color: var(--muted);
+  }
+  .score.hi { color: #1a0d05; background: var(--accent); border-color: transparent; }
+  .score.mid { color: var(--accent-2); border-color: rgba(255,180,84,0.4); }
+  .dur {
+    position: absolute; bottom: 10px; right: 10px;
+    font-family: var(--mono); font-size: 11px; color: #d8d8da;
+    background: rgba(10,10,12,0.72); padding: 3px 7px; border-radius: 5px;
+  }
+  .meta { padding: 12px 14px 14px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .meta .name { font-family: var(--mono); font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .meta .acts { display: flex; gap: 6px; flex: none; }
+  .icon-btn {
+    width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center;
+    background: var(--bg-3); border: 1px solid var(--line); color: var(--muted);
+    cursor: pointer; transition: all 0.16s ease;
+  }
+  .icon-btn:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+  .icon-btn.favorited { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+  .icon-btn.favorited svg { fill: currentColor; }
+
+  /* Collections sidebar toggle, sits in the header next to re-index */
+  .collections-btn {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase;
+    color: var(--muted); background: transparent;
+    border: 1px solid var(--line-2); border-radius: 999px;
+    padding: 8px 16px; cursor: pointer; transition: all 0.2s ease;
+  }
+  .collections-btn:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+
+  /* Select-mode toggle, same treatment as collections-btn; turns active
+     styling on while multi-select for export is on. */
+  .select-btn {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase;
+    color: var(--muted); background: transparent;
+    border: 1px solid var(--line-2); border-radius: 999px;
+    padding: 8px 16px; cursor: pointer; transition: all 0.2s ease;
+  }
+  .select-btn:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+  .select-btn.active { color: #1a0d05; background: var(--accent); border-color: transparent; }
+
+  /* Selection checkbox overlaid on a card's thumbnail, only shown while
+     select mode is active. Clicking the thumb in select mode toggles
+     selection instead of opening the preview (see the thumb click handler). */
+  .card.selectable .thumb { cursor: default; }
+  .select-check {
+    position: absolute; top: 10px; right: 10px; z-index: 2;
+    width: 26px; height: 26px; border-radius: 7px;
+    background: rgba(10,10,12,0.75); backdrop-filter: blur(6px);
+    border: 1.5px solid var(--line-2);
+    display: none; align-items: center; justify-content: center;
+    color: transparent; transition: all 0.16s ease;
+  }
+  .card.selectable .select-check { display: flex; }
+  .card.selected .select-check { background: var(--accent); border-color: transparent; color: #1a0d05; }
+  .card.selected { outline: 2px solid var(--accent); outline-offset: -1px; }
+
+  /* Export tray: fixed bottom bar, shows the current selection and the two
+     export actions. Hidden entirely outside select mode or when nothing is
+     selected, mirroring the modal's .open convention. */
+  .export-tray {
+    position: fixed; left: 50%; bottom: 24px; z-index: 45;
+    transform: translateX(-50%) translateY(120%);
+    display: flex; align-items: center; gap: 14px;
+    background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 14px;
+    padding: 14px 18px; box-shadow: 0 30px 80px -30px rgba(0,0,0,0.9);
+    transition: transform 0.28s cubic-bezier(0.2,0.7,0.2,1);
+    max-width: calc(100vw - 40px);
+  }
+  .export-tray.open { transform: translateX(-50%) translateY(0); }
+  .export-tray .et-count {
+    font-family: var(--mono); font-size: 12.5px; color: var(--muted); white-space: nowrap;
+  }
+  .export-tray .et-count b { color: var(--text); font-weight: 500; }
+  .export-tray input {
+    font-family: var(--sans); font-size: 13.5px; color: var(--text);
+    background: var(--bg-3); border: 1px solid var(--line-2); border-radius: 8px;
+    padding: 9px 12px; outline: none; width: 160px; transition: border-color 0.2s ease;
+  }
+  .export-tray input:focus { border-color: var(--accent); }
+  .export-tray .et-acts { display: flex; gap: 8px; }
+  .export-tray .et-clear {
+    width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center;
+    background: var(--bg-3); border: 1px solid var(--line); color: var(--muted);
+    cursor: pointer; transition: all 0.16s ease; flex: none;
+  }
+  .export-tray .et-clear:hover { color: var(--text); border-color: var(--accent); }
+
+  /* Collections sidebar: a slide-in panel listing Favorites + user collections */
+  .sidebar-overlay {
+    position: fixed; inset: 0; z-index: 40; display: none;
+    background: rgba(6,7,9,0.6); backdrop-filter: blur(4px);
+    opacity: 0; transition: opacity 0.25s ease;
+  }
+  .sidebar-overlay.open { display: block; opacity: 1; }
+  .sidebar {
+    position: fixed; top: 0; right: 0; bottom: 0; z-index: 41;
+    width: min(360px, 88vw); background: var(--bg-2); border-left: 1px solid var(--line-2);
+    padding: 24px 20px; overflow-y: auto;
+    transform: translateX(100%); transition: transform 0.28s cubic-bezier(0.2,0.7,0.2,1);
+    box-shadow: -30px 0 80px -40px rgba(0,0,0,0.9);
+  }
+  .sidebar-overlay.open .sidebar { transform: translateX(0); }
+  .sidebar-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }
+  .sidebar-head h2 { font-family: var(--serif); font-size: 22px; font-weight: 400; font-style: italic; }
+  .sidebar-close {
+    width: 34px; height: 34px; border-radius: 50%;
+    background: var(--bg-3); border: 1px solid var(--line-2); color: var(--muted);
+    cursor: pointer; display: grid; place-items: center; transition: all 0.18s;
+  }
+  .sidebar-close:hover { color: var(--text); border-color: var(--accent); }
+  .new-collection-row { display: flex; gap: 8px; margin-bottom: 18px; }
+  .new-collection-row input {
+    flex: 1; font-family: var(--sans); font-size: 13.5px; color: var(--text);
+    background: var(--bg-3); border: 1px solid var(--line-2); border-radius: 8px;
+    padding: 9px 12px; outline: none; transition: border-color 0.2s ease;
+  }
+  .new-collection-row input:focus { border-color: var(--accent); }
+  .new-collection-row button {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase;
+    background: var(--accent); color: #1a0d05; font-weight: 500;
+    border: none; border-radius: 8px; padding: 0 14px; cursor: pointer;
+  }
+  .collection-list { display: flex; flex-direction: column; gap: 6px; }
+  .collection-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    background: var(--bg-3); border: 1px solid var(--line); border-radius: 10px;
+    padding: 11px 14px; cursor: pointer; transition: all 0.16s ease;
+  }
+  .collection-row:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .collection-row .cname { font-size: 14px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .collection-row .ccount { font-family: var(--mono); font-size: 11px; color: var(--faint); flex: none; }
+  .collection-row .cdelete {
+    flex: none; width: 24px; height: 24px; border-radius: 6px; display: grid; place-items: center;
+    color: var(--faint); background: transparent; border: none; cursor: pointer;
+    transition: all 0.16s ease;
+  }
+  .collection-row .cdelete:hover { color: var(--accent); background: rgba(255,106,43,0.15); }
+  .collection-row.favorites-row .cname { color: var(--accent-2); }
+
+  /* Add-to-collection popover, anchored under the card action that opened it */
+  .add-popover {
+    position: fixed; z-index: 55; width: 240px;
+    background: var(--bg-3); border: 1px solid var(--line-2); border-radius: 12px;
+    padding: 10px; box-shadow: 0 24px 60px -20px rgba(0,0,0,0.85);
+    display: none;
+  }
+  .add-popover.open { display: block; }
+  .add-popover .apop-list { max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+  .add-popover .apop-item {
+    font-size: 13px; color: var(--text); padding: 8px 10px; border-radius: 7px;
+    cursor: pointer; transition: background 0.14s ease;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .add-popover .apop-item:hover { background: var(--accent-soft); }
+  .add-popover .apop-empty { font-size: 12.5px; color: var(--faint); padding: 8px 10px; }
+  .add-popover .apop-new { display: flex; gap: 6px; border-top: 1px solid var(--line); padding-top: 8px; }
+  .add-popover .apop-new input {
+    flex: 1; font-family: var(--sans); font-size: 12.5px; color: var(--text);
+    background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 7px;
+    padding: 7px 9px; outline: none;
+  }
+  .add-popover .apop-new input:focus { border-color: var(--accent); }
+  .add-popover .apop-new button {
+    font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.06em; text-transform: uppercase;
+    background: var(--accent); color: #1a0d05; font-weight: 500;
+    border: none; border-radius: 7px; padding: 0 10px; cursor: pointer;
+  }
+
+  /* Secondary matched ranges: small clickable timecodes below the meta row */
+  .ranges-row {
+    display: flex; flex-wrap: wrap; gap: 6px; padding: 0 14px 14px;
+  }
+  .range-chip {
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+    background: var(--bg-3); border: 1px solid var(--line); border-radius: 6px;
+    padding: 3px 8px; cursor: pointer; transition: all 0.16s ease;
+  }
+  .range-chip:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+
+  /* Text-search results (on-screen text / spoken): the matched snippet and
+     its timestamp, shown on the card so the user can see why it matched
+     before opening the preview. */
+  .matched-row {
+    padding: 0 14px 14px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .matched-snippet {
+    display: flex; align-items: baseline; gap: 8px;
+    font-size: 12.5px; color: var(--muted);
+    background: var(--bg-3); border: 1px solid var(--line); border-radius: 8px;
+    padding: 7px 10px; cursor: pointer; transition: all 0.16s ease;
+  }
+  .matched-snippet:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+  .matched-snippet .ts {
+    font-family: var(--mono); font-size: 11px; color: var(--accent-2); flex: none;
+  }
+  .matched-snippet .txt {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1;
+  }
+
+  /* Duplicate/best-take grouping */
+  .takes-badge {
+    position: absolute; top: 10px; right: 10px;
+    font-family: var(--mono); font-size: 11px; font-weight: 500;
+    padding: 4px 8px; border-radius: 6px;
+    background: rgba(10,10,12,0.7); backdrop-filter: blur(6px);
+    border: 1px solid var(--line-2);
+    color: var(--accent-2);
+    cursor: pointer;
+  }
+  .takes-badge:hover { color: var(--text); border-color: var(--accent); }
+  .takes-panel {
+    padding: 0 14px 14px; display: none; flex-direction: column; gap: 8px;
+  }
+  .takes-panel.open-takes { display: flex; }
+  .take-row {
+    display: flex; align-items: center; gap: 10px;
+    background: var(--bg-3); border: 1px solid var(--line); border-radius: 9px;
+    padding: 7px 10px; cursor: pointer; transition: all 0.16s ease;
+  }
+  .take-row:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .take-row img {
+    width: 56px; height: 32px; object-fit: cover; border-radius: 5px; flex: none;
+    background: #000;
+  }
+  .take-row .take-name {
+    font-family: var(--mono); font-size: 12px; color: var(--text);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1;
+  }
+  .take-row .take-score { font-family: var(--mono); font-size: 11px; color: var(--faint); flex: none; }
+
+  /* States */
+  .state { text-align: center; padding: 80px 20px; color: var(--faint); }
+  .state .big { font-family: var(--serif); font-style: italic; font-size: 30px; color: var(--muted); margin-bottom: 10px; }
+  .state p { font-size: 14px; }
+  .skeleton { background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+  .skeleton .sk-thumb { aspect-ratio: 16/9; background: linear-gradient(90deg, var(--bg-2), var(--bg-3), var(--bg-2)); background-size: 200% 100%; animation: shimmer 1.3s infinite; }
+  .skeleton .sk-line { height: 12px; margin: 14px; border-radius: 4px; background: linear-gradient(90deg, var(--bg-2), var(--bg-3), var(--bg-2)); background-size: 200% 100%; animation: shimmer 1.3s infinite; }
+  @keyframes shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+
+  /* Modal */
+  .modal {
+    position: fixed; inset: 0; z-index: 50; display: none;
+    align-items: center; justify-content: center; padding: 32px;
+    background: rgba(6,7,9,0.82); backdrop-filter: blur(10px);
+    opacity: 0; transition: opacity 0.25s ease;
+  }
+  .modal.open { display: flex; opacity: 1; }
+  .viewer {
+    width: min(920px, 100%); background: var(--bg-2);
+    border: 1px solid var(--line-2); border-radius: 16px; overflow: hidden;
+    transform: scale(0.97); transition: transform 0.28s cubic-bezier(0.2,0.7,0.2,1);
+    box-shadow: 0 40px 120px -40px rgba(0,0,0,0.9);
+  }
+  .modal.open .viewer { transform: scale(1); }
+  .viewer video { width: 100%; display: block; background: #000; max-height: 62vh; }
+  .viewer .vmeta { padding: 16px 20px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  .viewer .vname { font-family: var(--mono); font-size: 15px; color: var(--text); }
+  .viewer .vsub { font-family: var(--mono); font-size: 12px; color: var(--faint); margin-top: 3px; }
+  .viewer .vacts { display: flex; gap: 10px; }
+  .btn {
+    font-family: var(--sans); font-size: 13px; font-weight: 500;
+    padding: 10px 16px; border-radius: 9px; cursor: pointer; border: 1px solid var(--line-2);
+    background: var(--bg-3); color: var(--text); transition: all 0.18s ease;
+    display: inline-flex; align-items: center; gap: 8px;
+  }
+  .btn:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .btn.primary { background: var(--accent); color: #1a0d05; border-color: transparent; }
+  .btn.primary:hover { background: var(--accent-2); }
+  .modal-close {
+    position: absolute; top: 24px; right: 28px; width: 42px; height: 42px; border-radius: 50%;
+    background: var(--bg-2); border: 1px solid var(--line-2); color: var(--muted);
+    cursor: pointer; display: grid; place-items: center; transition: all 0.18s;
+  }
+  .modal-close:hover { color: var(--text); border-color: var(--accent); }
+
+  .toast {
+    position: fixed; bottom: 28px; left: 50%; transform: translateX(-50%) translateY(20px);
+    background: var(--bg-3); border: 1px solid var(--line-2); color: var(--text);
+    font-family: var(--mono); font-size: 13px; padding: 12px 20px; border-radius: 10px;
+    z-index: 60; opacity: 0; transition: all 0.28s ease; pointer-events: none;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  ::selection { background: var(--accent); color: #1a0d05; }
+  ::-webkit-scrollbar { width: 12px; }
+  ::-webkit-scrollbar-track { background: var(--bg); }
+  ::-webkit-scrollbar-thumb { background: var(--bg-3); border-radius: 10px; border: 3px solid var(--bg); }
+  ::-webkit-scrollbar-thumb:hover { background: #2a2d36; }
+
+  @media (max-width: 640px) {
+    .brand h1 { font-size: 42px; }
+    .wrap { padding: 0 18px; }
+    .grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+  }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <div class="tag"><span class="rec"></span> semantic footage search</div>
+        <h1>Br<em>olly</em></h1>
+      </div>
+      <div class="status">
+        <div class="count" id="count">&nbsp;</div>
+        <div style="display:flex; gap:8px;">
+          <button class="select-btn" id="selectModeBtn" type="button" title="Select clips to export to an editor">Select</button>
+          <button class="collections-btn" id="collectionsBtn" type="button">Collections</button>
+          <button class="reindex-btn" id="reindex">Re-index</button>
+        </div>
+      </div>
+    </header>
+
+    <div class="search">
+      <div class="search-field" id="searchField">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+        <input id="q" type="text" autocomplete="off" spellcheck="false" placeholder="Describe a scene, or drop an image..." />
+        <button class="icon-btn" id="imageSearchBtn" title="Search by image" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-5-5L5 21"/></svg>
+        </button>
+        <input id="imageFile" type="file" accept="image/*" style="display:none;" />
+        <button class="go" id="go">Search</button>
+      </div>
+      <div class="modes" id="modes">
+        <button class="mode-btn active" id="modeScene" type="button" data-mode="scene" title="Search by scene content (visual meaning)">Scene</button>
+        <button class="mode-btn" id="modeOcr" type="button" data-mode="ocr" title="Search words that appear on screen">On-screen text</button>
+        <button class="mode-btn" id="modeSpeech" type="button" data-mode="speech" title="Search words that are spoken">Spoken</button>
+      </div>
+      <div class="chips" id="chips">
+        <span class="lbl">Try</span>
+      </div>
+    </div>
+
+    <button class="highlights-btn" id="highlightsBtn" type="button" title="Show the most visually distinctive clips, no query needed">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.582a.5.5 0 0 1 0 .962L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/></svg>
+      Highlights
+    </button>
+
+    <div class="filters">
+      <div class="grp">
+        <span class="lbl">Folder</span>
+        <select id="fFolder">
+          <option value="">All folders</option>
+        </select>
+      </div>
+      <div class="sep"></div>
+      <div class="grp">
+        <span class="lbl">Length</span>
+        <input id="fMinDur" type="number" min="0" step="1" placeholder="min s" />
+        <span class="to">to</span>
+        <input id="fMaxDur" type="number" min="0" step="1" placeholder="max s" />
+      </div>
+      <div class="sep"></div>
+      <div class="grp">
+        <span class="lbl">Shot</span>
+        <input id="fAfter" type="date" />
+        <span class="to">to</span>
+        <input id="fBefore" type="date" />
+      </div>
+      <div class="sep"></div>
+      <div class="grp">
+        <span class="lbl">Min res</span>
+        <select id="fMinRes">
+          <option value="">Any</option>
+          <option value="720">720p</option>
+          <option value="1080">1080p</option>
+          <option value="2160">2160p</option>
+        </select>
+      </div>
+      <div class="sep"></div>
+      <label class="grp group-toggle">
+        <input id="fGroup" type="checkbox" />
+        <span class="lbl">Group takes</span>
+      </label>
+      <button class="clear-filters-btn" id="clearFilters">Clear filters</button>
+    </div>
+
+    <div class="results-head" id="rhead" style="display:none;">
+      <div class="q" id="rq"></div>
+      <div class="n" id="rn"></div>
+    </div>
+
+    <div id="stage">
+      <div class="state" id="welcome">
+        <div class="big">What are you looking for?</div>
+        <p>Describe a moment in plain language and get the clips that match, ranked by relevance. Or skip the query and hit Highlights to surface the most visually distinctive clips instead.</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="sidebar-overlay" id="sidebarOverlay">
+    <div class="sidebar" id="sidebar">
+      <div class="sidebar-head">
+        <h2>Collections</h2>
+        <button class="sidebar-close" id="sidebarClose"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      </div>
+      <div class="new-collection-row">
+        <input id="newCollectionName" type="text" placeholder="New collection name..." autocomplete="off" />
+        <button id="newCollectionBtn" type="button">Create</button>
+      </div>
+      <div class="collection-list" id="collectionList"></div>
+    </div>
+  </div>
+
+  <div class="add-popover" id="addPopover">
+    <div class="apop-list" id="apopList"></div>
+    <div class="apop-new">
+      <input id="apopNewName" type="text" placeholder="New collection..." autocomplete="off" />
+      <button id="apopNewBtn" type="button">Add</button>
+    </div>
+  </div>
+
+  <div class="modal" id="modal">
+    <button class="modal-close" id="mclose"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+    <div class="viewer">
+      <video id="vplayer" controls autoplay playsinline></video>
+      <div class="vmeta">
+        <div>
+          <div class="vname" id="vname"></div>
+          <div class="vsub" id="vsub"></div>
+        </div>
+        <div class="vacts">
+          <button class="btn" id="vcopytc"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg> Copy timecode</button>
+          <button class="btn" id="vcopy"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> Copy path</button>
+          <button class="btn primary" id="vreveal"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg> Reveal in Finder</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="export-tray" id="exportTray">
+    <div class="et-count" id="etCount"><b>0</b> selected</div>
+    <input id="etName" type="text" placeholder="export name..." autocomplete="off" />
+    <div class="et-acts">
+      <button class="btn" id="etFolder" type="button" title="Gather the selected source files into a folder">Export as folder</button>
+      <button class="btn primary" id="etFcpxml" type="button" title="Write an FCPXML import list DaVinci or Premiere can open">Export as list</button>
+      <button class="et-clear" id="etReveal" type="button" title="Reveal the last export in Finder" style="display:none;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></button>
+    </div>
+    <button class="et-clear" id="etClear" type="button" title="Clear selection"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+<script>
+  const EXAMPLES = [
+    "people taking photos of boats on the river at night",
+    "someone handing over a box",
+    "two people talking with a laptop",
+    "a couple walking in through glass doors",
+    "papers scattered on the floor",
+    "a busy product booth",
+  ];
+
+  const $ = (id) => document.getElementById(id);
+  const stage = $("stage"), rhead = $("rhead");
+  let current = null;
+
+  // Files currently favorited, kept as a Set of file paths so render() can
+  // check membership synchronously per card instead of an API round trip
+  // per card. Populated once from /api/favorites at load and refreshed after
+  // every favorite/unfavorite, so a result already favorited shows as
+  // favorited on later searches (including a card re-render triggered by a
+  // fresh search after the toggle).
+  let favoritedFiles = new Set();
+
+  // Export selection: whether select mode is on (checkboxes visible on
+  // cards) and which clips are currently picked, keyed by file path so
+  // toggling a card twice is idempotent and export-tray-count math is a
+  // plain Map size. Each entry keeps the card's primary start (the matched
+  // in-point) alongside the file, so /api/export gets a timecode without a
+  // second lookup. Selection persists across a fresh search or mode toggle
+  // (cleared only by the tray's own clear action or a completed export), so
+  // picking clips across several searches into one export works.
+  let selectMode = false;
+  let selectedItems = new Map();
+
+  // Search mode: "scene" hits /api/search (vector, the default), "ocr" and
+  // "speech" hit /api/search_text (lexical FTS over sidecar segments) with
+  // source=ocr / source=speech respectively. Only run() branches on this;
+  // image search, find-similar, and highlights are scene-only actions and
+  // stay wired to their own endpoints regardless of the active mode.
+  let currentMode = "scene";
+  const MODE_SOURCE = { ocr: "ocr", speech: "speech" };
+  const MODE_PLACEHOLDER = {
+    scene: "Describe a scene, or drop an image...",
+    ocr: "Search words that appear on screen...",
+    speech: "Search words that are spoken...",
+  };
+
+  // Build example chips
+  const chips = $("chips");
+  EXAMPLES.forEach((ex) => {
+    const c = document.createElement("span");
+    c.className = "chip";
+    c.textContent = ex;
+    c.onclick = () => { $("q").value = ex; run(); };
+    chips.appendChild(c);
+  });
+
+  function toast(msg) {
+    const t = $("toast"); t.textContent = msg; t.classList.add("show");
+    clearTimeout(t._t); t._t = setTimeout(() => t.classList.remove("show"), 1900);
+  }
+
+  // Recognized on-screen text and transcript segments are unconstrained
+  // free-form text (unlike filenames elsewhere on this page), so they are
+  // escaped before going into an innerHTML template. Covers both text-node
+  // content (&, <, >) and quoted-attribute content ("), since callers use
+  // this for a title="..." attribute as well as element text.
+  function escapeHtml(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function fmtDur(s) {
+    s = Math.round(s || 0);
+    const m = Math.floor(s / 60), r = s % 60;
+    return m + ":" + String(r).padStart(2, "0");
+  }
+
+  // HH:MM:SS.mmm, the standard timecode format copy-timecode places on the
+  // clipboard, so it can be pasted straight into an editor's go-to-time field.
+  function fmtTimecode(s) {
+    s = Math.max(0, s || 0);
+    const totalMs = Math.round(s * 1000);
+    const ms = totalMs % 1000;
+    const totalSec = Math.floor(totalMs / 1000);
+    const sec = totalSec % 60;
+    const min = Math.floor(totalSec / 60) % 60;
+    const hr = Math.floor(totalSec / 3600);
+    const p2 = (n) => String(n).padStart(2, "0");
+    const p3 = (n) => String(n).padStart(3, "0");
+    return `${p2(hr)}:${p2(min)}:${p2(sec)}.${p3(ms)}`;
+  }
+
+  async function refreshStatus() {
+    try {
+      const r = await fetch("/api/status"); const s = await r.json();
+      const rx = s.reindex || {};
+      if (rx.running) {
+        $("count").innerHTML = "indexing <b>" + rx.done + "/" + rx.total + "</b>...";
+        $("reindex").disabled = true;
+      } else {
+        $("count").innerHTML = "<b>" + s.indexed_clips + "</b> clips indexed";
+        $("reindex").disabled = false;
+      }
+      return rx.running;
+    } catch (e) { $("count").textContent = ""; return false; }
+  }
+
+  async function loadFolders() {
+    try {
+      const r = await fetch("/api/folders"); const data = await r.json();
+      const select = $("fFolder");
+      (data.folders || []).forEach((folder) => {
+        const opt = document.createElement("option");
+        opt.value = folder;
+        opt.textContent = folder;
+        select.appendChild(opt);
+      });
+    } catch (e) { /* folder list is a nice-to-have; leave "All folders" only */ }
+  }
+
+  function clearFilters() {
+    $("fFolder").value = "";
+    $("fMinDur").value = "";
+    $("fMaxDur").value = "";
+    $("fAfter").value = "";
+    $("fBefore").value = "";
+    $("fMinRes").value = "";
+    if ($("q").value.trim()) run();
+  }
+
+  function skeletons(n) {
+    let h = '<div class="grid">';
+    for (let i = 0; i < n; i++) h += '<div class="skeleton"><div class="sk-thumb"></div><div class="sk-line" style="width:60%"></div></div>';
+    return h + "</div>";
+  }
+
+  // Read the scope + filter controls into a params object shared by run()
+  // and the "clear filters" reset, so both stay in sync with what the
+  // controls actually offer.
+  function scopeAndFilterParams() {
+    const params = {};
+    const folder = $("fFolder").value;
+    if (folder) params.folder = folder;
+    const minDur = $("fMinDur").value;
+    if (minDur !== "") params.min_dur = minDur;
+    const maxDur = $("fMaxDur").value;
+    if (maxDur !== "") params.max_dur = maxDur;
+    const after = $("fAfter").value;
+    if (after) params.after = after;
+    const before = $("fBefore").value;
+    if (before) params.before = before;
+    const minRes = $("fMinRes").value;
+    if (minRes) params.min_res = minRes;
+    return params;
+  }
+
+  function hasActiveFilters(params) {
+    return Object.keys(params).length > 0;
+  }
+
+  // group is a display preference (collapse near-duplicate takes), not a
+  // scope/filter: it never removes a clip from the candidate set, so it is
+  // read separately from scopeAndFilterParams() and left out of the
+  // hasActiveFilters() check that drives the "no matches in scope" message.
+  function groupParam() {
+    return $("fGroup").checked ? { group: "true" } : {};
+  }
+
+  // Scene mode calls /api/search (vector); on-screen-text and spoken modes
+  // call /api/search_text with source=ocr / source=speech. Both endpoints
+  // return the same {query, results} shape and card-compatible result
+  // objects, so a single render() call handles either.
+  async function run() {
+    const q = $("q").value.trim();
+    if (!q) return;
+    rhead.style.display = "flex";
+    $("rq").textContent = "“" + q + "”";
+    $("rn").textContent = "searching...";
+    stage.innerHTML = skeletons(8);
+    const filterParams = scopeAndFilterParams();
+    const source = MODE_SOURCE[currentMode];
+    const endpoint = source ? "/api/search_text" : "/api/search";
+    const params = { q, n: "24", ...filterParams };
+    if (source) params.source = source; else Object.assign(params, groupParam());
+    const search = new URLSearchParams(params);
+    try {
+      const r = await fetch(endpoint + "?" + search.toString());
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}));
+        throw new Error(err.detail || "Search failed");
+      }
+      const data = await r.json();
+      render(data.results || [], hasActiveFilters(filterParams));
+    } catch (e) {
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + (e.message || e) + "</p></div>";
+      $("rn").textContent = "";
+    }
+  }
+
+  function setMode(mode) {
+    currentMode = mode;
+    document.querySelectorAll(".mode-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.mode === mode);
+    });
+    $("q").placeholder = MODE_PLACEHOLDER[mode] || MODE_PLACEHOLDER.scene;
+    // group-takes and image search only make sense for scene (vector)
+    // search: /api/search_text has no group param, and there is no reason
+    // to embed an uploaded image against a lexical text index.
+    $("imageSearchBtn").style.display = mode === "scene" ? "" : "none";
+    const groupToggle = $("fGroup").closest(".grp");
+    if (groupToggle) groupToggle.style.display = mode === "scene" ? "" : "none";
+    if ($("q").value.trim()) run();
+  }
+
+  // Search by a reference image: the image never leaves the machine, it is
+  // posted straight to the local /api/search_image endpoint, which embeds it
+  // with the resident model and runs the same grouped search as text search.
+  async function runImageSearch(file) {
+    if (!file) return;
+    rhead.style.display = "flex";
+    $("rq").textContent = "image: " + file.name;
+    $("rn").textContent = "searching...";
+    stage.innerHTML = skeletons(8);
+    const filterParams = scopeAndFilterParams();
+    const formData = new FormData();
+    formData.append("file", file);
+    formData.append("n", "24");
+    Object.entries({ ...filterParams, ...groupParam() }).forEach(([k, v]) => formData.append(k, v));
+    try {
+      const r = await fetch("/api/search_image", { method: "POST", body: formData });
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}));
+        throw new Error(err.detail || "Search failed");
+      }
+      const data = await r.json();
+      render(data.results || [], hasActiveFilters(filterParams));
+    } catch (e) {
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + e.message + "</p></div>";
+      $("rn").textContent = "";
+    }
+  }
+
+  // "Find similar": search by a result's own matched chunk instead of text
+  // or an uploaded image, reusing the same grouped rendering.
+  async function findSimilar(res) {
+    rhead.style.display = "flex";
+    $("rq").textContent = "similar to " + res.filename;
+    $("rn").textContent = "searching...";
+    stage.innerHTML = skeletons(8);
+    const filterParams = scopeAndFilterParams();
+    const search = new URLSearchParams({
+      file: res.file, start: String(res.start), n: "24", ...filterParams, ...groupParam(),
+    });
+    try {
+      const r = await fetch("/api/similar?" + search.toString());
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}));
+        throw new Error(err.detail || "Search failed");
+      }
+      const data = await r.json();
+      render(data.results || [], hasActiveFilters(filterParams));
+    } catch (e) {
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + e.message + "</p></div>";
+      $("rn").textContent = "";
+    }
+  }
+
+  // Highlights: the most visually distinctive clips, no text query needed.
+  // Scoped to the current folder selection if one is set, otherwise the
+  // whole library. Reuses the same grid rendering as a text/image/similar
+  // search, but the results-head label makes clear these are not query
+  // matches, just the standout clips.
+  async function runHighlights() {
+    $("q").value = "";
+    rhead.style.display = "flex";
+    $("rq").innerHTML = '<span class="highlights-label">Highlights</span>';
+    $("rn").textContent = "finding standout clips...";
+    stage.innerHTML = skeletons(8);
+    const folder = $("fFolder").value;
+    const params = { n: "24" };
+    if (folder) params.folder = folder;
+    const search = new URLSearchParams(params);
+    try {
+      const r = await fetch("/api/highlights?" + search.toString());
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}));
+        throw new Error(err.detail || "Could not load highlights");
+      }
+      const data = await r.json();
+      render(data.results || [], Boolean(folder));
+    } catch (e) {
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + e.message + "</p></div>";
+      $("rn").textContent = "";
+    }
+  }
+
+  // The arguments render() was last called with, so toggling select mode
+  // can redraw the same grid (picking up/losing each card's checkbox)
+  // without a network round trip. null until the first render() call.
+  let lastRender = null;
+
+  function reRenderCurrentResults() {
+    if (lastRender) render(lastRender.results, lastRender.scopedOrFiltered, lastRender.collectionContext);
+  }
+
+  // collectionContext is {id} when these results are an opened collection's
+  // members (set by openCollectionView), null everywhere else (search
+  // results, image search, find-similar, highlights, Favorites). It is the
+  // only signal render() needs to show the remove-from-collection action
+  // instead of threading a separate "are we in a collection" flag through
+  // every call site.
+  function render(results, scopedOrFiltered, collectionContext) {
+    collectionContext = collectionContext || null;
+    lastRender = { results, scopedOrFiltered, collectionContext };
+    $("rn").textContent = results.length + (results.length === 1 ? " clip" : " clips");
+    if (!results.length) {
+      stage.innerHTML = scopedOrFiltered
+        ? '<div class="state"><div class="big">No matches in scope</div><p>Nothing matched inside the selected folder and filters. Try widening the folder or clearing a filter.</p></div>'
+        : '<div class="state"><div class="big">No matches</div><p>Try describing the scene differently.</p></div>';
+      return;
+    }
+    const grid = document.createElement("div");
+    grid.className = "grid";
+    results.forEach((res, i) => {
+      const scoreClass = res.score >= 0.5 ? "hi" : res.score >= 0.4 ? "mid" : "";
+      const takeCount = res.take_count || 1;
+      // Text-search results (on-screen text / spoken) carry `matched`: show
+      // every matched snippet with its timestamp instead of the vector
+      // search's plain range-chip row, since a snippet of what matched is
+      // more useful here than a bare score.
+      const isTextResult = Array.isArray(res.matched);
+      const secondaryRanges = (res.ranges || []).slice(1);
+      const isSelected = selectedItems.has(res.file);
+      const card = document.createElement("div");
+      card.className = "card" + (selectMode ? " selectable" : "") + (isSelected ? " selected" : "");
+      card.style.animationDelay = (i * 45) + "ms";
+      card.innerHTML =
+        '<div class="thumb">' +
+          '<img loading="lazy" alt="' + res.filename + '" src="' + res.thumb + '" />' +
+          '<div class="select-check" data-act="select">' +
+            '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>' +
+          '</div>' +
+          '<div class="score ' + scoreClass + '">' + res.score.toFixed(2) + '</div>' +
+          (takeCount > 1
+            ? '<div class="takes-badge" data-act="toggle-takes">' + takeCount + ' takes</div>'
+            : '') +
+          '<div class="dur">' + fmtDur(res.duration) + '</div>' +
+          '<div class="play"><span><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span></div>' +
+        '</div>' +
+        '<div class="meta">' +
+          '<span class="name">' + res.filename + '</span>' +
+          '<span class="acts">' +
+            '<button class="icon-btn' + (favoritedFiles.has(res.file) ? ' favorited' : '') + '" title="Favorite" data-act="favorite"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.29 1.51 4.04 3 5.5l7 7Z"/></svg></button>' +
+            '<button class="icon-btn" title="Add to collection" data-act="add-to-collection"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button>' +
+            // /api/similar looks up a vector chunk by timestamp, which does
+            // not align to OCR/transcript segment timestamps, so find-similar
+            // on a text-search result (isTextResult) always 404s. The button
+            // stays in the DOM either way (so the unconditional
+            // querySelector(...).addEventListener(...) below never hits a
+            // null element) but is hidden and inert for text results; it
+            // still shows normally for Scene-mode, image-search,
+            // find-similar, highlights, and collection/favorite cards, none
+            // of which set `matched`.
+            '<button class="icon-btn" title="Find similar" data-act="find-similar"' +
+              (isTextResult ? ' style="display:none;"' : '') + '>' +
+              '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/><path d="M11 8v6M8 11h6"/></svg></button>' +
+            '<button class="icon-btn" title="Copy timecode" data-act="copy-timecode"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg></button>' +
+            '<button class="icon-btn" title="Reveal in Finder" data-act="reveal"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></button>' +
+            '<button class="icon-btn" title="Copy path" data-act="copy"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>' +
+            // Remove-from-collection: only rendered inside an opened
+            // collection (collectionContext set by openCollectionView), never
+            // on a normal search-result/highlights/favorites card. Distinct
+            // icon and title from the sidebar's whole-collection delete
+            // (.cdelete), so "remove this one clip" is not confused with
+            // "delete the whole collection".
+            (collectionContext
+              ? '<button class="icon-btn" title="Remove from collection" data-act="remove-from-collection"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/></svg></button>'
+              : '') +
+          '</span>' +
+        '</div>' +
+        (isTextResult
+          ? (res.matched.length ? renderMatchedRow(res.matched) : '')
+          : (secondaryRanges.length ? renderRangesRow(secondaryRanges) : '')) +
+        (takeCount > 1 ? renderTakesPanel(res.takes || []) : '');
+      card.querySelector("img").addEventListener("load", (e) => e.target.classList.add("loaded"));
+      card.querySelector(".thumb").addEventListener("click", (e) => {
+        if (e.target.closest('[data-act="toggle-takes"]')) return;
+        if (selectMode) { toggleSelected(res, card); return; }
+        openViewer(res);
+      });
+      card.querySelector('[data-act="find-similar"]').addEventListener("click", (e) => { e.stopPropagation(); findSimilar(res); });
+      card.querySelector('[data-act="reveal"]').addEventListener("click", (e) => { e.stopPropagation(); reveal(res.file); });
+      card.querySelector('[data-act="copy"]').addEventListener("click", (e) => { e.stopPropagation(); copyPath(res.file); });
+      card.querySelector('[data-act="copy-timecode"]').addEventListener("click", (e) => { e.stopPropagation(); copyTimecode(res.start); });
+      card.querySelector('[data-act="favorite"]').addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleFavorite(res.file, e.currentTarget);
+      });
+      card.querySelector('[data-act="add-to-collection"]').addEventListener("click", (e) => {
+        e.stopPropagation();
+        openAddPopover(res, e.currentTarget);
+      });
+      // Only present in the DOM when collectionContext is set (see the
+      // conditional markup above), so this is guarded the same way the
+      // takes-badge handler below is guarded, rather than assuming the
+      // element always exists.
+      const removeBtn = card.querySelector('[data-act="remove-from-collection"]');
+      if (removeBtn) {
+        removeBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          removeFromCollection(collectionContext.id, res.file);
+        });
+      }
+      const takesBadge = card.querySelector('[data-act="toggle-takes"]');
+      if (takesBadge) {
+        takesBadge.addEventListener("click", (e) => {
+          e.stopPropagation();
+          card.querySelector(".takes-panel").classList.toggle("open-takes");
+        });
+      }
+      card.querySelectorAll(".range-chip").forEach((chip) => {
+        chip.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openViewer(res, parseFloat(chip.dataset.start));
+        });
+      });
+      card.querySelectorAll(".matched-snippet").forEach((row) => {
+        row.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openViewer(res, parseFloat(row.dataset.start));
+        });
+      });
+      card.querySelectorAll(".take-row").forEach((row) => {
+        row.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const take = res.takes[parseInt(row.dataset.takeIndex, 10)];
+          if (take) openViewer(take);
+        });
+      });
+      grid.appendChild(card);
+    });
+    stage.innerHTML = "";
+    stage.appendChild(grid);
+  }
+
+  // Secondary matched ranges (everything past the best/primary range) as
+  // small clickable timecodes that reseek the preview to that moment.
+  function renderRangesRow(secondaryRanges) {
+    let h = '<div class="ranges-row">';
+    secondaryRanges.forEach((r) => {
+      h += '<span class="range-chip" data-start="' + r.start + '" title="score ' +
+        r.score.toFixed(2) + '">' + fmtTimecode(r.start) + '</span>';
+    });
+    return h + '</div>';
+  }
+
+  // Text-search matches: one clickable row per matched segment (earliest
+  // first, see app.py's _group_segments_by_file), each showing its
+  // timestamp and a snippet of the matched OCR/transcript text. Clicking a
+  // row opens the preview seeked to that segment's start, same as a
+  // range-chip does for a vector-search secondary match.
+  function renderMatchedRow(matched) {
+    let h = '<div class="matched-row">';
+    matched.forEach((m) => {
+      const snippet = m.text.length > 80 ? m.text.slice(0, 80) + "…" : m.text;
+      h += '<div class="matched-snippet" data-start="' + m.start + '" title="' +
+        escapeHtml(m.text) + '">' +
+        '<span class="ts">' + fmtTimecode(m.start) + '</span>' +
+        '<span class="txt">' + escapeHtml(snippet) + '</span>' +
+        '</div>';
+    });
+    return h + '</div>';
+  }
+
+  // Collapsed by default (see .takes-panel's display:none base rule in the
+  // stylesheet); the "N takes" badge toggles the open-takes class to reveal it.
+  function renderTakesPanel(takes) {
+    let h = '<div class="takes-panel">';
+    takes.forEach((t, i) => {
+      h += '<div class="take-row" data-take-index="' + i + '">' +
+        '<img loading="lazy" alt="' + t.filename + '" src="' + t.thumb + '" />' +
+        '<span class="take-name">' + t.filename + '</span>' +
+        '<span class="take-score">' + t.score.toFixed(2) + '</span>' +
+        '</div>';
+    });
+    return h + '</div>';
+  }
+
+  function openViewer(res, seekStart) {
+    current = res;
+    const start = seekStart !== undefined ? seekStart : res.start;
+    $("vname").textContent = res.filename;
+    $("vsub").textContent = "score " + res.score.toFixed(2) + "  ·  " + fmtDur(res.duration) +
+      "  ·  " + fmtTimecode(start) + "  ·  " + res.file;
+    const player = $("vplayer");
+    player.src = res.preview;
+    // Seek to the matched moment once metadata is loaded, rather than
+    // playing from the clip head: currentTime is only meaningful after the
+    // browser knows the video's duration.
+    player.addEventListener("loadedmetadata", function seekToMatch() {
+      player.currentTime = start;
+      player.removeEventListener("loadedmetadata", seekToMatch);
+    });
+    $("modal").classList.add("open");
+  }
+  function closeViewer() {
+    $("modal").classList.remove("open");
+    const v = $("vplayer"); v.pause(); v.removeAttribute("src"); v.load();
+  }
+
+  async function reveal(file) {
+    try {
+      await fetch("/api/reveal", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ file }) });
+      toast("Revealed in Finder");
+    } catch (e) { toast("Could not reveal file"); }
+  }
+  async function copyPath(file) {
+    try { await navigator.clipboard.writeText(file); toast("Path copied"); }
+    catch (e) { toast("Copy failed"); }
+  }
+  async function copyTimecode(start) {
+    try { await navigator.clipboard.writeText(fmtTimecode(start)); toast("Timecode copied"); }
+    catch (e) { toast("Copy failed"); }
+  }
+
+  // ---------------------------------------------------------------------
+  // Favorites: one-click save via a toggle on each card. favoritedFiles
+  // (loaded once from /api/favorites, refreshed on every toggle) is what
+  // render() consults to show a result as already favorited on later
+  // searches, so this section only needs to keep that Set and the visible
+  // buttons in sync, not the whole grid.
+  // ---------------------------------------------------------------------
+
+  async function loadFavorites() {
+    try {
+      const r = await fetch("/api/favorites");
+      const data = await r.json();
+      favoritedFiles = new Set((data.results || []).map((res) => res.file));
+    } catch (e) { /* favorites state is a nice-to-have; leave the Set empty */ }
+  }
+
+  async function toggleFavorite(file, btn) {
+    const wasFavorited = favoritedFiles.has(file);
+    try {
+      if (wasFavorited) {
+        await fetch("/api/favorites", {
+          method: "DELETE", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ file }),
+        });
+        favoritedFiles.delete(file);
+        toast("Removed from favorites");
+      } else {
+        await fetch("/api/favorites", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ file }),
+        });
+        favoritedFiles.add(file);
+        toast("Added to favorites");
+      }
+      btn.classList.toggle("favorited", !wasFavorited);
+    } catch (e) { toast("Could not update favorite"); }
+  }
+
+  // ---------------------------------------------------------------------
+  // Export to editor: multi-select clips across one or more searches, then
+  // send the selection to /api/export as a symlinked folder (reliable) or a
+  // best-effort FCPXML import list. selectedItems is keyed by file so
+  // re-selecting the same clip from a later search (or from find-similar)
+  // never double-counts it; each entry keeps the card's matched start as the
+  // clip's in-point, same value copy-timecode and the preview seek use.
+  // ---------------------------------------------------------------------
+
+  function toggleSelectMode() {
+    selectMode = !selectMode;
+    $("selectModeBtn").classList.toggle("active", selectMode);
+    if (!selectMode) {
+      selectedItems.clear();
+      updateExportTray();
+    }
+    // Re-render the current grid so every card picks up/loses its checkbox;
+    // there is no separate "selectable" data source to diff against, so a
+    // full re-render is simplest and the grid is small enough (n<=24) that
+    // this is cheap.
+    reRenderCurrentResults();
+  }
+
+  function toggleSelected(res, cardEl) {
+    if (selectedItems.has(res.file)) {
+      selectedItems.delete(res.file);
+      cardEl.classList.remove("selected");
+    } else {
+      selectedItems.set(res.file, { file: res.file, start: res.start });
+      cardEl.classList.add("selected");
+    }
+    updateExportTray();
+  }
+
+  function updateExportTray() {
+    const count = selectedItems.size;
+    $("etCount").innerHTML = "<b>" + count + "</b> selected";
+    const open = selectMode && count > 0;
+    $("exportTray").classList.toggle("open", open);
+    // A stale reveal button (pointing at a previous export unrelated to the
+    // now-current selection) is confusing once the tray closes or the
+    // selection changes; only a fresh export from THIS selection should
+    // re-show it (see triggerExport).
+    if (!open) {
+      $("etReveal").style.display = "none";
+      lastExportPath = null;
+    }
+  }
+
+  // Path of the most recent successful export, so the tray's reveal action
+  // can point at it without threading the value through the tray's markup.
+  let lastExportPath = null;
+
+  // Posts the current selection to /api/export. An empty selection is a
+  // no-op that prompts the user rather than a request the backend would
+  // reject anyway (matching the spec's "prompt the user to select clips
+  // first" for a no-selection export trigger).
+  async function triggerExport(mode) {
+    if (selectedItems.size === 0) {
+      toast("Select clips first, then export.");
+      return;
+    }
+    const name = $("etName").value.trim();
+    const items = Array.from(selectedItems.values());
+    try {
+      const r = await fetch("/api/export", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ items, mode, name: name || null }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.detail || "Export failed");
+      toast((mode === "folder" ? "Folder" : "List") + " exported: " + data.path);
+      lastExportPath = data.path;
+      $("etReveal").style.display = "";
+    } catch (e) {
+      toast(e.message || "Export failed");
+    }
+  }
+
+  async function revealLastExport() {
+    if (!lastExportPath) return;
+    try {
+      await fetch("/api/reveal", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ file: lastExportPath }),
+      });
+    } catch (e) { /* best-effort, same as the card/viewer reveal action */ }
+  }
+
+  // ---------------------------------------------------------------------
+  // Collections sidebar: lists Favorites plus every user collection.
+  // Opening a collection (or Favorites) fetches its members/favorited clips
+  // and renders them through the same render() the search results use, so
+  // preview, reveal, and copy actions behave identically there.
+  // ---------------------------------------------------------------------
+
+  function openSidebar() {
+    $("sidebarOverlay").classList.add("open");
+    loadCollectionList();
+  }
+  function closeSidebar() {
+    $("sidebarOverlay").classList.remove("open");
+  }
+
+  async function loadCollectionList() {
+    const list = $("collectionList");
+    list.innerHTML = "";
+
+    const favRow = document.createElement("div");
+    favRow.className = "collection-row favorites-row";
+    favRow.innerHTML = '<span class="cname">Favorites</span><span class="ccount">' +
+      favoritedFiles.size + '</span>';
+    favRow.addEventListener("click", () => openFavoritesView());
+    list.appendChild(favRow);
+
+    try {
+      const r = await fetch("/api/collections");
+      const data = await r.json();
+      (data.collections || []).forEach((c) => {
+        const row = document.createElement("div");
+        row.className = "collection-row";
+        row.innerHTML = '<span class="cname">' + escapeHtml(c.name) + '</span>' +
+          '<span class="ccount">' + c.member_count + '</span>' +
+          '<button class="cdelete" title="Delete collection" type="button">' +
+          '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m3 0-1 14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2L4 6"/></svg></button>';
+        row.addEventListener("click", (e) => {
+          if (e.target.closest(".cdelete")) return;
+          openCollectionView(c.id, c.name);
+        });
+        row.querySelector(".cdelete").addEventListener("click", async (e) => {
+          e.stopPropagation();
+          if (!confirm('Delete collection "' + c.name + '"? This cannot be undone.')) return;
+          await fetch("/api/collections/" + c.id, { method: "DELETE" });
+          loadCollectionList();
+        });
+        list.appendChild(row);
+      });
+    } catch (e) { /* collection list is a nice-to-have beyond Favorites */ }
+  }
+
+  async function createCollectionFromSidebar() {
+    const input = $("newCollectionName");
+    const name = input.value.trim();
+    if (!name) return;
+    try {
+      await fetch("/api/collections", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      input.value = "";
+      loadCollectionList();
+      toast("Collection created");
+    } catch (e) { toast("Could not create collection"); }
+  }
+
+  // Opening a collection or Favorites renders its members in the same grid
+  // as a search, so the results-head label makes clear these are saved
+  // clips, not query matches (mirroring runHighlights()'s own label).
+  async function openCollectionView(collectionId, name) {
+    closeSidebar();
+    rhead.style.display = "flex";
+    $("rq").innerHTML = '<span class="highlights-label">' + escapeHtml(name) + '</span>';
+    $("rn").textContent = "loading...";
+    stage.innerHTML = skeletons(8);
+    try {
+      const r = await fetch("/api/collections/" + collectionId);
+      if (!r.ok) throw new Error("Could not load collection");
+      const data = await r.json();
+      render(data.results || [], false, { id: collectionId, name });
+    } catch (e) {
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + e.message + "</p></div>";
+      $("rn").textContent = "";
+    }
+  }
+
+  // Removes one clip from the currently opened collection (the "remove from
+  // collection" card action, only shown while a collection is open) and
+  // reloads the view so the grid, and the sidebar's member count next time
+  // it is opened, both reflect the change. Distinct from unfavoriting
+  // (toggleFavorite) and from deleting the whole collection
+  // (loadCollectionList's .cdelete handler): this only unpins one file from
+  // one collection, the collection itself and every other member stay put.
+  async function removeFromCollection(collectionId, file) {
+    try {
+      const r = await fetch("/api/collections/" + collectionId + "/members", {
+        method: "DELETE", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ file }),
+      });
+      if (!r.ok) throw new Error("Could not remove clip");
+      toast("Removed from collection");
+    } catch (e) {
+      toast(e.message || "Could not remove clip");
+    }
+    // Refresh either way: even on a failed DELETE, re-fetching the
+    // collection shows its actual current membership rather than leaving a
+    // stale grid that disagrees with the server.
+    const name = (lastRender && lastRender.collectionContext && lastRender.collectionContext.name) || "";
+    openCollectionView(collectionId, name);
+  }
+
+  async function openFavoritesView() {
+    closeSidebar();
+    rhead.style.display = "flex";
+    $("rq").innerHTML = '<span class="highlights-label">Favorites</span>';
+    $("rn").textContent = "loading...";
+    stage.innerHTML = skeletons(8);
+    try {
+      const r = await fetch("/api/favorites");
+      if (!r.ok) throw new Error("Could not load favorites");
+      const data = await r.json();
+      render(data.results || [], false);
+    } catch (e) {
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + e.message + "</p></div>";
+      $("rn").textContent = "";
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Add-to-collection popover: opened from a card's "+" action, lets the
+  // user pick an existing collection or create a new one in place. The
+  // result's primary `start` becomes the member's stored timecode, so
+  // opening the collection later seeks the preview to the moment that was
+  // actually saved.
+  // ---------------------------------------------------------------------
+
+  let addPopoverTarget = null;
+
+  async function openAddPopover(res, anchorBtn) {
+    addPopoverTarget = res;
+    const popover = $("addPopover");
+    const listEl = $("apopList");
+    listEl.innerHTML = '<div class="apop-empty">loading...</div>';
+    $("apopNewName").value = "";
+
+    const rect = anchorBtn.getBoundingClientRect();
+    popover.style.top = (rect.bottom + 6) + "px";
+    popover.style.left = Math.max(8, rect.right - 240) + "px";
+    popover.classList.add("open");
+
+    try {
+      const r = await fetch("/api/collections");
+      const data = await r.json();
+      const collections = data.collections || [];
+      listEl.innerHTML = "";
+      if (!collections.length) {
+        listEl.innerHTML = '<div class="apop-empty">No collections yet. Create one below.</div>';
+      }
+      collections.forEach((c) => {
+        const item = document.createElement("div");
+        item.className = "apop-item";
+        item.textContent = c.name;
+        item.addEventListener("click", () => addToCollection(c.id, c.name));
+        listEl.appendChild(item);
+      });
+    } catch (e) {
+      listEl.innerHTML = '<div class="apop-empty">Could not load collections.</div>';
+    }
+  }
+
+  function closeAddPopover() {
+    $("addPopover").classList.remove("open");
+    addPopoverTarget = null;
+  }
+
+  async function addToCollection(collectionId, name) {
+    if (!addPopoverTarget) return;
+    try {
+      await fetch("/api/collections/" + collectionId + "/members", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ file: addPopoverTarget.file, timecode: addPopoverTarget.start }),
+      });
+      toast("Added to " + name);
+    } catch (e) { toast("Could not add to collection"); }
+    closeAddPopover();
+  }
+
+  async function createCollectionFromPopover() {
+    const input = $("apopNewName");
+    const name = input.value.trim();
+    if (!name || !addPopoverTarget) return;
+    try {
+      const r = await fetch("/api/collections", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      const data = await r.json();
+      await addToCollection(data.collection.id, data.collection.name);
+    } catch (e) { toast("Could not create collection"); closeAddPopover(); }
+  }
+
+  $("go").onclick = run;
+  $("q").addEventListener("keydown", (e) => { if (e.key === "Enter") run(); });
+  document.querySelectorAll(".mode-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setMode(btn.dataset.mode));
+  });
+  $("highlightsBtn").onclick = runHighlights;
+  $("clearFilters").onclick = clearFilters;
+  ["fFolder", "fMinDur", "fMaxDur", "fAfter", "fBefore", "fMinRes", "fGroup"].forEach((id) => {
+    $(id).addEventListener("change", () => { if ($("q").value.trim()) run(); });
+  });
+
+  // Search by image: click the icon to open a file picker, or drop an
+  // image straight onto the search field. Either way the file goes to
+  // runImageSearch(), which posts it to /api/search_image.
+  $("imageSearchBtn").onclick = () => $("imageFile").click();
+  $("imageFile").addEventListener("change", (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (file) runImageSearch(file);
+    e.target.value = "";
+  });
+  const searchField = $("searchField");
+  ["dragenter", "dragover"].forEach((evt) => {
+    searchField.addEventListener(evt, (e) => {
+      e.preventDefault();
+      if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files")) {
+        searchField.classList.add("drag-over");
+      }
+    });
+  });
+  ["dragleave", "dragend", "drop"].forEach((evt) => {
+    searchField.addEventListener(evt, (e) => {
+      e.preventDefault();
+      searchField.classList.remove("drag-over");
+    });
+  });
+  searchField.addEventListener("drop", (e) => {
+    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (file && file.type.startsWith("image/")) runImageSearch(file);
+  });
+  $("mclose").onclick = closeViewer;
+  $("modal").addEventListener("click", (e) => { if (e.target === $("modal")) closeViewer(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeViewer(); });
+  $("vcopy").onclick = () => current && copyPath(current.file);
+  $("vreveal").onclick = () => current && reveal(current.file);
+  $("vcopytc").onclick = () => current && copyTimecode($("vplayer").currentTime);
+
+  $("reindex").onclick = async () => {
+    if (!confirm("Re-index the footage folder? This scans for new clips and can take a while.")) return;
+    await fetch("/api/reindex", { method: "POST" });
+    toast("Re-indexing started");
+    const poll = setInterval(async () => { const running = await refreshStatus(); if (!running) clearInterval(poll); }, 2000);
+  };
+
+  $("selectModeBtn").onclick = toggleSelectMode;
+  $("etFolder").onclick = () => triggerExport("folder");
+  $("etFcpxml").onclick = () => triggerExport("fcpxml");
+  $("etReveal").onclick = revealLastExport;
+  $("etClear").onclick = () => {
+    selectedItems.clear();
+    updateExportTray();
+    reRenderCurrentResults();
+  };
+
+  $("collectionsBtn").onclick = openSidebar;
+  $("sidebarClose").onclick = closeSidebar;
+  $("sidebarOverlay").addEventListener("click", (e) => { if (e.target === $("sidebarOverlay")) closeSidebar(); });
+  $("newCollectionBtn").onclick = createCollectionFromSidebar;
+  $("newCollectionName").addEventListener("keydown", (e) => { if (e.key === "Enter") createCollectionFromSidebar(); });
+
+  $("apopNewBtn").onclick = createCollectionFromPopover;
+  $("apopNewName").addEventListener("keydown", (e) => { if (e.key === "Enter") createCollectionFromPopover(); });
+  document.addEventListener("click", (e) => {
+    const popover = $("addPopover");
+    if (!popover.classList.contains("open")) return;
+    if (popover.contains(e.target) || e.target.closest('[data-act="add-to-collection"]')) return;
+    closeAddPopover();
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeAddPopover(); closeSidebar(); } });
+
+  refreshStatus();
+  loadFolders();
+  loadFavorites();
+  $("q").focus();
+</script>
+</body>
+</html>

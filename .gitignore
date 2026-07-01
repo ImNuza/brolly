@@ -1,0 +1,27 @@
+__pycache__/
+.env
+.claude/
+
+# Local environment and footage (never commit)
+.venv/
+BRolls/
+broll.conf
+.DS_Store
+.playwright-mcp/
+
+# Subagent-driven-development scratch (ledger, briefs, reports)
+.superpowers/
+
+test_footage/
+sentrysearch.egg-info/
+clips_output/
+
+notebooks/
+
+# Testing
+.pytest_cache/
+htmlcov/
+coverage.xml
+.coverage
+
+CLAUDE.md

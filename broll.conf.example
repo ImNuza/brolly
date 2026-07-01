@@ -1,0 +1,15 @@
+# Copy this file to broll.conf and edit the footage path.
+#   cp broll.conf.example broll.conf
+
+# Folder holding your B-roll. Local disk, external drive, or a mounted NAS path
+# such as /Volumes/YourDrive/BRoll. This folder must be connected when indexing
+# and when opening results.
+BROLL_FOOTAGE="/path/to/your/BRoll"
+
+# Embedding model:
+#   qwen2b  recommended, fits a 24GB Mac (uses ~11GB while running)
+#   qwen8b  higher ceiling but needs ~32GB+ of RAM
+BROLL_MODEL="qwen2b"
+
+# Port for the local web UI (http://localhost:PORT).
+BROLL_PORT="8756"

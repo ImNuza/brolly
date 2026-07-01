@@ -1,0 +1,691 @@
+"""Incremental metadata, perceptual-hash, OCR, and transcript indexing passes.
+
+Runs after the existing sentrysearch vector index, as its own stage(s), and
+never loads the Qwen model: it only shells out to ffprobe and ffmpeg, plus
+(for OCR) the on-device Apple Vision recognizer via ocrmac, plus (for the
+transcript pass) the on-device whisper.cpp binding via pywhispercpp. This
+keeps peak memory bounded (the 24GB ceiling is why qwen2b was chosen over
+the 8B model), since these passes can run either standalone or right after
+the resident search server's vector index without stacking a second model
+on top of it.
+
+For each video not yet recorded in the sidecar, run() probes duration,
+resolution, and capture date with ffprobe, then computes a perceptual hash
+(a dHash) from one representative mid-point frame. Results are written to
+webui.sidecar so they can back folder scope, filters, duplicate grouping,
+and highlights without re-reading source files at search time.
+
+run_ocr() is a separate, later stage: it samples frames at a fixed interval,
+recognizes any on-screen text with Apple Vision (fully on-device, no
+network), and stores non-empty recognized text with its timestamp in the
+sidecar's segments table for on-screen-text search.
+
+run_speech() is the final stage: it extracts each clip's audio to a 16 kHz
+mono WAV and transcribes it with a local, resident Whisper model (fully
+on-device, no network), storing each non-empty transcript segment with its
+start/end time in the same sidecar segments table, for spoken-word search.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from shutil import which
+
+from ocrmac import ocrmac
+from pywhispercpp.model import Model
+
+from webui import sidecar
+
+VIDEO_EXTENSIONS = (".mp4", ".mov")
+
+# How often (in seconds) to sample a frame for OCR, from 0 up to the clip's
+# duration. 2.0s balances catching on-screen text (lower-thirds, captions,
+# signage) against runtime: a 30s clip samples ~15 frames, each running a
+# local Vision recognition call.
+OCR_FRAME_INTERVAL_SEC = 2.0
+
+# OCR frames are downscaled to this width (height scales to preserve aspect
+# ratio) before recognition. Text recognition does not need full resolution,
+# and a smaller frame extracts and processes faster than the phash pass's
+# tiny 9x8 thumbnail would be legible at (OCR needs enough pixels to read
+# text, unlike the dHash comparison, which only needs relative brightness).
+_OCR_FRAME_WIDTH = 640
+
+# Default local Whisper model for the transcript pass, overridable via
+# BROLL_WHISPER_MODEL. "base" is multilingual (not "base.en"), since footage
+# language is not guaranteed to be English; pywhispercpp downloads it once
+# on first use and caches it locally afterward.
+_DEFAULT_WHISPER_MODEL = "base"
+
+# Whisper.cpp reports segment timing in centiseconds (hundredths of a
+# second), not seconds; every t0/t1 read from a Segment must be divided by
+# this before being stored in the sidecar (which stores start/end in
+# seconds, matching the OCR pass's timestamps).
+_CENTISECONDS_PER_SECOND = 100.0
+
+# dHash parameters: downscale to (HASH_SIZE + 1) x HASH_SIZE grayscale, then
+# compare each pixel to its right neighbor. 8x8 (64 bits, 16 hex chars) is a
+# common, cheap default that tolerates minor recompression differences.
+_HASH_SIZE = 8
+
+# Matches a string that, once stripped, is entirely wrapped in a single pair
+# of brackets, parentheses, or asterisks: Whisper's non-lexical sound
+# annotations such as "[Music]", "[BLANK_AUDIO]", "[inaudible]",
+# "(car engine starts)", and "*laughs*" all take this shape. Anchored at
+# both ends (^...$) so a sentence that merely contains a bracket mid-string,
+# e.g. "see [the] sign", is not matched: the string as a whole must start
+# and end with the wrapping character, not just contain one somewhere.
+_NON_SPEECH_MARKER_RE = re.compile(r"^[\[(\*].*[\])\*]$")
+
+
+def _ffprobe_bin() -> str:
+    """Prefer a system ffprobe, fall back to the literal name.
+
+    Mirrors app.py's _ffmpeg_bin(). Unlike ffmpeg, imageio-ffmpeg does not
+    bundle ffprobe, so there is no bundled fallback to reach for; if ffprobe
+    is not on PATH, callers will get a clear FileNotFoundError from
+    subprocess when they try to run it.
+    """
+    exe = which("ffprobe")
+    if exe:
+        return exe
+    return "ffprobe"
+
+
+def _ffmpeg_bin() -> str:
+    """Prefer a system ffmpeg, fall back to the bundled imageio-ffmpeg.
+
+    Duplicated from app.py rather than imported, so this module has no
+    dependency on the webui.app module (which loads FastAPI and, on import,
+    would pull in more than this offline pass needs).
+    """
+    exe = which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return "ffmpeg"
+
+
+def is_supported_video_file(name: str) -> bool:
+    """Return whether *name* has a supported extension, case-insensitive."""
+    return name.lower().endswith(VIDEO_EXTENSIONS)
+
+
+def _ffprobe_json(path: Path) -> dict:
+    """Run ffprobe on *path* and return its parsed JSON format/streams output."""
+    proc = subprocess.run(
+        [
+            _ffprobe_bin(),
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(proc.stdout)
+
+
+def _extract_duration(probe: dict) -> float:
+    """Return the container duration in seconds, or 0.0 if not reported."""
+    raw = (probe.get("format") or {}).get("duration")
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _extract_resolution(probe: dict) -> tuple[int, int]:
+    """Return (width, height) from the first video stream, or (0, 0)."""
+    for stream in probe.get("streams") or []:
+        if stream.get("codec_type") == "video":
+            width = int(stream.get("width") or 0)
+            height = int(stream.get("height") or 0)
+            return width, height
+    return 0, 0
+
+
+def _extract_capture_date(probe: dict, path: Path) -> tuple[str, int]:
+    """Return (captured_at ISO string, captured_approx flag).
+
+    Prefers the container's creation_time tag (QuickTime/EXIF style,
+    typically UTC). Falls back to the file's mtime and marks the result
+    approximate, since mtime drifts whenever a file is copied.
+    """
+    tags = (probe.get("format") or {}).get("tags") or {}
+    creation_time = tags.get("creation_time")
+    if creation_time:
+        return creation_time, 0
+    mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+    return mtime.isoformat(), 1
+
+
+def _extract_mid_frame(path: Path, out_path: Path, duration: float) -> bool:
+    """Extract one representative frame at the clip's midpoint to *out_path*.
+
+    Returns whether the extraction produced a file. A duration of 0 (probe
+    failed to report one) still attempts a frame at t=0 rather than giving up,
+    so a corrupt-metadata clip can still get a hash.
+    """
+    midpoint = max(0.0, duration / 2)
+    subprocess.run(
+        [
+            _ffmpeg_bin(),
+            "-y",
+            "-ss",
+            str(midpoint),
+            "-i",
+            str(path),
+            "-frames:v",
+            "1",
+            "-vf",
+            f"scale={_HASH_SIZE + 1}:{_HASH_SIZE}",
+            str(out_path),
+        ],
+        capture_output=True,
+    )
+    return out_path.exists()
+
+
+def _dhash_from_image(image_path: Path) -> str:
+    """Compute a difference hash (dHash) from an already-downscaled frame.
+
+    Converts to grayscale, compares each pixel to its right neighbor, and
+    packs the resulting bits into a hex string. Perceptually similar frames
+    (e.g. near-duplicate takes) produce hashes with a small Hamming distance,
+    which later grouping features compare cheaply without touching vectors.
+    """
+    from PIL import Image
+
+    img = Image.open(image_path).convert("L")
+    if img.size != (_HASH_SIZE + 1, _HASH_SIZE):
+        img = img.resize((_HASH_SIZE + 1, _HASH_SIZE))
+    # tobytes() (one byte per grayscale pixel) is stable across Pillow
+    # versions, unlike getdata(), which Pillow has deprecated.
+    pixels = img.tobytes()
+    width = _HASH_SIZE + 1
+    bits = []
+    for row in range(_HASH_SIZE):
+        offset = row * width
+        for col in range(_HASH_SIZE):
+            bits.append(pixels[offset + col] > pixels[offset + col + 1])
+    value = 0
+    for bit in bits:
+        value = (value << 1) | int(bit)
+    return f"{value:0{_HASH_SIZE * _HASH_SIZE // 4}x}"
+
+
+def _compute_phash(path: Path, duration: float) -> str:
+    """Return a dHash string for *path*, or "" if frame extraction fails."""
+    with tempfile.TemporaryDirectory() as tmp:
+        frame_path = Path(tmp) / "frame.png"
+        if not _extract_mid_frame(path, frame_path, duration):
+            return ""
+        try:
+            return _dhash_from_image(frame_path)
+        except Exception:
+            # A frame that fails to decode (e.g. an all-black or corrupt
+            # extract) should not abort the whole indexing pass; the file
+            # just gets an empty hash and can be retried on a later run.
+            return ""
+
+
+def probe_metadata(path: Path | str) -> dict:
+    """Return {duration, width, height, captured_at, captured_approx, phash} for *path*."""
+    path = Path(path)
+    probe = _ffprobe_json(path)
+    duration = _extract_duration(probe)
+    width, height = _extract_resolution(probe)
+    captured_at, captured_approx = _extract_capture_date(probe, path)
+    phash = _compute_phash(path, duration)
+    return {
+        "duration": duration,
+        "width": width,
+        "height": height,
+        "captured_at": captured_at,
+        "captured_approx": captured_approx,
+        "phash": phash,
+    }
+
+
+def _extract_frame_at(path: Path, out_path: Path, timestamp: float) -> bool:
+    """Extract one frame from *path* at *timestamp* seconds to *out_path*.
+
+    Same ffmpeg-seek approach as _extract_mid_frame, generalized to an
+    arbitrary timestamp instead of always the clip's midpoint, and
+    downscaled to _OCR_FRAME_WIDTH (preserving aspect ratio) rather than the
+    phash pass's tiny comparison thumbnail, since OCR needs enough pixels to
+    read text. Returns whether the extraction produced a file.
+    """
+    subprocess.run(
+        [
+            _ffmpeg_bin(),
+            "-y",
+            "-ss",
+            str(max(0.0, timestamp)),
+            "-i",
+            str(path),
+            "-frames:v",
+            "1",
+            "-vf",
+            f"scale={_OCR_FRAME_WIDTH}:-1",
+            str(out_path),
+        ],
+        capture_output=True,
+    )
+    return out_path.exists()
+
+
+def _recognize_frame_text(frame_path: Path) -> str:
+    """Run Apple Vision on *frame_path* and return the joined recognized text.
+
+    Fully on-device: ocrmac.OCR wraps the macOS Vision framework, so no
+    frame or footage data ever leaves the machine. Joins every recognized
+    text piece (ocrmac returns a list of (text, confidence, bbox) tuples)
+    with a space, in the order Vision returns them, into one string per
+    frame; run_ocr strips and empty-checks the result. This thin wrapper is
+    also the seam tests monkeypatch to avoid depending on real Vision output.
+    """
+    results = ocrmac.OCR(str(frame_path)).recognize()
+    pieces = [text for text, _confidence, _bbox in results]
+    return " ".join(pieces)
+
+
+def _sample_timestamps(duration: float) -> list[float]:
+    """Return the frame timestamps to sample for OCR: 0, OCR_FRAME_INTERVAL_SEC,
+    2 * OCR_FRAME_INTERVAL_SEC, ... up to *duration*.
+
+    A duration of 0 or less (probe failed to report one, or a 0-length
+    clip) still samples a single frame at t=0 rather than sampling nothing,
+    mirroring _extract_mid_frame's same tolerance for an unreported
+    duration.
+    """
+    if duration <= 0:
+        return [0.0]
+    timestamps = []
+    t = 0.0
+    while t < duration:
+        timestamps.append(t)
+        t += OCR_FRAME_INTERVAL_SEC
+    return timestamps
+
+
+def _ocr_file(path: Path, duration: float) -> None:
+    """Sample frames across *path* and store any recognized on-screen text.
+
+    Consecutive sampled frames with identical recognized text are stored
+    only once (on-screen text, such as a lower-third or caption, typically
+    persists across several sampled frames); a change in text, or text
+    reappearing after a blank/different frame, is stored again. A frame
+    with no legible text is simply skipped, not stored as an empty segment.
+    Does not itself mark the file ocr_done; the caller (run_ocr) does that
+    once this returns without raising, whether or not any text was found.
+    """
+    resolved = str(path.resolve())
+    last_kept_text: str | None = None
+    with tempfile.TemporaryDirectory() as tmp:
+        frame_path = Path(tmp) / "frame.png"
+        for t in _sample_timestamps(duration):
+            if not _extract_frame_at(path, frame_path, t):
+                continue
+            text = _recognize_frame_text(frame_path).strip()
+            if not text:
+                continue
+            if text == last_kept_text:
+                continue
+            sidecar.add_segment(resolved, start=t, end=t, source="ocr", text=text)
+            last_kept_text = text
+
+
+def _iter_video_files(root: Path):
+    """Yield video files under *root*, sorted for deterministic progress."""
+    files = [
+        p
+        for p in root.rglob("*")
+        if p.is_file() and is_supported_video_file(p.name)
+    ]
+    files.sort()
+    return files
+
+
+def _folder_for(path: Path, root: Path) -> str:
+    """Return the file's immediate parent, relative to *root*.
+
+    Used later for folder scope and highlights. A file directly under root
+    (no subfolder) gets "." to distinguish it from an unset value.
+    """
+    try:
+        rel_parent = path.parent.relative_to(root)
+    except ValueError:
+        rel_parent = path.parent
+    return str(rel_parent)
+
+
+def run(root: str | Path, progress_cb=None) -> dict:
+    """Walk *root* and record metadata and a perceptual hash for new files.
+
+    Skips any file already present in the sidecar (incremental), so this is
+    safe to re-run after every reindex, resuming where a prior run stopped.
+    *progress_cb*, if given, is called with stage="metadata", done, total on
+    every file processed (including skips and failures), so a caller can
+    report progress without polling.
+
+    A file that fails to probe (e.g. a truncated download, a renamed
+    non-video file, or a 0-byte file with a video extension) is skipped
+    rather than aborting the batch: the same resilience philosophy as
+    _compute_phash, one level down, which returns an empty hash instead of
+    raising on a bad frame. Returns {"done", "total", "failed"}; the failed
+    count reflects files that raised and were skipped.
+    """
+    root = Path(root).resolve()
+    sidecar.init_db()
+    all_files = _iter_video_files(root)
+    total = len(all_files)
+    done = 0
+    failed = 0
+    for path in all_files:
+        resolved = str(path.resolve())
+        if not sidecar.has_file(resolved):
+            try:
+                meta = probe_metadata(path)
+                sidecar.upsert_file(
+                    resolved,
+                    folder=_folder_for(path, root),
+                    duration=meta["duration"],
+                    captured_at=meta["captured_at"],
+                    captured_approx=meta["captured_approx"],
+                    width=meta["width"],
+                    height=meta["height"],
+                    phash=meta["phash"],
+                    indexed_at=datetime.now(timezone.utc).isoformat(),
+                )
+            except Exception as exc:  # noqa: BLE001
+                # A single unreadable file (bad extension on a non-video,
+                # truncated download, 0-byte file, ...) must not abort the
+                # rest of the batch or take down an already-succeeded vector
+                # index alongside it; skip it and keep going.
+                failed += 1
+                print(f"[indexer_extra] skipping {path}: {exc}", file=sys.stderr)
+        done += 1
+        if progress_cb is not None:
+            progress_cb(stage="metadata", done=done, total=total)
+    return {"done": done, "total": total, "failed": failed}
+
+
+def run_ocr(root: str | Path, progress_cb=None) -> dict:
+    """Walk *root* and record on-screen text (with timestamps) for files not
+    yet marked ocr_done in the sidecar.
+
+    Mirrors run()'s shape and resilience, as its own later stage: skips any
+    file already ocr_done (incremental, so a full library can be re-run
+    after every reindex without re-OCRing footage that has not changed),
+    samples frames every OCR_FRAME_INTERVAL_SEC seconds, and stores each
+    non-empty, non-duplicate recognized text via sidecar.add_segment. A file
+    with no legible text anywhere is still marked ocr_done, so it is not
+    retried every run; only a file that raises during probing, frame
+    extraction, or recognition is left unmarked; per-file failure isolation
+    guarantees. *progress_cb*, if given, is called with stage="ocr", done,
+    total on every file processed (including skips and failures).
+
+    This pass never loads the Qwen model: probing here is a lightweight
+    ffprobe duration lookup (not the full probe_metadata(), which also
+    computes a phash), and recognition is Apple Vision via ocrmac, entirely
+    on-device. Runs independently of the metadata pass (it does not require
+    run() to have already recorded a files row for a clip; it probes its own
+    duration), but mark_ocr_done() only takes effect on a files row that
+    exists, so a file with no row yet gets a bare one inserted first, never
+    overwriting metadata run() already recorded (upsert_file() would null
+    out an existing row's other columns, so this only inserts when has_file
+    is False). Returns {"done", "total", "failed"}.
+    """
+    root = Path(root).resolve()
+    sidecar.init_db()
+    all_files = _iter_video_files(root)
+    total = len(all_files)
+    done = 0
+    failed = 0
+    for path in all_files:
+        resolved = str(path.resolve())
+        if not sidecar.is_ocr_done(resolved):
+            try:
+                duration = _extract_duration(_ffprobe_json(path))
+                _ocr_file(path, duration)
+                if not sidecar.has_file(resolved):
+                    # Bare row so mark_ocr_done (an UPDATE) has something to
+                    # set; only when absent, so this never clobbers metadata
+                    # the run() pass already recorded for this file.
+                    sidecar.upsert_file(resolved)
+                sidecar.mark_ocr_done(resolved)
+            except Exception as exc:  # noqa: BLE001
+                # Same resilience philosophy as run(): one unreadable or
+                # unrecognizable file must not abort the rest of the OCR
+                # batch. Leaving it unmarked (not calling mark_ocr_done)
+                # means a later run retries it instead of silently losing
+                # its on-screen text forever.
+                failed += 1
+                print(f"[indexer_extra] OCR skipping {path}: {exc}", file=sys.stderr)
+        done += 1
+        if progress_cb is not None:
+            progress_cb(stage="ocr", done=done, total=total)
+    return {"done": done, "total": total, "failed": failed}
+
+
+def _whisper_model_name() -> str:
+    """Return the configured Whisper model name, honoring BROLL_WHISPER_MODEL.
+
+    Read live (not cached at import time), matching sidecar.data_dir()'s
+    pattern, so tests can set the env var via monkeypatch without needing to
+    reload this module. Defaults to "base" (multilingual), since footage
+    language is not guaranteed to be English.
+    """
+    return os.environ.get("BROLL_WHISPER_MODEL", _DEFAULT_WHISPER_MODEL)
+
+
+def _extract_audio_wav(path: Path, out_path: Path) -> bool:
+    """Extract *path*'s audio to a 16 kHz mono WAV at *out_path*.
+
+    Returns whether the extraction produced a non-empty file. A clip with no
+    audio stream at all makes ffmpeg either error out or emit a 0-byte file
+    depending on the container; both are treated as "no usable audio" here
+    rather than distinguished, since run_speech's caller treats them
+    identically (no segments, but still mark_speech_done, and continue).
+    """
+    subprocess.run(
+        [
+            _ffmpeg_bin(),
+            "-y",
+            "-i",
+            str(path),
+            "-vn",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            str(out_path),
+        ],
+        capture_output=True,
+    )
+    return out_path.exists() and out_path.stat().st_size > 0
+
+
+def _is_non_speech_marker(text: str) -> bool:
+    """Return whether *text* is a non-lexical sound annotation rather than
+    real speech, e.g. "[Music]", "[BLANK_AUDIO]", "[inaudible]",
+    "(car engine starts)", or "*laughs*".
+
+    Whisper emits these bracketed/parenthesized/asterisked annotations for
+    non-speech audio (music, silence, background noise) instead of leaving
+    the segment text empty, so an empty-text check alone does not catch
+    them; storing them as searchable transcript segments would pollute
+    lexical search with noise that was never spoken. An empty or
+    whitespace-only string also counts as a marker, matching the existing
+    "no real text" treatment elsewhere in this module. Deliberately
+    conservative: only text that is entirely wrapped in one of these
+    delimiters is flagged, so a real sentence that merely contains a
+    bracket mid-string (e.g. "see [the] sign") is never treated as a
+    marker. A plain module-level function (not nested, no side effects), so
+    it stays importable and reusable by the controller's separate cleanup
+    of already-stored noise segments.
+    """
+    stripped = text.strip()
+    if not stripped:
+        return True
+    return bool(_NON_SPEECH_MARKER_RE.match(stripped))
+
+
+def _transcribe_file(model, path: Path, resolved: str) -> None:
+    """Extract *path*'s audio and store any transcribed segments via
+    sidecar.add_segment, converting Whisper's centisecond t0/t1 to seconds.
+
+    A clip with no usable audio (see _extract_audio_wav) simply stores no
+    segments rather than raising, the same "no speech" outcome as a clip
+    whose audio contains no intelligible words; this function returning
+    normally either way is what lets run_speech's caller mark_speech_done
+    unconditionally afterward. A segment whose text is empty or is a
+    non-speech marker (see _is_non_speech_marker; e.g. Whisper's "[Music]"
+    or "[BLANK_AUDIO]" annotations) is skipped the same way, since neither
+    is intelligible speech worth indexing; a clip whose every segment is
+    skipped for either reason still reaches the end of this function
+    normally, so it is still marked speech_done, not retried every run. The
+    temp WAV is always removed (try/finally), even if transcription raises,
+    so a failed clip does not leak disk usage across a long batch run.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        wav_path = Path(tmp) / "audio.wav"
+        try:
+            if not _extract_audio_wav(path, wav_path):
+                return
+            segments = model.transcribe(str(wav_path))
+            for seg in segments:
+                text = seg.text.strip()
+                if not text or _is_non_speech_marker(text):
+                    continue
+                start = seg.t0 / _CENTISECONDS_PER_SECOND
+                end = seg.t1 / _CENTISECONDS_PER_SECOND
+                sidecar.add_segment(resolved, start=start, end=end, source="speech", text=text)
+        finally:
+            wav_path.unlink(missing_ok=True)
+
+
+def run_speech(root: str | Path, progress_cb=None) -> dict:
+    """Walk *root* and record transcript segments (with timestamps) for
+    files not yet marked speech_done in the sidecar.
+
+    Mirrors run_ocr()'s shape and resilience, as the final stage: skips any
+    file already speech_done (incremental, so a full library can be re-run
+    after every reindex without re-transcribing footage that has not
+    changed), transcribes each remaining clip's audio with a local, resident
+    Whisper model, and stores each non-empty segment via
+    sidecar.add_segment. A file with no intelligible speech (silence, music,
+    or no audio stream at all) is still marked speech_done, so it is not
+    retried every run; only a file that raises during audio extraction or
+    transcription is left unmarked; per-file failure isolation guarantees.
+    *progress_cb*, if given, is called with stage="speech", done, total on
+    every file processed (including skips and failures).
+
+    The Whisper model is loaded at most ONCE per call, lazily on the first
+    file that actually needs transcribing (not eagerly, so a run with
+    nothing new to do never pays the model's load cost), and reused for
+    every remaining clip in the batch; loading it per file would be far too
+    slow. This pass never loads the Qwen model: audio extraction here is
+    ffmpeg only, and transcription is whisper.cpp via pywhispercpp, entirely
+    on-device, no network upload of audio or footage. Runs independently of
+    the metadata and OCR passes (it does not require either to have already
+    recorded a files row for a clip; mark_speech_done() only takes effect on
+    a files row that exists, so a file with no row yet gets a bare one
+    inserted first, never overwriting metadata run() or run_ocr() already
+    recorded). Returns {"done", "total", "failed"}.
+    """
+    root = Path(root).resolve()
+    sidecar.init_db()
+    all_files = _iter_video_files(root)
+    total = len(all_files)
+    done = 0
+    failed = 0
+    model = None
+    for path in all_files:
+        resolved = str(path.resolve())
+        if not sidecar.is_speech_done(resolved):
+            try:
+                if model is None:
+                    model = Model(_whisper_model_name())
+                _transcribe_file(model, path, resolved)
+                if not sidecar.has_file(resolved):
+                    # Bare row so mark_speech_done (an UPDATE) has something
+                    # to set; only when absent, so this never clobbers
+                    # metadata or OCR text run()/run_ocr() already recorded.
+                    sidecar.upsert_file(resolved)
+                sidecar.mark_speech_done(resolved)
+            except Exception as exc:  # noqa: BLE001
+                # Same resilience philosophy as run()/run_ocr(): one
+                # unreadable or untranscribable file must not abort the rest
+                # of the batch. Leaving it unmarked (not calling
+                # mark_speech_done) means a later run retries it instead of
+                # silently losing its transcript forever.
+                failed += 1
+                print(f"[indexer_extra] speech skipping {path}: {exc}", file=sys.stderr)
+        done += 1
+        if progress_cb is not None:
+            progress_cb(stage="speech", done=done, total=total)
+    return {"done": done, "total": total, "failed": failed}
+
+
+def main(argv: list[str]) -> None:
+    """Run every pass this module owns against *argv[0]* (the footage root):
+    metadata, then on-screen text (OCR), then transcripts, in that order.
+
+    This is the entry point for `python -m webui.indexer_extra <root>`, so a
+    command-line index is complete without a caller having to invoke each
+    pass separately (vectors are a separate stage, sentrysearch index,
+    driven by broll.sh before this module runs). Each pass reports its own
+    staged per-file progress via the same progress_cb shape run()/run_ocr()/
+    run_speech() already accept, then, once that pass returns, this prints
+    one summary line for it (done/total/failed) unconditionally, whether or
+    not any files in that pass failed, so a caller scanning the output can
+    always see each stage's outcome at a glance rather than only when
+    something went wrong.
+    """
+    if len(argv) != 1:
+        print("Usage: python -m webui.indexer_extra <footage_root>")
+        raise SystemExit(1)
+    root = argv[0]
+
+    def _print_progress(stage: str, done: int, total: int) -> None:
+        print(f"[{stage}] {done}/{total}")
+
+    def _print_summary(stage: str, result: dict) -> None:
+        print(f"[{stage}] done={result['done']} total={result['total']} failed={result['failed']}")
+        if result["failed"]:
+            print(
+                f"[indexer_extra] {stage}: {result['failed']} file(s) failed and were skipped",
+                file=sys.stderr,
+            )
+
+    result = run(root, progress_cb=_print_progress)
+    _print_summary("metadata", result)
+
+    ocr_result = run_ocr(root, progress_cb=_print_progress)
+    _print_summary("ocr", ocr_result)
+
+    speech_result = run_speech(root, progress_cb=_print_progress)
+    _print_summary("speech", speech_result)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
