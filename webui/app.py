@@ -23,7 +23,7 @@ from fastapi import FastAPI, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
-from sentrysearch.highlights import rank_highlights
+from sentrysearch.highlights import SCORING_METHODS, rank_highlights
 from sentrysearch.local_embedder import LocalEmbedder
 from sentrysearch.store import SentryStore
 
@@ -564,6 +564,12 @@ def highlights(n: int = 24, folder: str | None = None, method: str = "knn") -> d
     optionally scoped to a folder. Query-less counterpart to /api/search:
     same result-card shape, but no `query` field in the response.
     """
+    if method not in SCORING_METHODS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"method must be one of {SCORING_METHODS}",
+        )
+
     folder = (folder or "").strip() or None
     source_files = _in_scope_source_files(folder) if folder else None
 

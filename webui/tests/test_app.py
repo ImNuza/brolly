@@ -1629,3 +1629,19 @@ class TestApiHighlights:
         assert resp.status_code == 200
         assert resp.json() == {"results": []}
         assert fake_rank.calls[0]["source_files"] == set()
+
+    def test_invalid_method_returns_422_and_does_not_call_rank_highlights(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """An invalid method param must be rejected with HTTP 422 before
+        rank_highlights is called, so the endpoint returns a clean client error
+        instead of an unhandled 500."""
+        fake_rank = RecordingRankHighlights([])
+        monkeypatch.setattr(app_module, "rank_highlights", fake_rank)
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+
+        resp = client.get("/api/highlights", params={"method": "bogus"})
+
+        assert resp.status_code == 422
+        assert "method must be one of" in resp.json()["detail"]
+        assert len(fake_rank.calls) == 0
