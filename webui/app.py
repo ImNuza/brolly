@@ -728,6 +728,121 @@ def reveal(body: RevealBody) -> dict:
     return {"ok": True}
 
 
+# --- Collections and favorites ---------------------------------------------
+#
+# Local, durable user data (saved collections and one-click favorites), all
+# backed by webui.sidecar's CRUD helpers. Every client-supplied `file` goes
+# through _safe_media_path before it reaches the sidecar, same guard as every
+# other endpoint that touches a client path. Member/favorite cards reuse
+# _build_result so they render in the existing grid with the same preview,
+# reveal, and copy actions as search results; no separate frontend rendering
+# path is needed.
+
+
+def _member_result(member: dict) -> dict:
+    """Map one sidecar collection_members row ({file, timecode, added_at})
+    onto the standard search-result card shape via _build_result, so a
+    collection's members render exactly like search hits.
+
+    A member's stored timecode becomes the card's primary start (so the
+    preview seeks there on open); a missing timecode defaults to 0.0, the
+    start of the clip. Collection members have no matched-chunk end or
+    score (they are not a search hit), so a zero-width range and a fixed
+    score of 1.0 stand in, matching /api/search_text's _TEXT_MATCH_SCORE
+    convention for the same "not a similarity score" situation.
+    """
+    start = member["timecode"] if member["timecode"] is not None else 0.0
+    ranges = [_range_dict(start, start, 1.0)]
+    return _build_result(member["file"], ranges)
+
+
+class CollectionCreateBody(BaseModel):
+    name: str
+
+
+class CollectionMemberBody(BaseModel):
+    file: str
+    timecode: float | None = None
+
+
+class CollectionMemberRemoveBody(BaseModel):
+    file: str
+
+
+class FavoriteBody(BaseModel):
+    file: str
+
+
+@app.get("/api/collections")
+def list_collections() -> dict:
+    return {"collections": sidecar.list_collections()}
+
+
+@app.post("/api/collections")
+def create_collection(body: CollectionCreateBody) -> dict:
+    collection_id = sidecar.create_collection(body.name)
+    collection = next(
+        (c for c in sidecar.list_collections() if c["id"] == collection_id), None
+    )
+    return {"collection": collection}
+
+
+@app.delete("/api/collections/{collection_id}")
+def delete_collection(collection_id: int) -> dict:
+    sidecar.delete_collection(collection_id)
+    return {"ok": True}
+
+
+@app.get("/api/collections/{collection_id}")
+def get_collection(collection_id: int) -> dict:
+    collections = {c["id"]: c for c in sidecar.list_collections()}
+    collection = collections.get(collection_id)
+    if collection is None:
+        raise HTTPException(status_code=404, detail="Collection not found")
+    members = sidecar.get_collection_members(collection_id)
+    results = [_member_result(m) for m in members]
+    return {"collection": collection, "results": results}
+
+
+@app.post("/api/collections/{collection_id}/members")
+def add_collection_member(collection_id: int, body: CollectionMemberBody) -> dict:
+    _safe_media_path(body.file)
+    sidecar.add_to_collection(collection_id, body.file, timecode=body.timecode)
+    return {"ok": True}
+
+
+@app.delete("/api/collections/{collection_id}/members")
+def remove_collection_member(collection_id: int, body: CollectionMemberRemoveBody) -> dict:
+    _safe_media_path(body.file)
+    sidecar.remove_from_collection(collection_id, body.file)
+    return {"ok": True}
+
+
+@app.get("/api/favorites")
+def list_favorites() -> dict:
+    favorites = sidecar.list_favorites()
+    # Favorites have no stored timecode (unlike a collection member), so
+    # reuse _member_result with timecode always None: it already defaults a
+    # missing timecode to the clip's start, exactly what a favorited-but-
+    # unseeked card should show.
+    results = [_member_result({"file": f["file"], "timecode": None}) for f in favorites]
+    return {"results": results}
+
+
+@app.post("/api/favorites")
+def add_favorite(body: FavoriteBody) -> dict:
+    _safe_media_path(body.file)
+    sidecar.add_favorite(body.file)
+    return {"ok": True}
+
+
+@app.delete("/api/favorites")
+def remove_favorite(body: FavoriteBody) -> dict:
+    _safe_media_path(body.file)
+    sidecar.remove_favorite(body.file)
+    return {"ok": True}
+
+
 @app.get("/api/status")
 def status() -> dict:
     stats = state.store.get_stats()

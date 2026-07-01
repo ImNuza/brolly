@@ -483,6 +483,279 @@ class TestCollectionsAndFavoritesSchema:
         con.close()
 
 
+class TestCreateAndListCollections:
+    def test_create_collection_returns_int_id(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        collection_id = sidecar.create_collection("My Picks")
+        assert isinstance(collection_id, int)
+
+    def test_create_collection_persists_name_and_server_side_timestamp(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        collection_id = sidecar.create_collection("My Picks")
+        collections = sidecar.list_collections()
+        assert len(collections) == 1
+        row = collections[0]
+        assert row["id"] == collection_id
+        assert row["name"] == "My Picks"
+        assert row["created_at"]  # server-generated, non-empty
+
+    def test_create_collection_with_existing_name_returns_existing_id_not_error(
+        self, isolated_data_dir
+    ):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        first_id = sidecar.create_collection("My Picks")
+        second_id = sidecar.create_collection("My Picks")
+        assert first_id == second_id
+        assert len(sidecar.list_collections()) == 1
+
+    def test_list_collections_includes_member_count(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        collection_id = sidecar.create_collection("My Picks")
+        sidecar.add_to_collection(collection_id, "/videos/a.mp4")
+        sidecar.add_to_collection(collection_id, "/videos/b.mp4")
+        collections = sidecar.list_collections()
+        assert collections[0]["member_count"] == 2
+
+    def test_list_collections_member_count_zero_for_empty_collection(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.create_collection("Empty")
+        collections = sidecar.list_collections()
+        assert collections[0]["member_count"] == 0
+
+    def test_list_collections_empty_when_none_created(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        assert sidecar.list_collections() == []
+
+    def test_list_collections_returns_multiple(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.create_collection("A")
+        sidecar.create_collection("B")
+        names = {row["name"] for row in sidecar.list_collections()}
+        assert names == {"A", "B"}
+
+
+class TestDeleteCollection:
+    def test_delete_collection_removes_it_from_list(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        collection_id = sidecar.create_collection("My Picks")
+        sidecar.delete_collection(collection_id)
+        assert sidecar.list_collections() == []
+
+    def test_delete_collection_removes_its_members(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        collection_id = sidecar.create_collection("My Picks")
+        sidecar.add_to_collection(collection_id, "/videos/a.mp4")
+        sidecar.delete_collection(collection_id)
+        assert sidecar.get_collection_members(collection_id) == []
+
+    def test_delete_collection_does_not_affect_other_collections(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        keep_id = sidecar.create_collection("Keep")
+        delete_id = sidecar.create_collection("Delete")
+        sidecar.add_to_collection(keep_id, "/videos/a.mp4")
+        sidecar.delete_collection(delete_id)
+        remaining = sidecar.list_collections()
+        assert len(remaining) == 1
+        assert remaining[0]["name"] == "Keep"
+        assert sidecar.get_collection_members(keep_id) == [
+            row for row in sidecar.get_collection_members(keep_id)
+        ]  # sanity: still queryable
+        assert len(sidecar.get_collection_members(keep_id)) == 1
+
+    def test_delete_unknown_collection_does_not_raise(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.delete_collection(9999)  # must not raise
+
+
+class TestCollectionMembers:
+    def test_add_to_collection_appears_in_members(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        collection_id = sidecar.create_collection("My Picks")
+        sidecar.add_to_collection(collection_id, "/videos/a.mp4", timecode=3.5)
+        members = sidecar.get_collection_members(collection_id)
+        assert len(members) == 1
+        assert members[0]["file"] == "/videos/a.mp4"
+        assert members[0]["timecode"] == 3.5
+        assert members[0]["added_at"]  # server-generated, non-empty
+
+    def test_add_to_collection_timecode_defaults_to_none(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        collection_id = sidecar.create_collection("My Picks")
+        sidecar.add_to_collection(collection_id, "/videos/a.mp4")
+        members = sidecar.get_collection_members(collection_id)
+        assert members[0]["timecode"] is None
+
+    def test_add_to_collection_is_idempotent(self, isolated_data_dir):
+        """Adding the same file to the same collection twice must not create
+        a duplicate row."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        collection_id = sidecar.create_collection("My Picks")
+        sidecar.add_to_collection(collection_id, "/videos/a.mp4", timecode=1.0)
+        sidecar.add_to_collection(collection_id, "/videos/a.mp4", timecode=1.0)
+        members = sidecar.get_collection_members(collection_id)
+        assert len(members) == 1
+
+    def test_same_file_can_belong_to_different_collections(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        first_id = sidecar.create_collection("First")
+        second_id = sidecar.create_collection("Second")
+        sidecar.add_to_collection(first_id, "/videos/a.mp4")
+        sidecar.add_to_collection(second_id, "/videos/a.mp4")
+        assert len(sidecar.get_collection_members(first_id)) == 1
+        assert len(sidecar.get_collection_members(second_id)) == 1
+
+    def test_remove_from_collection_deletes_member(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        collection_id = sidecar.create_collection("My Picks")
+        sidecar.add_to_collection(collection_id, "/videos/a.mp4")
+        sidecar.remove_from_collection(collection_id, "/videos/a.mp4")
+        assert sidecar.get_collection_members(collection_id) == []
+
+    def test_remove_from_collection_only_removes_matching_file(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        collection_id = sidecar.create_collection("My Picks")
+        sidecar.add_to_collection(collection_id, "/videos/a.mp4")
+        sidecar.add_to_collection(collection_id, "/videos/b.mp4")
+        sidecar.remove_from_collection(collection_id, "/videos/a.mp4")
+        members = sidecar.get_collection_members(collection_id)
+        assert [m["file"] for m in members] == ["/videos/b.mp4"]
+
+    def test_remove_unknown_member_does_not_raise(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        collection_id = sidecar.create_collection("My Picks")
+        sidecar.remove_from_collection(collection_id, "/videos/never-added.mp4")  # must not raise
+
+    def test_get_collection_members_ordered_by_added_at(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        collection_id = sidecar.create_collection("My Picks")
+        con = sidecar.connect()
+        con.execute(
+            "INSERT INTO collection_members(collection_id, file, timecode, added_at) "
+            "VALUES (?, ?, ?, ?)",
+            (collection_id, "/videos/later.mp4", None, "2026-01-02T00:00:00+00:00"),
+        )
+        con.execute(
+            "INSERT INTO collection_members(collection_id, file, timecode, added_at) "
+            "VALUES (?, ?, ?, ?)",
+            (collection_id, "/videos/earlier.mp4", None, "2026-01-01T00:00:00+00:00"),
+        )
+        con.commit()
+        con.close()
+
+        members = sidecar.get_collection_members(collection_id)
+
+        assert [m["file"] for m in members] == ["/videos/earlier.mp4", "/videos/later.mp4"]
+
+    def test_get_collection_members_empty_for_unknown_collection(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        assert sidecar.get_collection_members(9999) == []
+
+
+class TestFavorites:
+    def test_add_favorite_then_is_favorite_true(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_favorite("/videos/a.mp4")
+        assert sidecar.is_favorite("/videos/a.mp4") is True
+
+    def test_is_favorite_false_before_adding(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        assert sidecar.is_favorite("/videos/a.mp4") is False
+
+    def test_add_favorite_sets_server_side_timestamp(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_favorite("/videos/a.mp4")
+        favorites = sidecar.list_favorites()
+        assert favorites[0]["added_at"]  # non-empty, server-generated
+
+    def test_add_favorite_twice_does_not_duplicate(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_favorite("/videos/a.mp4")
+        sidecar.add_favorite("/videos/a.mp4")
+        assert len(sidecar.list_favorites()) == 1
+
+    def test_remove_favorite_then_is_favorite_false(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_favorite("/videos/a.mp4")
+        sidecar.remove_favorite("/videos/a.mp4")
+        assert sidecar.is_favorite("/videos/a.mp4") is False
+
+    def test_remove_favorite_not_favorited_does_not_raise(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.remove_favorite("/videos/never-favorited.mp4")  # must not raise
+
+    def test_list_favorites_returns_all(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_favorite("/videos/a.mp4")
+        sidecar.add_favorite("/videos/b.mp4")
+        files = {row["file"] for row in sidecar.list_favorites()}
+        assert files == {"/videos/a.mp4", "/videos/b.mp4"}
+
+    def test_list_favorites_empty_when_none_added(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        assert sidecar.list_favorites() == []
+
+
+class TestCollectionsAndFavoritesPersistAcrossReconnect:
+    """Simulates an app restart: create data with one sidecar module
+    instance, reload the module (fresh connect() calls against the same
+    on-disk file), and confirm everything is still there."""
+
+    def test_collection_and_member_survive_reconnect(self, isolated_data_dir):
+        sidecar, data_dir = isolated_data_dir
+        sidecar.init_db()
+        collection_id = sidecar.create_collection("My Picks")
+        sidecar.add_to_collection(collection_id, "/videos/a.mp4", timecode=2.0)
+
+        import importlib
+        reloaded = importlib.reload(sidecar)
+
+        collections = reloaded.list_collections()
+        assert len(collections) == 1
+        assert collections[0]["name"] == "My Picks"
+        members = reloaded.get_collection_members(collection_id)
+        assert len(members) == 1
+        assert members[0]["file"] == "/videos/a.mp4"
+        assert members[0]["timecode"] == 2.0
+
+    def test_favorite_survives_reconnect(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_favorite("/videos/a.mp4")
+
+        import importlib
+        reloaded = importlib.reload(sidecar)
+
+        assert reloaded.is_favorite("/videos/a.mp4") is True
+
+
 class TestListFolders:
     def test_returns_distinct_sorted_folders(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir

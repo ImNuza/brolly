@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 DB_FILENAME = "broll.sqlite3"
@@ -402,5 +403,196 @@ def counts() -> dict:
             "SELECT COUNT(*) FROM segments WHERE source = ?", ("speech",)
         ).fetchone()[0]
         return {"files": files_n, "segments": segments_n, "ocr": ocr_n, "speech": speech_n}
+    finally:
+        con.close()
+
+
+# --- Collections and favorites ----------------------------------------------
+#
+# Local, durable user data: named collections the user gathers clips into,
+# plus a built-in favorites set for one-click saving. Both persist in this
+# sidecar (not the disposable thumb/preview cache), so they survive an app
+# restart the same way indexed file metadata does. Every created_at/added_at
+# timestamp is generated server-side with _now_iso(), never trusted from a
+# caller, matching the rest of this module's convention.
+
+
+def _now_iso() -> str:
+    """Return the current UTC time as an ISO-8601 string, the timestamp
+    convention used for every created_at/added_at column in this module."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def create_collection(name: str) -> int:
+    """Create a collection named *name* and return its id.
+
+    If a collection with that name already exists, returns the existing id
+    instead of raising (name is UNIQUE): re-adding a collection the user
+    already has by typing its name again is treated as "use that one", not
+    an error the caller has to handle.
+    """
+    con = connect()
+    try:
+        row = con.execute(
+            "SELECT id FROM collections WHERE name = ?", (name,)
+        ).fetchone()
+        if row is not None:
+            return row["id"]
+        cur = con.execute(
+            "INSERT INTO collections(name, created_at) VALUES (?, ?)",
+            (name, _now_iso()),
+        )
+        con.commit()
+        return cur.lastrowid
+    finally:
+        con.close()
+
+
+def list_collections() -> list[dict]:
+    """Return every collection as {id, name, created_at, member_count},
+    ordered by created_at so the most recently created collection is not
+    buried, matching a normal "newest first-ish" listing feel.
+
+    member_count is computed with a correlated subquery rather than a JOIN +
+    GROUP BY, since the small number of collections a single-user tool holds
+    makes either approach equally fast, and the subquery keeps zero-member
+    collections trivially included without an outer-join edge case.
+    """
+    con = connect()
+    try:
+        rows = con.execute(
+            """
+            SELECT
+                c.id,
+                c.name,
+                c.created_at,
+                (SELECT COUNT(*) FROM collection_members m WHERE m.collection_id = c.id)
+                    AS member_count
+            FROM collections c
+            ORDER BY c.created_at
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def delete_collection(collection_id: int) -> None:
+    """Delete the collection *collection_id* and all of its members.
+
+    A no-op (deletes zero rows) if the id does not exist, so callers never
+    need to check existence first.
+    """
+    con = connect()
+    try:
+        con.execute("DELETE FROM collection_members WHERE collection_id = ?", (collection_id,))
+        con.execute("DELETE FROM collections WHERE id = ?", (collection_id,))
+        con.commit()
+    finally:
+        con.close()
+
+
+def add_to_collection(collection_id: int, file: str, timecode: float | None = None) -> None:
+    """Add *file* to *collection_id* at *timecode* (or None, if unspecified).
+
+    Idempotent: adding the same file to the same collection twice updates
+    nothing and creates no duplicate row (collection_members has no unique
+    constraint of its own, so this checks first rather than relying on
+    INSERT OR IGNORE against a constraint that does not exist).
+    """
+    con = connect()
+    try:
+        existing = con.execute(
+            "SELECT 1 FROM collection_members WHERE collection_id = ? AND file = ?",
+            (collection_id, file),
+        ).fetchone()
+        if existing is not None:
+            return
+        con.execute(
+            "INSERT INTO collection_members(collection_id, file, timecode, added_at) "
+            "VALUES (?, ?, ?, ?)",
+            (collection_id, file, timecode, _now_iso()),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def remove_from_collection(collection_id: int, file: str) -> None:
+    """Remove *file* from *collection_id*. A no-op if it was never a member."""
+    con = connect()
+    try:
+        con.execute(
+            "DELETE FROM collection_members WHERE collection_id = ? AND file = ?",
+            (collection_id, file),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def get_collection_members(collection_id: int) -> list[dict]:
+    """Return *collection_id*'s members as {file, timecode, added_at},
+    ordered by added_at ascending (earliest-added first), same ordering
+    convention as a collection built up over time would expect to browse."""
+    con = connect()
+    try:
+        rows = con.execute(
+            "SELECT file, timecode, added_at FROM collection_members "
+            "WHERE collection_id = ? ORDER BY added_at",
+            (collection_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def add_favorite(file: str) -> None:
+    """Mark *file* as a favorite. Idempotent: favoriting an already-favorited
+    file leaves its existing added_at untouched rather than bumping it, since
+    favorites has file as its PRIMARY KEY and this is a plain INSERT OR
+    IGNORE, not an upsert.
+    """
+    con = connect()
+    try:
+        con.execute(
+            "INSERT OR IGNORE INTO favorites(file, added_at) VALUES (?, ?)",
+            (file, _now_iso()),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def remove_favorite(file: str) -> None:
+    """Unmark *file* as a favorite. A no-op if it was never favorited."""
+    con = connect()
+    try:
+        con.execute("DELETE FROM favorites WHERE file = ?", (file,))
+        con.commit()
+    finally:
+        con.close()
+
+
+def is_favorite(file: str) -> bool:
+    """Return whether *file* is currently favorited."""
+    con = connect()
+    try:
+        row = con.execute("SELECT 1 FROM favorites WHERE file = ?", (file,)).fetchone()
+        return row is not None
+    finally:
+        con.close()
+
+
+def list_favorites() -> list[dict]:
+    """Return every favorited file as {file, added_at}, most recently
+    favorited first, matching how a user browsing favorites wants to see
+    their latest picks up top."""
+    con = connect()
+    try:
+        rows = con.execute(
+            "SELECT file, added_at FROM favorites ORDER BY added_at DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
     finally:
         con.close()

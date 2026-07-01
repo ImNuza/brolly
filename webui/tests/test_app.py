@@ -1952,3 +1952,302 @@ class TestApiSearchTextCardShape:
         assert set(range_entry.keys()) == {"start", "end", "score"}
         assert range_entry["start"] == 2.0
         assert range_entry["end"] == 4.0
+
+
+# ---------------------------------------------------------------------------
+# /api/collections: create, list, delete (M4.1)
+# ---------------------------------------------------------------------------
+
+
+class TestApiCollectionsCreateAndList:
+    def test_get_collections_empty_when_none_created(self, app_module, isolated_data_dir, client):
+        resp = client.get("/api/collections")
+        assert resp.status_code == 200
+        assert resp.json() == {"collections": []}
+
+    def test_post_creates_a_collection(self, app_module, isolated_data_dir, client):
+        resp = client.post("/api/collections", json={"name": "My Picks"})
+        assert resp.status_code == 200
+        assert "id" in resp.json()["collection"]
+        assert resp.json()["collection"]["name"] == "My Picks"
+
+    def test_created_collection_appears_in_list(self, app_module, isolated_data_dir, client):
+        client.post("/api/collections", json={"name": "My Picks"})
+        resp = client.get("/api/collections")
+        assert resp.status_code == 200
+        names = [c["name"] for c in resp.json()["collections"]]
+        assert names == ["My Picks"]
+
+    def test_list_includes_member_count(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        collection_id = sidecar.create_collection("My Picks")
+        sidecar.add_to_collection(collection_id, "/videos/a.mp4")
+
+        resp = client.get("/api/collections")
+
+        assert resp.json()["collections"][0]["member_count"] == 1
+
+    def test_post_same_name_twice_reuses_existing_collection(
+        self, app_module, isolated_data_dir, client
+    ):
+        first = client.post("/api/collections", json={"name": "My Picks"})
+        second = client.post("/api/collections", json={"name": "My Picks"})
+        assert first.json()["collection"]["id"] == second.json()["collection"]["id"]
+        assert len(client.get("/api/collections").json()["collections"]) == 1
+
+
+class TestApiCollectionsDelete:
+    def test_delete_removes_collection(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        collection_id = sidecar.create_collection("My Picks")
+
+        resp = client.delete(f"/api/collections/{collection_id}")
+
+        assert resp.status_code == 200
+        assert client.get("/api/collections").json()["collections"] == []
+
+    def test_delete_removes_its_members(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        collection_id = sidecar.create_collection("My Picks")
+        sidecar.add_to_collection(collection_id, "/videos/a.mp4")
+
+        client.delete(f"/api/collections/{collection_id}")
+
+        assert sidecar.get_collection_members(collection_id) == []
+
+    def test_delete_unknown_collection_does_not_error(self, app_module, isolated_data_dir, client):
+        resp = client.delete("/api/collections/9999")
+        assert resp.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# /api/collections/{id}: fetch one collection with members as result cards
+# /api/collections/{id}/members: add/remove a member (M4.1)
+# ---------------------------------------------------------------------------
+
+
+class TestApiCollectionMembers:
+    def test_get_unknown_collection_returns_404(self, app_module, isolated_data_dir, client):
+        resp = client.get("/api/collections/9999")
+        assert resp.status_code == 404
+
+    def test_get_collection_with_no_members_returns_empty_results(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        collection_id = sidecar.create_collection("My Picks")
+
+        resp = client.get(f"/api/collections/{collection_id}")
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["collection"]["name"] == "My Picks"
+        assert data["results"] == []
+
+    def test_post_member_then_get_returns_it_as_a_card(
+        self, app_module, isolated_data_dir, footage_root, client
+    ):
+        sidecar = isolated_data_dir
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        sidecar.upsert_file(str(clip), folder=".", duration=10.0)
+        collection_id = sidecar.create_collection("My Picks")
+
+        add_resp = client.post(
+            f"/api/collections/{collection_id}/members",
+            json={"file": str(clip), "timecode": 3.5},
+        )
+        assert add_resp.status_code == 200
+
+        resp = client.get(f"/api/collections/{collection_id}")
+        assert resp.status_code == 200
+        results = resp.json()["results"]
+        assert len(results) == 1
+        card = results[0]
+        # Card shape matches search results (built via _build_result).
+        assert {"file", "filename", "start", "end", "duration", "score", "thumb", "preview", "ranges"} <= set(card.keys())
+        assert card["file"] == str(clip)
+        # The member's stored timecode becomes the card's primary start.
+        assert card["start"] == 3.5
+
+    def test_member_without_timecode_defaults_start_to_zero(
+        self, app_module, isolated_data_dir, footage_root, client
+    ):
+        sidecar = isolated_data_dir
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        sidecar.upsert_file(str(clip), folder=".", duration=10.0)
+        collection_id = sidecar.create_collection("My Picks")
+
+        client.post(
+            f"/api/collections/{collection_id}/members", json={"file": str(clip)},
+        )
+
+        card = client.get(f"/api/collections/{collection_id}").json()["results"][0]
+        assert card["start"] == 0.0
+
+    def test_post_member_outside_footage_root_returns_403(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        collection_id = sidecar.create_collection("My Picks")
+
+        resp = client.post(
+            f"/api/collections/{collection_id}/members",
+            json={"file": "/etc/passwd", "timecode": 0.0},
+        )
+
+        assert resp.status_code == 403
+
+    def test_post_member_is_idempotent(
+        self, app_module, isolated_data_dir, footage_root, client
+    ):
+        sidecar = isolated_data_dir
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        sidecar.upsert_file(str(clip), folder=".", duration=10.0)
+        collection_id = sidecar.create_collection("My Picks")
+
+        client.post(f"/api/collections/{collection_id}/members", json={"file": str(clip)})
+        client.post(f"/api/collections/{collection_id}/members", json={"file": str(clip)})
+
+        results = client.get(f"/api/collections/{collection_id}").json()["results"]
+        assert len(results) == 1
+
+    def test_delete_member_removes_it(
+        self, app_module, isolated_data_dir, footage_root, client
+    ):
+        sidecar = isolated_data_dir
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        sidecar.upsert_file(str(clip), folder=".", duration=10.0)
+        collection_id = sidecar.create_collection("My Picks")
+        client.post(f"/api/collections/{collection_id}/members", json={"file": str(clip)})
+
+        del_resp = client.request(
+            "DELETE",
+            f"/api/collections/{collection_id}/members",
+            json={"file": str(clip)},
+        )
+
+        assert del_resp.status_code == 200
+        results = client.get(f"/api/collections/{collection_id}").json()["results"]
+        assert results == []
+
+    def test_delete_member_outside_footage_root_returns_403(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        collection_id = sidecar.create_collection("My Picks")
+
+        resp = client.request(
+            "DELETE",
+            f"/api/collections/{collection_id}/members",
+            json={"file": "/etc/passwd"},
+        )
+
+        assert resp.status_code == 403
+
+    def test_multiple_members_all_render_as_cards(
+        self, app_module, isolated_data_dir, footage_root, client
+    ):
+        sidecar = isolated_data_dir
+        clip_a = footage_root / "a.mp4"
+        clip_a.write_bytes(b"fake video bytes")
+        clip_b = footage_root / "b.mp4"
+        clip_b.write_bytes(b"fake video bytes")
+        sidecar.upsert_file(str(clip_a), folder=".", duration=5.0)
+        sidecar.upsert_file(str(clip_b), folder=".", duration=5.0)
+        collection_id = sidecar.create_collection("My Picks")
+        client.post(f"/api/collections/{collection_id}/members", json={"file": str(clip_a)})
+        client.post(f"/api/collections/{collection_id}/members", json={"file": str(clip_b)})
+
+        results = client.get(f"/api/collections/{collection_id}").json()["results"]
+
+        files = {r["file"] for r in results}
+        assert files == {str(clip_a), str(clip_b)}
+
+
+# ---------------------------------------------------------------------------
+# /api/favorites: favorite/unfavorite and list favorited cards (M4.1)
+# ---------------------------------------------------------------------------
+
+
+class TestApiFavorites:
+    def test_get_favorites_empty_when_none_favorited(
+        self, app_module, isolated_data_dir, client
+    ):
+        resp = client.get("/api/favorites")
+        assert resp.status_code == 200
+        assert resp.json() == {"results": []}
+
+    def test_post_favorites_a_clip(
+        self, app_module, isolated_data_dir, footage_root, client
+    ):
+        sidecar = isolated_data_dir
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        sidecar.upsert_file(str(clip), folder=".", duration=10.0)
+
+        resp = client.post("/api/favorites", json={"file": str(clip)})
+
+        assert resp.status_code == 200
+        assert sidecar.is_favorite(str(clip)) is True
+
+    def test_favorited_clip_appears_in_get_favorites_as_a_card(
+        self, app_module, isolated_data_dir, footage_root, client
+    ):
+        sidecar = isolated_data_dir
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        sidecar.upsert_file(str(clip), folder=".", duration=10.0)
+        client.post("/api/favorites", json={"file": str(clip)})
+
+        resp = client.get("/api/favorites")
+
+        assert resp.status_code == 200
+        results = resp.json()["results"]
+        assert len(results) == 1
+        card = results[0]
+        assert {"file", "filename", "start", "end", "duration", "score", "thumb", "preview", "ranges"} <= set(card.keys())
+        assert card["file"] == str(clip)
+
+    def test_delete_unfavorites_a_clip(
+        self, app_module, isolated_data_dir, footage_root, client
+    ):
+        sidecar = isolated_data_dir
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        sidecar.upsert_file(str(clip), folder=".", duration=10.0)
+        client.post("/api/favorites", json={"file": str(clip)})
+
+        resp = client.request("DELETE", "/api/favorites", json={"file": str(clip)})
+
+        assert resp.status_code == 200
+        assert sidecar.is_favorite(str(clip)) is False
+        assert client.get("/api/favorites").json()["results"] == []
+
+    def test_post_favorite_outside_footage_root_returns_403(
+        self, app_module, isolated_data_dir, client
+    ):
+        resp = client.post("/api/favorites", json={"file": "/etc/passwd"})
+        assert resp.status_code == 403
+
+    def test_delete_favorite_outside_footage_root_returns_403(
+        self, app_module, isolated_data_dir, client
+    ):
+        resp = client.request("DELETE", "/api/favorites", json={"file": "/etc/passwd"})
+        assert resp.status_code == 403
+
+    def test_favoriting_twice_does_not_duplicate_in_list(
+        self, app_module, isolated_data_dir, footage_root, client
+    ):
+        sidecar = isolated_data_dir
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        sidecar.upsert_file(str(clip), folder=".", duration=10.0)
+
+        client.post("/api/favorites", json={"file": str(clip)})
+        client.post("/api/favorites", json={"file": str(clip)})
+
+        assert len(client.get("/api/favorites").json()["results"]) == 1

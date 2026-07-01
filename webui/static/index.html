@@ -301,6 +301,98 @@
     cursor: pointer; transition: all 0.16s ease;
   }
   .icon-btn:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+  .icon-btn.favorited { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+  .icon-btn.favorited svg { fill: currentColor; }
+
+  /* Collections sidebar toggle, sits in the header next to re-index */
+  .collections-btn {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase;
+    color: var(--muted); background: transparent;
+    border: 1px solid var(--line-2); border-radius: 999px;
+    padding: 8px 16px; cursor: pointer; transition: all 0.2s ease;
+  }
+  .collections-btn:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+
+  /* Collections sidebar: a slide-in panel listing Favorites + user collections */
+  .sidebar-overlay {
+    position: fixed; inset: 0; z-index: 40; display: none;
+    background: rgba(6,7,9,0.6); backdrop-filter: blur(4px);
+    opacity: 0; transition: opacity 0.25s ease;
+  }
+  .sidebar-overlay.open { display: block; opacity: 1; }
+  .sidebar {
+    position: fixed; top: 0; right: 0; bottom: 0; z-index: 41;
+    width: min(360px, 88vw); background: var(--bg-2); border-left: 1px solid var(--line-2);
+    padding: 24px 20px; overflow-y: auto;
+    transform: translateX(100%); transition: transform 0.28s cubic-bezier(0.2,0.7,0.2,1);
+    box-shadow: -30px 0 80px -40px rgba(0,0,0,0.9);
+  }
+  .sidebar-overlay.open .sidebar { transform: translateX(0); }
+  .sidebar-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }
+  .sidebar-head h2 { font-family: var(--serif); font-size: 22px; font-weight: 400; font-style: italic; }
+  .sidebar-close {
+    width: 34px; height: 34px; border-radius: 50%;
+    background: var(--bg-3); border: 1px solid var(--line-2); color: var(--muted);
+    cursor: pointer; display: grid; place-items: center; transition: all 0.18s;
+  }
+  .sidebar-close:hover { color: var(--text); border-color: var(--accent); }
+  .new-collection-row { display: flex; gap: 8px; margin-bottom: 18px; }
+  .new-collection-row input {
+    flex: 1; font-family: var(--sans); font-size: 13.5px; color: var(--text);
+    background: var(--bg-3); border: 1px solid var(--line-2); border-radius: 8px;
+    padding: 9px 12px; outline: none; transition: border-color 0.2s ease;
+  }
+  .new-collection-row input:focus { border-color: var(--accent); }
+  .new-collection-row button {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase;
+    background: var(--accent); color: #1a0d05; font-weight: 500;
+    border: none; border-radius: 8px; padding: 0 14px; cursor: pointer;
+  }
+  .collection-list { display: flex; flex-direction: column; gap: 6px; }
+  .collection-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    background: var(--bg-3); border: 1px solid var(--line); border-radius: 10px;
+    padding: 11px 14px; cursor: pointer; transition: all 0.16s ease;
+  }
+  .collection-row:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .collection-row .cname { font-size: 14px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .collection-row .ccount { font-family: var(--mono); font-size: 11px; color: var(--faint); flex: none; }
+  .collection-row .cdelete {
+    flex: none; width: 24px; height: 24px; border-radius: 6px; display: grid; place-items: center;
+    color: var(--faint); background: transparent; border: none; cursor: pointer;
+    transition: all 0.16s ease;
+  }
+  .collection-row .cdelete:hover { color: var(--accent); background: rgba(255,106,43,0.15); }
+  .collection-row.favorites-row .cname { color: var(--accent-2); }
+
+  /* Add-to-collection popover, anchored under the card action that opened it */
+  .add-popover {
+    position: fixed; z-index: 55; width: 240px;
+    background: var(--bg-3); border: 1px solid var(--line-2); border-radius: 12px;
+    padding: 10px; box-shadow: 0 24px 60px -20px rgba(0,0,0,0.85);
+    display: none;
+  }
+  .add-popover.open { display: block; }
+  .add-popover .apop-list { max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+  .add-popover .apop-item {
+    font-size: 13px; color: var(--text); padding: 8px 10px; border-radius: 7px;
+    cursor: pointer; transition: background 0.14s ease;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .add-popover .apop-item:hover { background: var(--accent-soft); }
+  .add-popover .apop-empty { font-size: 12.5px; color: var(--faint); padding: 8px 10px; }
+  .add-popover .apop-new { display: flex; gap: 6px; border-top: 1px solid var(--line); padding-top: 8px; }
+  .add-popover .apop-new input {
+    flex: 1; font-family: var(--sans); font-size: 12.5px; color: var(--text);
+    background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 7px;
+    padding: 7px 9px; outline: none;
+  }
+  .add-popover .apop-new input:focus { border-color: var(--accent); }
+  .add-popover .apop-new button {
+    font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.06em; text-transform: uppercase;
+    background: var(--accent); color: #1a0d05; font-weight: 500;
+    border: none; border-radius: 7px; padding: 0 10px; cursor: pointer;
+  }
 
   /* Secondary matched ranges: small clickable timecodes below the meta row */
   .ranges-row {
@@ -439,7 +531,10 @@
       </div>
       <div class="status">
         <div class="count" id="count">&nbsp;</div>
-        <button class="reindex-btn" id="reindex">Re-index</button>
+        <div style="display:flex; gap:8px;">
+          <button class="collections-btn" id="collectionsBtn" type="button">Collections</button>
+          <button class="reindex-btn" id="reindex">Re-index</button>
+        </div>
       </div>
     </header>
 
@@ -520,6 +615,28 @@
     </div>
   </div>
 
+  <div class="sidebar-overlay" id="sidebarOverlay">
+    <div class="sidebar" id="sidebar">
+      <div class="sidebar-head">
+        <h2>Collections</h2>
+        <button class="sidebar-close" id="sidebarClose"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      </div>
+      <div class="new-collection-row">
+        <input id="newCollectionName" type="text" placeholder="New collection name..." autocomplete="off" />
+        <button id="newCollectionBtn" type="button">Create</button>
+      </div>
+      <div class="collection-list" id="collectionList"></div>
+    </div>
+  </div>
+
+  <div class="add-popover" id="addPopover">
+    <div class="apop-list" id="apopList"></div>
+    <div class="apop-new">
+      <input id="apopNewName" type="text" placeholder="New collection..." autocomplete="off" />
+      <button id="apopNewBtn" type="button">Add</button>
+    </div>
+  </div>
+
   <div class="modal" id="modal">
     <button class="modal-close" id="mclose"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
     <div class="viewer">
@@ -553,6 +670,14 @@
   const $ = (id) => document.getElementById(id);
   const stage = $("stage"), rhead = $("rhead");
   let current = null;
+
+  // Files currently favorited, kept as a Set of file paths so render() can
+  // check membership synchronously per card instead of an API round trip
+  // per card. Populated once from /api/favorites at load and refreshed after
+  // every favorite/unfavorite, so a result already favorited shows as
+  // favorited on later searches (including a card re-render triggered by a
+  // fresh search after the toggle).
+  let favoritedFiles = new Set();
 
   // Search mode: "scene" hits /api/search (vector, the default), "ocr" and
   // "speech" hit /api/search_text (lexical FTS over sidecar segments) with
@@ -856,6 +981,8 @@
         '<div class="meta">' +
           '<span class="name">' + res.filename + '</span>' +
           '<span class="acts">' +
+            '<button class="icon-btn' + (favoritedFiles.has(res.file) ? ' favorited' : '') + '" title="Favorite" data-act="favorite"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.29 1.51 4.04 3 5.5l7 7Z"/></svg></button>' +
+            '<button class="icon-btn" title="Add to collection" data-act="add-to-collection"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button>' +
             '<button class="icon-btn" title="Find similar" data-act="find-similar"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/><path d="M11 8v6M8 11h6"/></svg></button>' +
             '<button class="icon-btn" title="Copy timecode" data-act="copy-timecode"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg></button>' +
             '<button class="icon-btn" title="Reveal in Finder" data-act="reveal"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></button>' +
@@ -875,6 +1002,14 @@
       card.querySelector('[data-act="reveal"]').addEventListener("click", (e) => { e.stopPropagation(); reveal(res.file); });
       card.querySelector('[data-act="copy"]').addEventListener("click", (e) => { e.stopPropagation(); copyPath(res.file); });
       card.querySelector('[data-act="copy-timecode"]').addEventListener("click", (e) => { e.stopPropagation(); copyTimecode(res.start); });
+      card.querySelector('[data-act="favorite"]').addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleFavorite(res.file, e.currentTarget);
+      });
+      card.querySelector('[data-act="add-to-collection"]').addEventListener("click", (e) => {
+        e.stopPropagation();
+        openAddPopover(res, e.currentTarget);
+      });
       const takesBadge = card.querySelector('[data-act="toggle-takes"]');
       if (takesBadge) {
         takesBadge.addEventListener("click", (e) => {
@@ -987,6 +1122,220 @@
     catch (e) { toast("Copy failed"); }
   }
 
+  // ---------------------------------------------------------------------
+  // Favorites: one-click save via a toggle on each card. favoritedFiles
+  // (loaded once from /api/favorites, refreshed on every toggle) is what
+  // render() consults to show a result as already favorited on later
+  // searches, so this section only needs to keep that Set and the visible
+  // buttons in sync, not the whole grid.
+  // ---------------------------------------------------------------------
+
+  async function loadFavorites() {
+    try {
+      const r = await fetch("/api/favorites");
+      const data = await r.json();
+      favoritedFiles = new Set((data.results || []).map((res) => res.file));
+    } catch (e) { /* favorites state is a nice-to-have; leave the Set empty */ }
+  }
+
+  async function toggleFavorite(file, btn) {
+    const wasFavorited = favoritedFiles.has(file);
+    try {
+      if (wasFavorited) {
+        await fetch("/api/favorites", {
+          method: "DELETE", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ file }),
+        });
+        favoritedFiles.delete(file);
+        toast("Removed from favorites");
+      } else {
+        await fetch("/api/favorites", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ file }),
+        });
+        favoritedFiles.add(file);
+        toast("Added to favorites");
+      }
+      btn.classList.toggle("favorited", !wasFavorited);
+    } catch (e) { toast("Could not update favorite"); }
+  }
+
+  // ---------------------------------------------------------------------
+  // Collections sidebar: lists Favorites plus every user collection.
+  // Opening a collection (or Favorites) fetches its members/favorited clips
+  // and renders them through the same render() the search results use, so
+  // preview, reveal, and copy actions behave identically there.
+  // ---------------------------------------------------------------------
+
+  function openSidebar() {
+    $("sidebarOverlay").classList.add("open");
+    loadCollectionList();
+  }
+  function closeSidebar() {
+    $("sidebarOverlay").classList.remove("open");
+  }
+
+  async function loadCollectionList() {
+    const list = $("collectionList");
+    list.innerHTML = "";
+
+    const favRow = document.createElement("div");
+    favRow.className = "collection-row favorites-row";
+    favRow.innerHTML = '<span class="cname">Favorites</span><span class="ccount">' +
+      favoritedFiles.size + '</span>';
+    favRow.addEventListener("click", () => openFavoritesView());
+    list.appendChild(favRow);
+
+    try {
+      const r = await fetch("/api/collections");
+      const data = await r.json();
+      (data.collections || []).forEach((c) => {
+        const row = document.createElement("div");
+        row.className = "collection-row";
+        row.innerHTML = '<span class="cname">' + escapeHtml(c.name) + '</span>' +
+          '<span class="ccount">' + c.member_count + '</span>' +
+          '<button class="cdelete" title="Delete collection" type="button">' +
+          '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m3 0-1 14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2L4 6"/></svg></button>';
+        row.addEventListener("click", (e) => {
+          if (e.target.closest(".cdelete")) return;
+          openCollectionView(c.id, c.name);
+        });
+        row.querySelector(".cdelete").addEventListener("click", async (e) => {
+          e.stopPropagation();
+          if (!confirm('Delete collection "' + c.name + '"? This cannot be undone.')) return;
+          await fetch("/api/collections/" + c.id, { method: "DELETE" });
+          loadCollectionList();
+        });
+        list.appendChild(row);
+      });
+    } catch (e) { /* collection list is a nice-to-have beyond Favorites */ }
+  }
+
+  async function createCollectionFromSidebar() {
+    const input = $("newCollectionName");
+    const name = input.value.trim();
+    if (!name) return;
+    try {
+      await fetch("/api/collections", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      input.value = "";
+      loadCollectionList();
+      toast("Collection created");
+    } catch (e) { toast("Could not create collection"); }
+  }
+
+  // Opening a collection or Favorites renders its members in the same grid
+  // as a search, so the results-head label makes clear these are saved
+  // clips, not query matches (mirroring runHighlights()'s own label).
+  async function openCollectionView(collectionId, name) {
+    closeSidebar();
+    rhead.style.display = "flex";
+    $("rq").innerHTML = '<span class="highlights-label">' + escapeHtml(name) + '</span>';
+    $("rn").textContent = "loading...";
+    stage.innerHTML = skeletons(8);
+    try {
+      const r = await fetch("/api/collections/" + collectionId);
+      if (!r.ok) throw new Error("Could not load collection");
+      const data = await r.json();
+      render(data.results || [], false);
+    } catch (e) {
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + e.message + "</p></div>";
+      $("rn").textContent = "";
+    }
+  }
+
+  async function openFavoritesView() {
+    closeSidebar();
+    rhead.style.display = "flex";
+    $("rq").innerHTML = '<span class="highlights-label">Favorites</span>';
+    $("rn").textContent = "loading...";
+    stage.innerHTML = skeletons(8);
+    try {
+      const r = await fetch("/api/favorites");
+      if (!r.ok) throw new Error("Could not load favorites");
+      const data = await r.json();
+      render(data.results || [], false);
+    } catch (e) {
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + e.message + "</p></div>";
+      $("rn").textContent = "";
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Add-to-collection popover: opened from a card's "+" action, lets the
+  // user pick an existing collection or create a new one in place. The
+  // result's primary `start` becomes the member's stored timecode, so
+  // opening the collection later seeks the preview to the moment that was
+  // actually saved.
+  // ---------------------------------------------------------------------
+
+  let addPopoverTarget = null;
+
+  async function openAddPopover(res, anchorBtn) {
+    addPopoverTarget = res;
+    const popover = $("addPopover");
+    const listEl = $("apopList");
+    listEl.innerHTML = '<div class="apop-empty">loading...</div>';
+    $("apopNewName").value = "";
+
+    const rect = anchorBtn.getBoundingClientRect();
+    popover.style.top = (rect.bottom + 6) + "px";
+    popover.style.left = Math.max(8, rect.right - 240) + "px";
+    popover.classList.add("open");
+
+    try {
+      const r = await fetch("/api/collections");
+      const data = await r.json();
+      const collections = data.collections || [];
+      listEl.innerHTML = "";
+      if (!collections.length) {
+        listEl.innerHTML = '<div class="apop-empty">No collections yet. Create one below.</div>';
+      }
+      collections.forEach((c) => {
+        const item = document.createElement("div");
+        item.className = "apop-item";
+        item.textContent = c.name;
+        item.addEventListener("click", () => addToCollection(c.id, c.name));
+        listEl.appendChild(item);
+      });
+    } catch (e) {
+      listEl.innerHTML = '<div class="apop-empty">Could not load collections.</div>';
+    }
+  }
+
+  function closeAddPopover() {
+    $("addPopover").classList.remove("open");
+    addPopoverTarget = null;
+  }
+
+  async function addToCollection(collectionId, name) {
+    if (!addPopoverTarget) return;
+    try {
+      await fetch("/api/collections/" + collectionId + "/members", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ file: addPopoverTarget.file, timecode: addPopoverTarget.start }),
+      });
+      toast("Added to " + name);
+    } catch (e) { toast("Could not add to collection"); }
+    closeAddPopover();
+  }
+
+  async function createCollectionFromPopover() {
+    const input = $("apopNewName");
+    const name = input.value.trim();
+    if (!name || !addPopoverTarget) return;
+    try {
+      const r = await fetch("/api/collections", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      const data = await r.json();
+      await addToCollection(data.collection.id, data.collection.name);
+    } catch (e) { toast("Could not create collection"); closeAddPopover(); }
+  }
+
   $("go").onclick = run;
   $("q").addEventListener("keydown", (e) => { if (e.key === "Enter") run(); });
   document.querySelectorAll(".mode-btn").forEach((btn) => {
@@ -1040,8 +1389,25 @@
     const poll = setInterval(async () => { const running = await refreshStatus(); if (!running) clearInterval(poll); }, 2000);
   };
 
+  $("collectionsBtn").onclick = openSidebar;
+  $("sidebarClose").onclick = closeSidebar;
+  $("sidebarOverlay").addEventListener("click", (e) => { if (e.target === $("sidebarOverlay")) closeSidebar(); });
+  $("newCollectionBtn").onclick = createCollectionFromSidebar;
+  $("newCollectionName").addEventListener("keydown", (e) => { if (e.key === "Enter") createCollectionFromSidebar(); });
+
+  $("apopNewBtn").onclick = createCollectionFromPopover;
+  $("apopNewName").addEventListener("keydown", (e) => { if (e.key === "Enter") createCollectionFromPopover(); });
+  document.addEventListener("click", (e) => {
+    const popover = $("addPopover");
+    if (!popover.classList.contains("open")) return;
+    if (popover.contains(e.target) || e.target.closest('[data-act="add-to-collection"]')) return;
+    closeAddPopover();
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeAddPopover(); closeSidebar(); } });
+
   refreshStatus();
   loadFolders();
+  loadFavorites();
   $("q").focus();
 </script>
 </body>
