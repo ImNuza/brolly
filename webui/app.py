@@ -1057,7 +1057,15 @@ def export(body: ExportBody) -> dict:
 
     dest_name = _safe_export_name(body.name)
     dest_dir = (EXPORT_ROOT / dest_name).resolve()
-    dest_dir.relative_to(EXPORT_ROOT)  # defense in depth alongside _safe_export_name
+    try:
+        dest_dir.relative_to(EXPORT_ROOT)  # defense in depth alongside _safe_export_name
+    except ValueError:
+        # resolve() follows symlinks, so an export name that is (or contains)
+        # a symlink out of the export root would land dest_dir outside it.
+        # Reject it as a bad request rather than let the ValueError surface
+        # as an unhandled 500, matching how _safe_media_path handles the same
+        # relative_to guard for footage paths.
+        raise HTTPException(status_code=400, detail="Invalid export name")
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     if body.mode == "folder":

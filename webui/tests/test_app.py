@@ -2665,6 +2665,30 @@ class TestApiExportNameSanitization:
         # an escaping or arbitrarily nested path.
         assert dest.parent == export_root
 
+    def test_symlinked_name_pointing_outside_root_returns_400_not_500(
+        self, app_module, footage_root, export_root, client, tmp_path
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        # A safe-looking name ("link") whose entry under the export root is a
+        # symlink to a directory outside it. resolve() follows the symlink, so
+        # the relative_to guard must reject it with a clean 400, not let the
+        # ValueError surface as an unhandled 500.
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        export_root.mkdir(parents=True, exist_ok=True)
+        (export_root / "link").symlink_to(outside)
+
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 0.0}], "mode": "folder", "name": "link"},
+        )
+
+        assert resp.status_code == 400
+        # Nothing was written into the outside directory.
+        assert not any(outside.iterdir())
+
     def test_multiple_traversal_segments_still_contained(
         self, app_module, footage_root, export_root, client
     ):
