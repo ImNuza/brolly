@@ -62,6 +62,8 @@ case "${1:-help}" in
     fi
     echo "Indexing $FOOTAGE with model $MODEL (first run downloads the model)..."
     "$UV" run --extra local --extra webui sentrysearch index "$FOOTAGE" --model "$MODEL"
+    echo "Recording clip metadata and perceptual hashes (duration, resolution, date)..."
+    "$UV" run --extra local --extra webui python -m webui.indexer_extra "$FOOTAGE"
     ;;
   start)
     ensure_uv

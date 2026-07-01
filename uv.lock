@@ -2102,6 +2102,7 @@ tesla = [
 ]
 webui = [
     { name = "fastapi" },
+    { name = "pytest" },
     { name = "uvicorn" },
 ]
 
@@ -2124,6 +2125,7 @@ requires-dist = [
     { name = "google-genai", specifier = ">=1.0" },
     { name = "imageio-ffmpeg", specifier = ">=0.5" },
     { name = "protobuf", specifier = ">=4.0,<7" },
+    { name = "pytest", marker = "extra == 'webui'", specifier = ">=7.0" },
     { name = "python-dotenv", specifier = ">=1.0" },
     { name = "qwen-vl-utils", marker = "extra == 'local'" },
     { name = "qwen-vl-utils", marker = "extra == 'local-quantized'" },

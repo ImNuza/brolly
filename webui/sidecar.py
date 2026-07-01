@@ -1,0 +1,286 @@
+"""SQLite sidecar: structured and lexical storage next to the ChromaDB vector store.
+
+ChromaDB holds scene-chunk vectors. Everything else structured or literal
+(clip metadata, OCR and transcript text, collections, favorites) lives here
+in one small SQLite database, kept in a durable data dir separate from the
+disposable thumb and preview cache (see app.py's CACHE_DIR). Wiping the media
+cache to reclaim disk must never touch this database.
+
+Single-user localhost tool, so connections are simple: open one per call
+rather than share a connection across threads. That keeps FastAPI's
+threadpool and the indexer (a separate process or thread) both safe without
+needing check_same_thread=False plus a lock.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from pathlib import Path
+
+DB_FILENAME = "broll.sqlite3"
+
+
+def data_dir() -> Path:
+    """Return the durable data dir, honoring BROLL_DATA if set.
+
+    Read live (not cached at import time) so tests can point this at a tmp
+    dir via monkeypatch without needing to reload the module, and so a
+    long-running process picks up an env change made before init_db().
+    """
+    return Path(
+        os.environ.get("BROLL_DATA", str(Path.home() / ".sentrysearch" / "broll_data"))
+    )
+
+
+def _db_path() -> Path:
+    return data_dir() / DB_FILENAME
+
+
+def connect() -> sqlite3.Connection:
+    """Open a new connection to the sidecar database.
+
+    Callers are responsible for closing (or use as a context manager). Row
+    access is by column name via sqlite3.Row so callers do not depend on
+    column order.
+    """
+    con = sqlite3.connect(str(_db_path()))
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys = ON")
+    return con
+
+
+# --- Schema ---------------------------------------------------------------
+
+_SCHEMA_FILES = """
+CREATE TABLE IF NOT EXISTS files (
+    path TEXT PRIMARY KEY,
+    folder TEXT,
+    duration REAL,
+    captured_at TEXT,
+    captured_approx INTEGER,
+    width INTEGER,
+    height INTEGER,
+    phash TEXT,
+    indexed_at TEXT
+)
+"""
+
+# FTS5 covers OCR and transcript text, since both are literal lookups
+# ("a booth name", "a phrase someone said") that benefit from full-text
+# search more than from semantic vector matching. Falls back to a plain
+# table plus a LIKE query if the sqlite3 build lacks the FTS5 extension.
+_SCHEMA_SEGMENTS_FTS5 = """
+CREATE VIRTUAL TABLE IF NOT EXISTS segments USING fts5(
+    file, start, "end", source, text
+)
+"""
+
+_SCHEMA_SEGMENTS_FALLBACK = """
+CREATE TABLE IF NOT EXISTS segments (
+    file TEXT,
+    start REAL,
+    "end" REAL,
+    source TEXT,
+    text TEXT
+)
+"""
+
+_SCHEMA_COLLECTIONS = """
+CREATE TABLE IF NOT EXISTS collections (
+    id INTEGER PRIMARY KEY,
+    name TEXT UNIQUE,
+    created_at TEXT
+)
+"""
+
+_SCHEMA_COLLECTION_MEMBERS = """
+CREATE TABLE IF NOT EXISTS collection_members (
+    collection_id INTEGER,
+    file TEXT,
+    timecode REAL,
+    added_at TEXT
+)
+"""
+
+_SCHEMA_FAVORITES = """
+CREATE TABLE IF NOT EXISTS favorites (
+    file TEXT PRIMARY KEY,
+    added_at TEXT
+)
+"""
+
+
+def _segments_uses_fts5(con: sqlite3.Connection) -> bool:
+    """Return whether the segments table in *con* is the FTS5 virtual table."""
+    row = con.execute(
+        "SELECT sql FROM sqlite_master WHERE type IN ('table', 'virtual table') "
+        "AND name = 'segments'"
+    ).fetchone()
+    if row is None:
+        return False
+    sql = row["sql"] or row[0]
+    return "USING fts5" in (sql or "").lower()
+
+
+def init_db() -> None:
+    """Create the data dir and schema if missing. Safe to call repeatedly.
+
+    Every statement uses CREATE TABLE/VIRTUAL TABLE IF NOT EXISTS, so calling
+    this on an already-initialized database is a no-op that never touches
+    existing rows.
+    """
+    data_dir().mkdir(parents=True, exist_ok=True)
+    con = connect()
+    try:
+        con.execute(_SCHEMA_FILES)
+        try:
+            con.execute(_SCHEMA_SEGMENTS_FTS5)
+        except sqlite3.OperationalError:
+            # FTS5 extension unavailable in this Python's sqlite3 build.
+            # search_segments() falls back to a LIKE query in that case.
+            con.execute(_SCHEMA_SEGMENTS_FALLBACK)
+        con.execute(_SCHEMA_COLLECTIONS)
+        con.execute(_SCHEMA_COLLECTION_MEMBERS)
+        con.execute(_SCHEMA_FAVORITES)
+        con.commit()
+    finally:
+        con.close()
+
+
+# --- Files ------------------------------------------------------------------
+
+_FILE_COLUMNS = (
+    "folder",
+    "duration",
+    "captured_at",
+    "captured_approx",
+    "width",
+    "height",
+    "phash",
+    "indexed_at",
+)
+
+
+def upsert_file(
+    path: str,
+    *,
+    folder: str | None = None,
+    duration: float | None = None,
+    captured_at: str | None = None,
+    captured_approx: int | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    phash: str | None = None,
+    indexed_at: str | None = None,
+) -> None:
+    """Insert or update the row for *path*. Idempotent: re-running with the
+    same path updates the existing row instead of creating a duplicate."""
+    values = {
+        "path": path,
+        "folder": folder,
+        "duration": duration,
+        "captured_at": captured_at,
+        "captured_approx": captured_approx,
+        "width": width,
+        "height": height,
+        "phash": phash,
+        "indexed_at": indexed_at,
+    }
+    columns = ", ".join(values.keys())
+    placeholders = ", ".join(f":{k}" for k in values.keys())
+    update_clause = ", ".join(f"{c} = excluded.{c}" for c in _FILE_COLUMNS)
+    con = connect()
+    try:
+        con.execute(
+            f"INSERT INTO files ({columns}) VALUES ({placeholders}) "
+            f"ON CONFLICT(path) DO UPDATE SET {update_clause}",
+            values,
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def get_file(path: str) -> dict | None:
+    """Return the files row for *path* as a dict, or None if not indexed."""
+    con = connect()
+    try:
+        row = con.execute("SELECT * FROM files WHERE path = ?", (path,)).fetchone()
+        return dict(row) if row is not None else None
+    finally:
+        con.close()
+
+
+def has_file(path: str) -> bool:
+    """Return whether *path* already has a files row (skip-existing check)."""
+    con = connect()
+    try:
+        row = con.execute("SELECT 1 FROM files WHERE path = ?", (path,)).fetchone()
+        return row is not None
+    finally:
+        con.close()
+
+
+# --- Segments (OCR and transcript text) --------------------------------------
+
+
+def add_segment(file: str, *, start: float, end: float, source: str, text: str) -> None:
+    """Record one OCR or transcript segment. *source* is 'ocr' or 'speech'."""
+    con = connect()
+    try:
+        con.execute(
+            'INSERT INTO segments (file, start, "end", source, text) VALUES (?, ?, ?, ?, ?)',
+            (file, start, end, source, text),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def search_segments(query: str, *, source: str | None = None) -> list[dict]:
+    """Return segments whose text matches *query*, optionally filtered by source.
+
+    Uses FTS5 MATCH when available, otherwise a case-insensitive LIKE scan
+    over the fallback plain table.
+    """
+    con = connect()
+    try:
+        uses_fts5 = _segments_uses_fts5(con)
+        if uses_fts5:
+            sql = 'SELECT file, start, "end", source, text FROM segments WHERE segments MATCH ?'
+            params: list = [query]
+        else:
+            sql = (
+                'SELECT file, start, "end", source, text FROM segments '
+                "WHERE text LIKE ? ESCAPE '\\'"
+            )
+            escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            params = [f"%{escaped}%"]
+        if source is not None:
+            sql += " AND source = ?"
+            params.append(source)
+        rows = con.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+# --- Aggregate counts ---------------------------------------------------
+
+
+def counts() -> dict:
+    """Return {"files": n, "segments": n, "ocr": n, "speech": n}."""
+    con = connect()
+    try:
+        files_n = con.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        segments_n = con.execute("SELECT COUNT(*) FROM segments").fetchone()[0]
+        ocr_n = con.execute(
+            "SELECT COUNT(*) FROM segments WHERE source = ?", ("ocr",)
+        ).fetchone()[0]
+        speech_n = con.execute(
+            "SELECT COUNT(*) FROM segments WHERE source = ?", ("speech",)
+        ).fetchone()[0]
+        return {"files": files_n, "segments": segments_n, "ocr": ocr_n, "speech": speech_n}
+    finally:
+        con.close()

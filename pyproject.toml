@@ -43,6 +43,7 @@ qwen-cloud = [
 webui = [
     "fastapi>=0.115",
     "uvicorn>=0.30",
+    "pytest>=7.0",
 ]
 
 [project.scripts]
@@ -80,7 +81,7 @@ url = "https://download.pytorch.org/whl/cu124"
 explicit = true
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "webui/tests"]
 addopts = "-v --tb=short"
 
 [tool.coverage.run]

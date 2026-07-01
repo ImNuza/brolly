@@ -25,6 +25,8 @@ from pydantic import BaseModel
 from sentrysearch.local_embedder import LocalEmbedder
 from sentrysearch.store import SentryStore
 
+from webui import indexer_extra, sidecar
+
 
 # --- Configuration -------------------------------------------------------
 
@@ -66,7 +68,15 @@ class _State:
     embedder: LocalEmbedder | None = None
     store: SentryStore | None = None
     reindex_lock = threading.Lock()
-    reindex_status: dict = {"running": False, "done": 0, "total": 0, "message": "idle"}
+    # stage cycles through "vectors" (sentrysearch index) then "metadata"
+    # (webui.indexer_extra, ffprobe/phash only, no Qwen model).
+    reindex_status: dict = {
+        "running": False,
+        "stage": "idle",
+        "done": 0,
+        "total": 0,
+        "message": "idle",
+    }
 
 
 state = _State()
@@ -76,6 +86,10 @@ state = _State()
 async def lifespan(app: FastAPI):
     THUMB_DIR.mkdir(parents=True, exist_ok=True)
     PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    # Durable data dir for the sidecar DB, kept separate from the disposable
+    # thumb/preview cache above so clearing the cache never loses it.
+    sidecar.data_dir().mkdir(parents=True, exist_ok=True)
+    sidecar.init_db()
     state.embedder = LocalEmbedder(MODEL)
     state.store = SentryStore(backend="local", model=MODEL)
     # Warm the model so the first user search is instant, not a cold start.
@@ -197,13 +211,32 @@ def status() -> dict:
         "footage_root": str(FOOTAGE_ROOT),
         "indexed_clips": stats["unique_source_files"],
         "indexed_chunks": stats["total_chunks"],
+        "sidecar": sidecar.counts(),
         "reindex": state.reindex_status,
     }
 
 
+def _run_metadata_stage() -> None:
+    """Run the incremental metadata/phash pass and report it in reindex_status.
+
+    A separate stage from the vector index above: it shells out to ffprobe
+    and ffmpeg only and never loads the Qwen model, so it is safe to run
+    right after the vector index without stacking a second model on the
+    resident one.
+    """
+    state.reindex_status.update(stage="metadata", done=0, total=0, message="metadata")
+
+    def _on_progress(stage: str, done: int, total: int) -> None:
+        state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
+
+    indexer_extra.run(FOOTAGE_ROOT, progress_cb=_on_progress)
+
+
 def _run_reindex() -> None:
     with state.reindex_lock:
-        state.reindex_status.update(running=True, done=0, total=0, message="starting")
+        state.reindex_status.update(
+            running=True, stage="vectors", done=0, total=0, message="starting"
+        )
         try:
             cmd = ["sentrysearch", "index", str(FOOTAGE_ROOT), "--model", MODEL]
             proc = subprocess.Popen(
@@ -213,10 +246,20 @@ def _run_reindex() -> None:
                 m = re.search(r"Indexing file (\d+)/(\d+)", line)
                 if m:
                     state.reindex_status.update(
-                        done=int(m.group(1)), total=int(m.group(2)), message="indexing"
+                        stage="vectors",
+                        done=int(m.group(1)),
+                        total=int(m.group(2)),
+                        message="indexing",
                     )
             proc.wait()
-            state.reindex_status.update(message="done" if proc.returncode == 0 else "error")
+            if proc.returncode == 0:
+                # Metadata/phash pass runs only after the vector index
+                # succeeds; there is little point recording metadata for a
+                # footage set whose scene index did not finish.
+                _run_metadata_stage()
+                state.reindex_status.update(message="done")
+            else:
+                state.reindex_status.update(message="error")
         except Exception as exc:  # noqa: BLE001
             state.reindex_status.update(message=f"error: {exc}")
         finally:

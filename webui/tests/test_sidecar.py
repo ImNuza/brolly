@@ -1,0 +1,264 @@
+"""Tests for webui.sidecar, the SQLite access layer for structured/lexical data.
+
+All tests point BROLL_DATA at a tmp dir (via the isolated_data_dir fixture) so
+they never touch the real ~/.sentrysearch/broll_data.
+"""
+
+from __future__ import annotations
+
+import importlib
+
+import pytest
+
+
+@pytest.fixture
+def isolated_data_dir(tmp_path, monkeypatch):
+    """Point BROLL_DATA at a tmp dir and return a fresh sidecar module.
+
+    sidecar reads BROLL_DATA at import/call time via a function (not a
+    module-level constant baked in at import), so we reload the module after
+    setting the env var to be safe regardless of how it is implemented.
+    """
+    data_dir = tmp_path / "broll_data"
+    monkeypatch.setenv("BROLL_DATA", str(data_dir))
+    from webui import sidecar
+
+    importlib.reload(sidecar)
+    return sidecar, data_dir
+
+
+class TestDataDir:
+    def test_default_data_dir_under_home_when_env_unset(self, monkeypatch):
+        monkeypatch.delenv("BROLL_DATA", raising=False)
+        from webui import sidecar
+
+        importlib.reload(sidecar)
+        assert str(sidecar.data_dir()).endswith(
+            str_path_suffix := "/.sentrysearch/broll_data"
+        ), str_path_suffix
+
+    def test_env_override_is_respected(self, isolated_data_dir):
+        sidecar, data_dir = isolated_data_dir
+        assert sidecar.data_dir() == data_dir
+
+    def test_init_db_creates_data_dir(self, isolated_data_dir):
+        sidecar, data_dir = isolated_data_dir
+        assert not data_dir.exists()
+        sidecar.init_db()
+        assert data_dir.exists()
+
+    def test_init_db_creates_sqlite_file(self, isolated_data_dir):
+        sidecar, data_dir = isolated_data_dir
+        sidecar.init_db()
+        assert (data_dir / "broll.sqlite3").exists()
+
+
+class TestInitDbIdempotent:
+    def test_init_db_can_be_called_twice_without_error(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.init_db()  # must not raise
+
+    def test_init_db_twice_preserves_existing_rows(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4", duration=5.0)
+        sidecar.init_db()  # re-running init must not wipe data
+        assert sidecar.has_file("/videos/a.mp4")
+
+
+class TestUpsertAndGetFile:
+    def test_roundtrip_all_fields(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file(
+            "/videos/clip.mp4",
+            folder="videos",
+            duration=12.5,
+            captured_at="2026-01-15T10:00:00",
+            captured_approx=0,
+            width=1920,
+            height=1080,
+            phash="a1b2c3d4",
+            indexed_at="2026-01-15T10:05:00",
+        )
+        row = sidecar.get_file("/videos/clip.mp4")
+        assert row is not None
+        assert row["path"] == "/videos/clip.mp4"
+        assert row["folder"] == "videos"
+        assert row["duration"] == 12.5
+        assert row["captured_at"] == "2026-01-15T10:00:00"
+        assert row["captured_approx"] == 0
+        assert row["width"] == 1920
+        assert row["height"] == 1080
+        assert row["phash"] == "a1b2c3d4"
+        assert row["indexed_at"] == "2026-01-15T10:05:00"
+
+    def test_upsert_updates_existing_row_not_duplicate(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/clip.mp4", duration=5.0)
+        sidecar.upsert_file("/videos/clip.mp4", duration=9.0)
+        row = sidecar.get_file("/videos/clip.mp4")
+        assert row["duration"] == 9.0
+        assert sidecar.counts()["files"] == 1
+
+    def test_get_file_returns_none_for_missing_path(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        assert sidecar.get_file("/videos/does_not_exist.mp4") is None
+
+    def test_upsert_file_partial_fields_default_sensibly(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/minimal.mp4")
+        row = sidecar.get_file("/videos/minimal.mp4")
+        assert row is not None
+        assert row["path"] == "/videos/minimal.mp4"
+
+
+class TestHasFile:
+    def test_has_file_false_before_insert(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        assert sidecar.has_file("/videos/clip.mp4") is False
+
+    def test_has_file_true_after_upsert(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/clip.mp4")
+        assert sidecar.has_file("/videos/clip.mp4") is True
+
+
+class TestCounts:
+    def test_counts_all_zero_on_fresh_db(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        assert sidecar.counts() == {"files": 0, "segments": 0, "ocr": 0, "speech": 0}
+
+    def test_counts_files(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4")
+        sidecar.upsert_file("/videos/b.mp4")
+        assert sidecar.counts()["files"] == 2
+
+    def test_counts_segments_split_by_source(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_segment("/videos/a.mp4", start=0.0, end=1.0, source="ocr", text="Booth 12")
+        sidecar.add_segment("/videos/a.mp4", start=1.0, end=2.0, source="ocr", text="Sale Today")
+        sidecar.add_segment(
+            "/videos/a.mp4", start=0.0, end=3.0, source="speech", text="hello there"
+        )
+        counts = sidecar.counts()
+        assert counts["segments"] == 3
+        assert counts["ocr"] == 2
+        assert counts["speech"] == 1
+
+
+class TestSegmentsSearch:
+    def test_search_segments_matches_text(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_segment(
+            "/videos/a.mp4", start=0.0, end=2.0, source="ocr", text="Grand Opening Sale"
+        )
+        sidecar.add_segment(
+            "/videos/b.mp4", start=0.0, end=2.0, source="speech", text="totally unrelated words"
+        )
+        hits = sidecar.search_segments("opening")
+        assert len(hits) == 1
+        assert hits[0]["file"] == "/videos/a.mp4"
+        assert hits[0]["source"] == "ocr"
+        assert "Opening" in hits[0]["text"]
+
+    def test_search_segments_can_filter_by_source(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_segment(
+            "/videos/a.mp4", start=0.0, end=2.0, source="ocr", text="pineapple pizza"
+        )
+        sidecar.add_segment(
+            "/videos/b.mp4", start=0.0, end=2.0, source="speech", text="pineapple smoothie"
+        )
+        hits = sidecar.search_segments("pineapple", source="speech")
+        assert len(hits) == 1
+        assert hits[0]["file"] == "/videos/b.mp4"
+
+    def test_search_segments_no_match_returns_empty(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_segment("/videos/a.mp4", start=0.0, end=2.0, source="ocr", text="hello world")
+        assert sidecar.search_segments("nonexistentword") == []
+
+
+class TestConnectTolerance:
+    def test_connect_usable_from_multiple_call_sites(self, isolated_data_dir):
+        """Sidecar must tolerate being used from FastAPI's threadpool and the
+        indexer's own process/thread without a 'check_same_thread' error."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        con1 = sidecar.connect()
+        con2 = sidecar.connect()
+        con1.execute(
+            "INSERT INTO files(path, indexed_at) VALUES (?, ?)", ("/videos/x.mp4", "now")
+        )
+        con1.commit()
+        row = con2.execute("SELECT path FROM files WHERE path = ?", ("/videos/x.mp4",)).fetchone()
+        assert row is not None
+        con1.close()
+        con2.close()
+
+
+class TestCollectionsAndFavoritesSchema:
+    """Group 1 requires these tables to exist even though later features fill
+    them in. Verify init_db() creates usable tables now."""
+
+    def test_collections_table_usable(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        con = sidecar.connect()
+        con.execute(
+            "INSERT INTO collections(name, created_at) VALUES (?, ?)", ("My Picks", "now")
+        )
+        con.commit()
+        row = con.execute("SELECT name FROM collections WHERE name = ?", ("My Picks",)).fetchone()
+        assert row is not None
+        con.close()
+
+    def test_collection_members_table_usable(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        con = sidecar.connect()
+        con.execute(
+            "INSERT INTO collections(name, created_at) VALUES (?, ?)", ("My Picks", "now")
+        )
+        con.commit()
+        collection_id = con.execute(
+            "SELECT id FROM collections WHERE name = ?", ("My Picks",)
+        ).fetchone()[0]
+        con.execute(
+            "INSERT INTO collection_members(collection_id, file, timecode, added_at) "
+            "VALUES (?, ?, ?, ?)",
+            (collection_id, "/videos/a.mp4", 3.5, "now"),
+        )
+        con.commit()
+        row = con.execute(
+            "SELECT file, timecode FROM collection_members WHERE collection_id = ?",
+            (collection_id,),
+        ).fetchone()
+        assert tuple(row) == ("/videos/a.mp4", 3.5)
+        con.close()
+
+    def test_favorites_table_usable(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        con = sidecar.connect()
+        con.execute("INSERT INTO favorites(file, added_at) VALUES (?, ?)", ("/videos/a.mp4", "now"))
+        con.commit()
+        row = con.execute(
+            "SELECT file FROM favorites WHERE file = ?", ("/videos/a.mp4",)
+        ).fetchone()
+        assert row is not None
+        con.close()
