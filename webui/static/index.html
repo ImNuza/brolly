@@ -151,6 +151,20 @@
   .go:hover { background: var(--accent-2); transform: translateY(-1px); }
   .go:active { transform: translateY(0); }
 
+  /* Search-mode selector: Scene (vector) vs On-screen text / Spoken (lexical
+     FTS over sidecar segments). Sits right under the search field so the
+     active mode is always visible before a query is run. */
+  .modes { display: flex; gap: 8px; margin-top: 14px; }
+  .mode-btn {
+    font-family: var(--mono); font-size: 12px; letter-spacing: 0.06em;
+    color: var(--muted); background: var(--bg-2);
+    border: 1px solid var(--line); border-radius: 999px;
+    padding: 8px 16px; cursor: pointer; transition: all 0.18s ease;
+    display: inline-flex; align-items: center; gap: 7px;
+  }
+  .mode-btn:hover { color: var(--text); border-color: var(--line-2); background: var(--bg-3); }
+  .mode-btn.active { color: #1a0d05; background: var(--accent); border-color: transparent; }
+
   .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; align-items: center; }
   .chips .lbl { font-family: var(--mono); font-size: 11px; color: var(--faint); letter-spacing: 0.1em; text-transform: uppercase; margin-right: 4px; }
   .chip {
@@ -299,6 +313,26 @@
   }
   .range-chip:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
 
+  /* Text-search results (on-screen text / spoken): the matched snippet and
+     its timestamp, shown on the card so the user can see why it matched
+     before opening the preview. */
+  .matched-row {
+    padding: 0 14px 14px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .matched-snippet {
+    display: flex; align-items: baseline; gap: 8px;
+    font-size: 12.5px; color: var(--muted);
+    background: var(--bg-3); border: 1px solid var(--line); border-radius: 8px;
+    padding: 7px 10px; cursor: pointer; transition: all 0.16s ease;
+  }
+  .matched-snippet:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+  .matched-snippet .ts {
+    font-family: var(--mono); font-size: 11px; color: var(--accent-2); flex: none;
+  }
+  .matched-snippet .txt {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1;
+  }
+
   /* Duplicate/best-take grouping */
   .takes-badge {
     position: absolute; top: 10px; right: 10px;
@@ -419,6 +453,11 @@
         <input id="imageFile" type="file" accept="image/*" style="display:none;" />
         <button class="go" id="go">Search</button>
       </div>
+      <div class="modes" id="modes">
+        <button class="mode-btn active" id="modeScene" type="button" data-mode="scene" title="Search by scene content (visual meaning)">Scene</button>
+        <button class="mode-btn" id="modeOcr" type="button" data-mode="ocr" title="Search words that appear on screen">On-screen text</button>
+        <button class="mode-btn" id="modeSpeech" type="button" data-mode="speech" title="Search words that are spoken">Spoken</button>
+      </div>
       <div class="chips" id="chips">
         <span class="lbl">Try</span>
       </div>
@@ -515,6 +554,19 @@
   const stage = $("stage"), rhead = $("rhead");
   let current = null;
 
+  // Search mode: "scene" hits /api/search (vector, the default), "ocr" and
+  // "speech" hit /api/search_text (lexical FTS over sidecar segments) with
+  // source=ocr / source=speech respectively. Only run() branches on this;
+  // image search, find-similar, and highlights are scene-only actions and
+  // stay wired to their own endpoints regardless of the active mode.
+  let currentMode = "scene";
+  const MODE_SOURCE = { ocr: "ocr", speech: "speech" };
+  const MODE_PLACEHOLDER = {
+    scene: "Describe a scene, or drop an image...",
+    ocr: "Search words that appear on screen...",
+    speech: "Search words that are spoken...",
+  };
+
   // Build example chips
   const chips = $("chips");
   EXAMPLES.forEach((ex) => {
@@ -528,6 +580,20 @@
   function toast(msg) {
     const t = $("toast"); t.textContent = msg; t.classList.add("show");
     clearTimeout(t._t); t._t = setTimeout(() => t.classList.remove("show"), 1900);
+  }
+
+  // Recognized on-screen text and transcript segments are unconstrained
+  // free-form text (unlike filenames elsewhere on this page), so they are
+  // escaped before going into an innerHTML template. Covers both text-node
+  // content (&, <, >) and quoted-attribute content ("), since callers use
+  // this for a title="..." attribute as well as element text.
+  function escapeHtml(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function fmtDur(s) {
@@ -627,6 +693,10 @@
     return $("fGroup").checked ? { group: "true" } : {};
   }
 
+  // Scene mode calls /api/search (vector); on-screen-text and spoken modes
+  // call /api/search_text with source=ocr / source=speech. Both endpoints
+  // return the same {query, results} shape and card-compatible result
+  // objects, so a single render() call handles either.
   async function run() {
     const q = $("q").value.trim();
     if (!q) return;
@@ -635,15 +705,38 @@
     $("rn").textContent = "searching...";
     stage.innerHTML = skeletons(8);
     const filterParams = scopeAndFilterParams();
-    const search = new URLSearchParams({ q, n: "24", ...filterParams, ...groupParam() });
+    const source = MODE_SOURCE[currentMode];
+    const endpoint = source ? "/api/search_text" : "/api/search";
+    const params = { q, n: "24", ...filterParams };
+    if (source) params.source = source; else Object.assign(params, groupParam());
+    const search = new URLSearchParams(params);
     try {
-      const r = await fetch("/api/search?" + search.toString());
+      const r = await fetch(endpoint + "?" + search.toString());
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}));
+        throw new Error(err.detail || "Search failed");
+      }
       const data = await r.json();
       render(data.results || [], hasActiveFilters(filterParams));
     } catch (e) {
-      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + e + "</p></div>";
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + (e.message || e) + "</p></div>";
       $("rn").textContent = "";
     }
+  }
+
+  function setMode(mode) {
+    currentMode = mode;
+    document.querySelectorAll(".mode-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.mode === mode);
+    });
+    $("q").placeholder = MODE_PLACEHOLDER[mode] || MODE_PLACEHOLDER.scene;
+    // group-takes and image search only make sense for scene (vector)
+    // search: /api/search_text has no group param, and there is no reason
+    // to embed an uploaded image against a lexical text index.
+    $("imageSearchBtn").style.display = mode === "scene" ? "" : "none";
+    const groupToggle = $("fGroup").closest(".grp");
+    if (groupToggle) groupToggle.style.display = mode === "scene" ? "" : "none";
+    if ($("q").value.trim()) run();
   }
 
   // Search by a reference image: the image never leaves the machine, it is
@@ -741,6 +834,11 @@
     results.forEach((res, i) => {
       const scoreClass = res.score >= 0.5 ? "hi" : res.score >= 0.4 ? "mid" : "";
       const takeCount = res.take_count || 1;
+      // Text-search results (on-screen text / spoken) carry `matched`: show
+      // every matched snippet with its timestamp instead of the vector
+      // search's plain range-chip row, since a snippet of what matched is
+      // more useful here than a bare score.
+      const isTextResult = Array.isArray(res.matched);
       const secondaryRanges = (res.ranges || []).slice(1);
       const card = document.createElement("div");
       card.className = "card";
@@ -764,7 +862,9 @@
             '<button class="icon-btn" title="Copy path" data-act="copy"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>' +
           '</span>' +
         '</div>' +
-        (secondaryRanges.length ? renderRangesRow(secondaryRanges) : '') +
+        (isTextResult
+          ? (res.matched.length ? renderMatchedRow(res.matched) : '')
+          : (secondaryRanges.length ? renderRangesRow(secondaryRanges) : '')) +
         (takeCount > 1 ? renderTakesPanel(res.takes || []) : '');
       card.querySelector("img").addEventListener("load", (e) => e.target.classList.add("loaded"));
       card.querySelector(".thumb").addEventListener("click", (e) => {
@@ -788,6 +888,12 @@
           openViewer(res, parseFloat(chip.dataset.start));
         });
       });
+      card.querySelectorAll(".matched-snippet").forEach((row) => {
+        row.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openViewer(res, parseFloat(row.dataset.start));
+        });
+      });
       card.querySelectorAll(".take-row").forEach((row) => {
         row.addEventListener("click", (e) => {
           e.stopPropagation();
@@ -808,6 +914,24 @@
     secondaryRanges.forEach((r) => {
       h += '<span class="range-chip" data-start="' + r.start + '" title="score ' +
         r.score.toFixed(2) + '">' + fmtTimecode(r.start) + '</span>';
+    });
+    return h + '</div>';
+  }
+
+  // Text-search matches: one clickable row per matched segment (earliest
+  // first, see app.py's _group_segments_by_file), each showing its
+  // timestamp and a snippet of the matched OCR/transcript text. Clicking a
+  // row opens the preview seeked to that segment's start, same as a
+  // range-chip does for a vector-search secondary match.
+  function renderMatchedRow(matched) {
+    let h = '<div class="matched-row">';
+    matched.forEach((m) => {
+      const snippet = m.text.length > 80 ? m.text.slice(0, 80) + "…" : m.text;
+      h += '<div class="matched-snippet" data-start="' + m.start + '" title="' +
+        escapeHtml(m.text) + '">' +
+        '<span class="ts">' + fmtTimecode(m.start) + '</span>' +
+        '<span class="txt">' + escapeHtml(snippet) + '</span>' +
+        '</div>';
     });
     return h + '</div>';
   }
@@ -865,6 +989,9 @@
 
   $("go").onclick = run;
   $("q").addEventListener("keydown", (e) => { if (e.key === "Enter") run(); });
+  document.querySelectorAll(".mode-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setMode(btn.dataset.mode));
+  });
   $("highlightsBtn").onclick = runHighlights;
   $("clearFilters").onclick = clearFilters;
   ["fFolder", "fMinDur", "fMaxDur", "fAfter", "fBefore", "fMinRes", "fGroup"].forEach((id) => {

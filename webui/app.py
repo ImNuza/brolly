@@ -581,6 +581,110 @@ def highlights(n: int = 24, folder: str | None = None, method: str = "knn") -> d
     return {"results": results}
 
 
+_TEXT_SEARCH_SOURCES = ("ocr", "speech")
+
+# search_segments() returns FTS/LIKE rows, not vector-search hits, so there is
+# no similarity score to carry over. Every matched segment gets this fixed
+# stand-in score instead, just to keep the `score` field present for card-
+# shape compatibility with /api/search's results; it plays no role in
+# ordering ranges (see _group_segments_by_file, which sorts by start time).
+_TEXT_MATCH_SCORE = 1.0
+
+
+def _matched_dict(segment: dict) -> dict:
+    """Build one {start, source, text} entry for a text result's `matched`
+    list from a sidecar segment row."""
+    return {
+        "start": float(segment["start"]),
+        "source": segment["source"],
+        "text": segment["text"],
+    }
+
+
+def _group_segments_by_file(segments: list[dict]) -> list[dict]:
+    """Group already-filtered segment rows by file into one text-search
+    result per clip.
+
+    search_segments() returns rows in FTS5/LIKE match order, not chronological
+    order, so each file's segments are explicitly re-sorted by start time
+    ascending here. That makes the earliest match in the clip the primary
+    start/end _build_result seeks the preview to (ranges[0]) and the first
+    entry in `matched`, so "open this result" always jumps to the moment
+    closest to the clip's head rather than an indexing-order artifact.
+    Results are then ranked by match count descending, then filename,
+    matching /api/search_text's documented ranking; trimming to n is the
+    caller's job, same division of responsibility as
+    _group_hits_by_file/_grouped_search.
+    """
+    by_file: dict[str, list[dict]] = {}
+    for seg in segments:
+        by_file.setdefault(seg["file"], []).append(seg)
+
+    results = []
+    for file, file_segments in by_file.items():
+        file_segments = sorted(file_segments, key=lambda s: float(s["start"]))
+        ranges = [
+            _range_dict(float(s["start"]), float(s["end"]), _TEXT_MATCH_SCORE)
+            for s in file_segments
+        ]
+        result = _build_result(file, ranges)
+        result["matched"] = [_matched_dict(s) for s in file_segments]
+        result["source"] = file_segments[0]["source"]
+        results.append(result)
+
+    results.sort(key=lambda r: (-len(r["matched"]), r["filename"]))
+    return results
+
+
+@app.get("/api/search_text")
+def search_text(
+    q: str,
+    source: str | None = None,
+    n: int = 24,
+    folder: str | None = None,
+    min_dur: float | None = None,
+    max_dur: float | None = None,
+    after: str | None = None,
+    before: str | None = None,
+    min_res: int | None = None,
+) -> dict:
+    """Lexical search over indexed OCR and transcript segments.
+
+    Separate pipeline from /api/search: segments come from the sidecar's FTS
+    table, not the vector store, so grouping is per-file over segment rows
+    (_group_segments_by_file) rather than _group_hits_by_file. Card shape and
+    folder/duration/date/resolution filtering are still shared with the rest
+    of search via _build_result and _hit_passes_filters.
+    """
+    if source is not None and source not in _TEXT_SEARCH_SOURCES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"source must be one of {_TEXT_SEARCH_SOURCES}",
+        )
+
+    q = (q or "").strip()
+    if not q:
+        return {"query": q, "results": []}
+
+    folder = (folder or "").strip() or None
+    filters_active = bool(
+        folder or min_dur is not None or max_dur is not None
+        or after or before or min_res is not None
+    )
+
+    segments = sidecar.search_segments(q, source=source)
+    passing_segments = [
+        s for s in segments
+        if not filters_active or _hit_passes_filters(
+            s["file"], folder=folder, min_dur=min_dur, max_dur=max_dur,
+            after=after, before=before, min_res=min_res,
+        )
+    ]
+
+    results = _group_segments_by_file(passing_segments)[:n]
+    return {"query": q, "source": source, "results": results}
+
+
 @app.get("/api/thumb")
 def thumb(file: str, t: float = 1.0):
     p = _safe_media_path(file)

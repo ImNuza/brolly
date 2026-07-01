@@ -1645,3 +1645,310 @@ class TestApiHighlights:
         assert resp.status_code == 422
         assert "method must be one of" in resp.json()["detail"]
         assert len(fake_rank.calls) == 0
+
+
+# ---------------------------------------------------------------------------
+# /api/search_text: lexical search over OCR and transcript segments (M3.3)
+# ---------------------------------------------------------------------------
+
+
+class TestApiSearchTextBasicMatching:
+    def test_ocr_source_returns_clip_with_matching_segment(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/booth.mp4", folder=".", duration=10.0)
+        sidecar.add_segment(
+            "/videos/booth.mp4", start=2.0, end=4.0, source="ocr", text="Booth 12 Acme Corp"
+        )
+
+        resp = client.get("/api/search_text", params={"q": "booth", "source": "ocr"})
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["query"] == "booth"
+        assert data["source"] == "ocr"
+        assert len(data["results"]) == 1
+        result = data["results"][0]
+        assert result["file"] == "/videos/booth.mp4"
+        assert result["start"] == 2.0
+        assert result["end"] == 4.0
+
+    def test_clip_matching_at_two_moments_surfaces_both_in_ranges_and_matched(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/booth.mp4", folder=".", duration=20.0)
+        sidecar.add_segment(
+            "/videos/booth.mp4", start=2.0, end=4.0, source="ocr", text="Booth 12"
+        )
+        sidecar.add_segment(
+            "/videos/booth.mp4", start=15.0, end=17.0, source="ocr", text="Booth exit sign"
+        )
+
+        resp = client.get("/api/search_text", params={"q": "booth", "source": "ocr"})
+
+        assert resp.status_code == 200
+        results = resp.json()["results"]
+        assert len(results) == 1
+        result = results[0]
+        assert len(result["ranges"]) == 2
+        starts_in_ranges = {r["start"] for r in result["ranges"]}
+        assert starts_in_ranges == {2.0, 15.0}
+        assert len(result["matched"]) == 2
+        starts_in_matched = {m["start"] for m in result["matched"]}
+        assert starts_in_matched == {2.0, 15.0}
+        for m in result["matched"]:
+            assert m["source"] == "ocr"
+            assert "text" in m
+
+    def test_primary_start_end_is_earliest_matching_segment(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/booth.mp4", folder=".", duration=20.0)
+        sidecar.add_segment(
+            "/videos/booth.mp4", start=15.0, end=17.0, source="ocr", text="Booth exit sign"
+        )
+        sidecar.add_segment(
+            "/videos/booth.mp4", start=2.0, end=4.0, source="ocr", text="Booth 12"
+        )
+
+        resp = client.get("/api/search_text", params={"q": "booth", "source": "ocr"})
+
+        result = resp.json()["results"][0]
+        assert result["start"] == 2.0
+        assert result["end"] == 4.0
+
+    def test_speech_source_searches_only_transcript_segments(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/talk.mp4", folder=".", duration=10.0)
+        sidecar.upsert_file("/videos/sign.mp4", folder=".", duration=10.0)
+        sidecar.add_segment(
+            "/videos/talk.mp4", start=1.0, end=3.0, source="speech", text="welcome to the booth"
+        )
+        sidecar.add_segment(
+            "/videos/sign.mp4", start=1.0, end=3.0, source="ocr", text="Booth 7"
+        )
+
+        resp = client.get("/api/search_text", params={"q": "booth", "source": "speech"})
+
+        files = [r["file"] for r in resp.json()["results"]]
+        assert files == ["/videos/talk.mp4"]
+
+    def test_omitting_source_searches_both_ocr_and_speech(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/talk.mp4", folder=".", duration=10.0)
+        sidecar.upsert_file("/videos/sign.mp4", folder=".", duration=10.0)
+        sidecar.add_segment(
+            "/videos/talk.mp4", start=1.0, end=3.0, source="speech", text="welcome to the booth"
+        )
+        sidecar.add_segment(
+            "/videos/sign.mp4", start=1.0, end=3.0, source="ocr", text="Booth 7"
+        )
+
+        resp = client.get("/api/search_text", params={"q": "booth"})
+
+        assert resp.json()["source"] is None
+        files = {r["file"] for r in resp.json()["results"]}
+        assert files == {"/videos/talk.mp4", "/videos/sign.mp4"}
+
+    def test_no_matches_returns_empty_results(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/booth.mp4", folder=".", duration=10.0)
+        sidecar.add_segment(
+            "/videos/booth.mp4", start=2.0, end=4.0, source="ocr", text="nothing relevant here"
+        )
+
+        resp = client.get("/api/search_text", params={"q": "zzznomatch", "source": "ocr"})
+
+        assert resp.status_code == 200
+        assert resp.json()["results"] == []
+
+
+class TestApiSearchTextEmptyAndValidation:
+    def test_empty_q_returns_empty_results_without_calling_search_segments(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        calls = []
+        monkeypatch.setattr(
+            app_module.sidecar, "search_segments",
+            lambda *a, **k: calls.append((a, k)) or [],
+        )
+
+        resp = client.get("/api/search_text", params={"q": ""})
+
+        assert resp.status_code == 200
+        assert resp.json() == {"query": "", "results": []}
+        assert calls == []
+
+    def test_blank_q_returns_empty_results(self, app_module, isolated_data_dir, client):
+        resp = client.get("/api/search_text", params={"q": "   "})
+
+        assert resp.status_code == 200
+        assert resp.json()["results"] == []
+
+    def test_invalid_source_returns_422(self, app_module, isolated_data_dir, client):
+        resp = client.get("/api/search_text", params={"q": "booth", "source": "bogus"})
+
+        assert resp.status_code == 422
+
+    def test_valid_sources_accepted(self, app_module, isolated_data_dir, client):
+        for source in ("ocr", "speech"):
+            resp = client.get("/api/search_text", params={"q": "booth", "source": source})
+            assert resp.status_code == 200
+
+
+class TestApiSearchTextRanking:
+    def test_clip_with_more_matches_ranks_above_fewer_matches(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/one-match.mp4", folder=".", duration=10.0)
+        sidecar.upsert_file("/videos/two-match.mp4", folder=".", duration=10.0)
+        sidecar.add_segment(
+            "/videos/one-match.mp4", start=1.0, end=2.0, source="ocr", text="booth"
+        )
+        sidecar.add_segment(
+            "/videos/two-match.mp4", start=1.0, end=2.0, source="ocr", text="booth one"
+        )
+        sidecar.add_segment(
+            "/videos/two-match.mp4", start=5.0, end=6.0, source="ocr", text="booth two"
+        )
+
+        resp = client.get("/api/search_text", params={"q": "booth", "source": "ocr"})
+
+        files = [r["file"] for r in resp.json()["results"]]
+        assert files == ["/videos/two-match.mp4", "/videos/one-match.mp4"]
+
+    def test_ties_break_by_filename(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/zeta.mp4", folder=".", duration=10.0)
+        sidecar.upsert_file("/videos/alpha.mp4", folder=".", duration=10.0)
+        sidecar.add_segment("/videos/zeta.mp4", start=1.0, end=2.0, source="ocr", text="booth")
+        sidecar.add_segment("/videos/alpha.mp4", start=1.0, end=2.0, source="ocr", text="booth")
+
+        resp = client.get("/api/search_text", params={"q": "booth", "source": "ocr"})
+
+        files = [r["file"] for r in resp.json()["results"]]
+        assert files == ["/videos/alpha.mp4", "/videos/zeta.mp4"]
+
+    def test_results_trimmed_to_n(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        for i in range(5):
+            path = f"/videos/clip-{i}.mp4"
+            sidecar.upsert_file(path, folder=".", duration=10.0)
+            sidecar.add_segment(path, start=1.0, end=2.0, source="ocr", text="booth")
+
+        resp = client.get("/api/search_text", params={"q": "booth", "source": "ocr", "n": 2})
+
+        assert len(resp.json()["results"]) == 2
+
+
+class TestApiSearchTextFilters:
+    def test_folder_scope_composes_with_text_search(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/shoot-a/a1.mp4", folder="shoot-a", duration=10.0)
+        sidecar.upsert_file("/videos/shoot-b/b1.mp4", folder="shoot-b", duration=10.0)
+        sidecar.add_segment("/videos/shoot-a/a1.mp4", start=1.0, end=2.0, source="ocr", text="booth")
+        sidecar.add_segment("/videos/shoot-b/b1.mp4", start=1.0, end=2.0, source="ocr", text="booth")
+
+        resp = client.get(
+            "/api/search_text",
+            params={"q": "booth", "source": "ocr", "folder": "shoot-a"},
+        )
+
+        files = [r["file"] for r in resp.json()["results"]]
+        assert files == ["/videos/shoot-a/a1.mp4"]
+
+    def test_duration_filter_composes_with_text_search(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/short.mp4", folder=".", duration=2.0)
+        sidecar.upsert_file("/videos/long.mp4", folder=".", duration=30.0)
+        sidecar.add_segment("/videos/short.mp4", start=0.5, end=1.0, source="ocr", text="booth")
+        sidecar.add_segment("/videos/long.mp4", start=0.5, end=1.0, source="ocr", text="booth")
+
+        resp = client.get(
+            "/api/search_text",
+            params={"q": "booth", "source": "ocr", "min_dur": 5.0},
+        )
+
+        files = [r["file"] for r in resp.json()["results"]]
+        assert files == ["/videos/long.mp4"]
+
+    def test_clip_with_no_sidecar_row_dropped_when_filter_active(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/known.mp4", folder=".", duration=10.0)
+        sidecar.add_segment("/videos/known.mp4", start=0.5, end=1.0, source="ocr", text="booth")
+        # "/videos/unindexed.mp4" has segments but no files row.
+        sidecar.add_segment("/videos/unindexed.mp4", start=0.5, end=1.0, source="ocr", text="booth")
+
+        resp = client.get(
+            "/api/search_text",
+            params={"q": "booth", "source": "ocr", "min_dur": 1.0},
+        )
+
+        files = [r["file"] for r in resp.json()["results"]]
+        assert files == ["/videos/known.mp4"]
+
+    def test_no_filters_active_does_not_require_sidecar_row(
+        self, app_module, isolated_data_dir, client
+    ):
+        """Matching /api/search's own no-filters-active behavior: a clip with
+        segments but no files row is still returned when no folder/duration/
+        date/resolution filter is active."""
+        sidecar = isolated_data_dir
+        sidecar.add_segment("/videos/unindexed.mp4", start=0.5, end=1.0, source="ocr", text="booth")
+
+        resp = client.get("/api/search_text", params={"q": "booth", "source": "ocr"})
+
+        files = [r["file"] for r in resp.json()["results"]]
+        assert files == ["/videos/unindexed.mp4"]
+
+
+class TestApiSearchTextCardShape:
+    def test_result_shape_is_card_compatible_with_search_plus_text_fields(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/booth.mp4", folder=".", duration=10.0)
+        sidecar.add_segment(
+            "/videos/booth.mp4", start=2.0, end=4.0, source="ocr", text="Booth 12"
+        )
+
+        resp = client.get("/api/search_text", params={"q": "booth", "source": "ocr"})
+
+        result = resp.json()["results"][0]
+        core_keys = {"file", "filename", "start", "end", "duration", "score", "thumb", "preview", "ranges"}
+        assert core_keys.issubset(result.keys())
+        assert result["filename"] == "booth.mp4"
+        assert result["duration"] == 2.0
+        assert result["thumb"].startswith("/api/thumb?file=")
+        assert result["preview"].startswith("/api/preview?file=")
+        # Text-specific fields on top of the shared card shape.
+        assert "matched" in result
+        assert "source" in result
+
+    def test_ranges_have_start_end_score(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/booth.mp4", folder=".", duration=10.0)
+        sidecar.add_segment(
+            "/videos/booth.mp4", start=2.0, end=4.0, source="ocr", text="Booth 12"
+        )
+
+        resp = client.get("/api/search_text", params={"q": "booth", "source": "ocr"})
+
+        range_entry = resp.json()["results"][0]["ranges"][0]
+        assert set(range_entry.keys()) == {"start", "end", "score"}
+        assert range_entry["start"] == 2.0
+        assert range_entry["end"] == 4.0
