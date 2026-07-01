@@ -289,3 +289,359 @@ class TestRunErrorIsolation:
             assert event["stage"] == "metadata"
             assert event["total"] == 2
         assert [e["done"] for e in events] == [1, 2]
+
+
+# ---------------------------------------------------------------------------
+# OCR pass (run_ocr)
+# ---------------------------------------------------------------------------
+#
+# Recognition is always monkeypatched here: these tests exercise frame
+# sampling, dedup, sidecar wiring, and error isolation, never real Apple
+# Vision output. Real-footage OCR quality is smoke-tested separately by the
+# controller, per the task brief.
+
+
+@pytest.fixture
+def longer_clip(tmp_path):
+    """A several-second generated clip, long enough to produce more than one
+    sampled frame at OCR_FRAME_INTERVAL_SEC. Generated fresh (never touches
+    BRolls/), since the dedup/multi-segment tests need a known duration
+    rather than whatever the smallest real clip happens to be."""
+    ffmpeg = _ffmpeg_exe()
+    if not ffmpeg:
+        pytest.skip("ffmpeg not available")
+    out = tmp_path / "longer_sample.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=320x240:d=6",
+            "-frames:v",
+            "150",
+            str(out),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    return out
+
+
+def _stub_recognize(mapping: dict[int, str], calls: list | None = None):
+    """Build a fake replacement for indexer_extra's frame-recognition hook.
+
+    *mapping* maps a call index (0-based, in sampling order) to the text
+    that call should return; any index beyond the mapping returns "". If
+    *calls* is given, every frame path passed in is appended to it so a test
+    can assert how many times recognition actually ran.
+    """
+    state = {"n": 0}
+
+    def _fake(frame_path):
+        if calls is not None:
+            calls.append(frame_path)
+        text = mapping.get(state["n"], "")
+        state["n"] += 1
+        return text
+
+    return _fake
+
+
+class TestRunOcr:
+    def test_run_ocr_stores_recognized_text_with_timestamp_and_marks_done(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        resolved = str(dest.resolve())
+
+        monkeypatch.setattr(
+            indexer_extra, "_recognize_frame_text", _stub_recognize({0: "Booth 12"})
+        )
+
+        result = indexer_extra.run_ocr(str(root))
+
+        segments = sidecar.search_segments("Booth", source="ocr")
+        assert len(segments) == 1
+        assert segments[0]["file"] == resolved
+        assert segments[0]["text"] == "Booth 12"
+        # Both the real smallest BRolls/ clip and the generated fallback are
+        # ~1s long, so the only sampled frame is at t=0.
+        assert segments[0]["start"] == 0.0
+        assert segments[0]["end"] == 0.0
+        assert sidecar.is_ocr_done(resolved) is True
+        assert result["done"] == 1
+        assert result["total"] == 1
+        assert result["failed"] == 0
+
+    def test_run_ocr_timestamp_is_within_clip_duration(
+        self, isolated_data_dir, longer_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / longer_clip.name
+        dest.write_bytes(longer_clip.read_bytes())
+        resolved = str(dest.resolve())
+
+        monkeypatch.setattr(
+            indexer_extra, "_recognize_frame_text", _stub_recognize({1: "Sale Today"})
+        )
+
+        indexer_extra.run_ocr(str(root))
+
+        segments = sidecar.search_segments("Sale", source="ocr")
+        assert len(segments) == 1
+        # Second sampled frame (index 1) at OCR_FRAME_INTERVAL_SEC=2.0 lands
+        # at t=2.0, well within the ~6s generated clip.
+        assert segments[0]["start"] == pytest.approx(
+            indexer_extra.OCR_FRAME_INTERVAL_SEC, abs=0.05
+        )
+        assert segments[0]["end"] == segments[0]["start"]
+
+    def test_run_ocr_no_text_stores_nothing_but_marks_done(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        resolved = str(dest.resolve())
+
+        monkeypatch.setattr(indexer_extra, "_recognize_frame_text", _stub_recognize({}))
+
+        result = indexer_extra.run_ocr(str(root))
+
+        assert sidecar.counts()["ocr"] == 0
+        assert sidecar.is_ocr_done(resolved) is True
+        assert result["failed"] == 0
+
+    def test_run_ocr_dedupes_consecutive_identical_text(
+        self, isolated_data_dir, longer_clip, tmp_path, monkeypatch
+    ):
+        """On-screen text often persists across several sampled frames; the
+        same text repeated back-to-back must be stored once, not once per
+        frame it was sampled in."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / longer_clip.name
+        dest.write_bytes(longer_clip.read_bytes())
+        resolved = str(dest.resolve())
+
+        # Same text on every sampled frame of the ~6s clip.
+        monkeypatch.setattr(
+            indexer_extra,
+            "_recognize_frame_text",
+            lambda frame_path: "Grand Opening",
+        )
+
+        indexer_extra.run_ocr(str(root))
+
+        segments = sidecar.search_segments("Grand", source="ocr")
+        assert len(segments) == 1
+        assert segments[0]["file"] == resolved
+
+    def test_run_ocr_stores_each_distinct_text_change(
+        self, isolated_data_dir, longer_clip, tmp_path, monkeypatch
+    ):
+        """A change in on-screen text (not just a repeat) must produce a new
+        stored segment, unlike the pure-duplicate case above."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / longer_clip.name
+        dest.write_bytes(longer_clip.read_bytes())
+
+        monkeypatch.setattr(
+            indexer_extra,
+            "_recognize_frame_text",
+            _stub_recognize({0: "Scene One", 1: "Scene Two", 2: "Scene Three"}),
+        )
+
+        indexer_extra.run_ocr(str(root))
+
+        assert sidecar.counts()["ocr"] == 3
+
+    def test_run_ocr_strips_and_drops_whitespace_only_text(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        resolved = str(dest.resolve())
+
+        monkeypatch.setattr(indexer_extra, "_recognize_frame_text", _stub_recognize({0: "   "}))
+
+        indexer_extra.run_ocr(str(root))
+
+        assert sidecar.counts()["ocr"] == 0
+        assert sidecar.is_ocr_done(resolved) is True
+
+    def test_run_ocr_reports_progress_via_callback(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+
+        monkeypatch.setattr(indexer_extra, "_recognize_frame_text", _stub_recognize({}))
+
+        events = []
+        indexer_extra.run_ocr(str(root), progress_cb=lambda **kw: events.append(kw))
+
+        assert events, "progress_cb should be called at least once"
+        for event in events:
+            assert set(event.keys()) == {"stage", "done", "total"}
+            assert event["stage"] == "ocr"
+        assert events[-1]["done"] == 1
+        assert events[-1]["total"] == 1
+
+    def test_run_ocr_does_not_import_qwen_embedder(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+
+        monkeypatch.setattr(indexer_extra, "_recognize_frame_text", _stub_recognize({}))
+
+        def _boom(*args, **kwargs):
+            raise AssertionError("run_ocr must not construct LocalEmbedder")
+
+        monkeypatch.setattr("sentrysearch.local_embedder.LocalEmbedder", _boom)
+
+        indexer_extra.run_ocr(str(root))  # must succeed without touching the embedder
+
+
+class TestRunOcrIncremental:
+    def test_run_ocr_skips_files_already_marked_ocr_done(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        resolved = str(dest.resolve())
+
+        calls: list = []
+        monkeypatch.setattr(
+            indexer_extra, "_recognize_frame_text", _stub_recognize({0: "First Pass"}, calls)
+        )
+
+        indexer_extra.run_ocr(str(root))
+        assert len(calls) > 0
+        first_pass_calls = len(calls)
+
+        indexer_extra.run_ocr(str(root))
+        assert len(calls) == first_pass_calls, "second run must not re-run recognition"
+        assert sidecar.counts()["ocr"] == 1  # not duplicated either
+
+    def test_run_ocr_skips_file_already_marked_done_by_someone_else(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        """A file already flagged ocr_done (e.g. from a prior process) is
+        skipped even though this is the first call to run_ocr in-process."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        resolved = str(dest.resolve())
+
+        # Pre-populate the files row and mark it done, simulating a clip the
+        # metadata pass already indexed and a prior OCR run already covered.
+        sidecar.upsert_file(resolved, duration=1.0)
+        sidecar.mark_ocr_done(resolved)
+
+        calls: list = []
+        monkeypatch.setattr(
+            indexer_extra, "_recognize_frame_text", _stub_recognize({0: "Should Not Run"}, calls)
+        )
+
+        indexer_extra.run_ocr(str(root))
+
+        assert calls == []
+        assert sidecar.counts()["ocr"] == 0
+
+
+class TestRunOcrErrorIsolation:
+    def test_frame_extraction_failure_on_one_file_does_not_abort_the_batch(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+
+        valid = root / sample_clip.name
+        valid.write_bytes(sample_clip.read_bytes())
+        resolved_valid = str(valid.resolve())
+
+        broken = root / "broken.mp4"
+        broken.write_text("this is not a video file")
+
+        monkeypatch.setattr(
+            indexer_extra, "_recognize_frame_text", _stub_recognize({0: "Still Works"})
+        )
+
+        result = indexer_extra.run_ocr(str(root))
+
+        assert sidecar.is_ocr_done(resolved_valid) is True
+        segments = sidecar.search_segments("Still", source="ocr")
+        assert len(segments) == 1
+        assert result["failed"] == 1
+        assert result["total"] == 2
+        assert result["done"] == 2
+
+    def test_recognition_error_on_one_file_does_not_abort_the_batch(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        """A file that extracts frames fine but whose recognition call
+        raises (e.g. a Vision framework hiccup) must be isolated the same
+        way a frame-extraction failure is: the failing file is skipped (not
+        marked ocr_done, so a later run can retry it), the other file in the
+        batch still completes normally, and the batch as a whole does not
+        raise. Which of the two files happens to fail is irrelevant here, so
+        the assertions are phrased over the aggregate outcome rather than a
+        specific filename.
+        """
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+
+        first = root / sample_clip.name
+        first.write_bytes(sample_clip.read_bytes())
+        second = root / f"second_{sample_clip.name}"
+        second.write_bytes(sample_clip.read_bytes())
+        resolved = {str(first.resolve()), str(second.resolve())}
+
+        def _fails_once(frame_path):
+            if not _fails_once.tripped:
+                _fails_once.tripped = True
+                raise RuntimeError("Vision recognition failed")
+            return "Fine"
+
+        _fails_once.tripped = False
+        monkeypatch.setattr(indexer_extra, "_recognize_frame_text", _fails_once)
+
+        result = indexer_extra.run_ocr(str(root))
+
+        done_files = {p for p in resolved if sidecar.is_ocr_done(p)}
+        assert len(done_files) == 1, "exactly one of the two files should complete"
+        assert result["failed"] == 1
+        assert result["total"] == 2
+        assert result["done"] == 2
+        assert sidecar.search_segments("Fine", source="ocr")

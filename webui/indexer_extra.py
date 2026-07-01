@@ -1,17 +1,23 @@
-"""Incremental metadata and perceptual-hash indexing pass.
+"""Incremental metadata, perceptual-hash, and OCR indexing passes.
 
-Runs after the existing sentrysearch vector index, as its own stage, and
-never loads the Qwen model: it only shells out to ffprobe and ffmpeg. This
-keeps peak memory bounded (the 24GB ceiling is why qwen2b was chosen over
-the 8B model), since this pass can run either standalone or right after the
+Runs after the existing sentrysearch vector index, as its own stage(s), and
+never loads the Qwen model: it only shells out to ffprobe and ffmpeg, plus
+(for OCR) the on-device Apple Vision recognizer via ocrmac. This keeps peak
+memory bounded (the 24GB ceiling is why qwen2b was chosen over the 8B
+model), since these passes can run either standalone or right after the
 resident search server's vector index without stacking a second model on
 top of it.
 
-For each video not yet recorded in the sidecar, this module probes duration,
+For each video not yet recorded in the sidecar, run() probes duration,
 resolution, and capture date with ffprobe, then computes a perceptual hash
 (a dHash) from one representative mid-point frame. Results are written to
 webui.sidecar so they can back folder scope, filters, duplicate grouping,
 and highlights without re-reading source files at search time.
+
+run_ocr() is a separate, later stage: it samples frames at a fixed interval,
+recognizes any on-screen text with Apple Vision (fully on-device, no
+network), and stores non-empty recognized text with its timestamp in the
+sidecar's segments table for on-screen-text search.
 """
 
 from __future__ import annotations
@@ -24,9 +30,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 from shutil import which
 
+from ocrmac import ocrmac
+
 from webui import sidecar
 
 VIDEO_EXTENSIONS = (".mp4", ".mov")
+
+# How often (in seconds) to sample a frame for OCR, from 0 up to the clip's
+# duration. 2.0s balances catching on-screen text (lower-thirds, captions,
+# signage) against runtime: a 30s clip samples ~15 frames, each running a
+# local Vision recognition call.
+OCR_FRAME_INTERVAL_SEC = 2.0
+
+# OCR frames are downscaled to this width (height scales to preserve aspect
+# ratio) before recognition. Text recognition does not need full resolution,
+# and a smaller frame extracts and processes faster than the phash pass's
+# tiny 9x8 thumbnail would be legible at (OCR needs enough pixels to read
+# text, unlike the dHash comparison, which only needs relative brightness).
+_OCR_FRAME_WIDTH = 640
 
 # dHash parameters: downscale to (HASH_SIZE + 1) x HASH_SIZE grayscale, then
 # compare each pixel to its right neighbor. 8x8 (64 bits, 16 hex chars) is a
@@ -213,6 +234,95 @@ def probe_metadata(path: Path | str) -> dict:
     }
 
 
+def _extract_frame_at(path: Path, out_path: Path, timestamp: float) -> bool:
+    """Extract one frame from *path* at *timestamp* seconds to *out_path*.
+
+    Same ffmpeg-seek approach as _extract_mid_frame, generalized to an
+    arbitrary timestamp instead of always the clip's midpoint, and
+    downscaled to _OCR_FRAME_WIDTH (preserving aspect ratio) rather than the
+    phash pass's tiny comparison thumbnail, since OCR needs enough pixels to
+    read text. Returns whether the extraction produced a file.
+    """
+    subprocess.run(
+        [
+            _ffmpeg_bin(),
+            "-y",
+            "-ss",
+            str(max(0.0, timestamp)),
+            "-i",
+            str(path),
+            "-frames:v",
+            "1",
+            "-vf",
+            f"scale={_OCR_FRAME_WIDTH}:-1",
+            str(out_path),
+        ],
+        capture_output=True,
+    )
+    return out_path.exists()
+
+
+def _recognize_frame_text(frame_path: Path) -> str:
+    """Run Apple Vision on *frame_path* and return the joined recognized text.
+
+    Fully on-device: ocrmac.OCR wraps the macOS Vision framework, so no
+    frame or footage data ever leaves the machine. Joins every recognized
+    text piece (ocrmac returns a list of (text, confidence, bbox) tuples)
+    with a space, in the order Vision returns them, into one string per
+    frame; run_ocr strips and empty-checks the result. This thin wrapper is
+    also the seam tests monkeypatch to avoid depending on real Vision output.
+    """
+    results = ocrmac.OCR(str(frame_path)).recognize()
+    pieces = [text for text, _confidence, _bbox in results]
+    return " ".join(pieces)
+
+
+def _sample_timestamps(duration: float) -> list[float]:
+    """Return the frame timestamps to sample for OCR: 0, OCR_FRAME_INTERVAL_SEC,
+    2 * OCR_FRAME_INTERVAL_SEC, ... up to *duration*.
+
+    A duration of 0 or less (probe failed to report one, or a 0-length
+    clip) still samples a single frame at t=0 rather than sampling nothing,
+    mirroring _extract_mid_frame's same tolerance for an unreported
+    duration.
+    """
+    if duration <= 0:
+        return [0.0]
+    timestamps = []
+    t = 0.0
+    while t < duration:
+        timestamps.append(t)
+        t += OCR_FRAME_INTERVAL_SEC
+    return timestamps
+
+
+def _ocr_file(path: Path, duration: float) -> None:
+    """Sample frames across *path* and store any recognized on-screen text.
+
+    Consecutive sampled frames with identical recognized text are stored
+    only once (on-screen text, such as a lower-third or caption, typically
+    persists across several sampled frames); a change in text, or text
+    reappearing after a blank/different frame, is stored again. A frame
+    with no legible text is simply skipped, not stored as an empty segment.
+    Does not itself mark the file ocr_done; the caller (run_ocr) does that
+    once this returns without raising, whether or not any text was found.
+    """
+    resolved = str(path.resolve())
+    last_kept_text: str | None = None
+    with tempfile.TemporaryDirectory() as tmp:
+        frame_path = Path(tmp) / "frame.png"
+        for t in _sample_timestamps(duration):
+            if not _extract_frame_at(path, frame_path, t):
+                continue
+            text = _recognize_frame_text(frame_path).strip()
+            if not text:
+                continue
+            if text == last_kept_text:
+                continue
+            sidecar.add_segment(resolved, start=t, end=t, source="ocr", text=text)
+            last_kept_text = text
+
+
 def _iter_video_files(root: Path):
     """Yield video files under *root*, sorted for deterministic progress."""
     files = [
@@ -288,6 +398,64 @@ def run(root: str | Path, progress_cb=None) -> dict:
     return {"done": done, "total": total, "failed": failed}
 
 
+def run_ocr(root: str | Path, progress_cb=None) -> dict:
+    """Walk *root* and record on-screen text (with timestamps) for files not
+    yet marked ocr_done in the sidecar.
+
+    Mirrors run()'s shape and resilience, as its own later stage: skips any
+    file already ocr_done (incremental, so a full library can be re-run
+    after every reindex without re-OCRing footage that has not changed),
+    samples frames every OCR_FRAME_INTERVAL_SEC seconds, and stores each
+    non-empty, non-duplicate recognized text via sidecar.add_segment. A file
+    with no legible text anywhere is still marked ocr_done, so it is not
+    retried every run; only a file that raises during probing, frame
+    extraction, or recognition is left unmarked; per-file failure isolation
+    guarantees. *progress_cb*, if given, is called with stage="ocr", done,
+    total on every file processed (including skips and failures).
+
+    This pass never loads the Qwen model: probing here is a lightweight
+    ffprobe duration lookup (not the full probe_metadata(), which also
+    computes a phash), and recognition is Apple Vision via ocrmac, entirely
+    on-device. Runs independently of the metadata pass (it does not require
+    run() to have already recorded a files row for a clip; it probes its own
+    duration), but mark_ocr_done() only takes effect on a files row that
+    exists, so a file with no row yet gets a bare one inserted first, never
+    overwriting metadata run() already recorded (upsert_file() would null
+    out an existing row's other columns, so this only inserts when has_file
+    is False). Returns {"done", "total", "failed"}.
+    """
+    root = Path(root).resolve()
+    sidecar.init_db()
+    all_files = _iter_video_files(root)
+    total = len(all_files)
+    done = 0
+    failed = 0
+    for path in all_files:
+        resolved = str(path.resolve())
+        if not sidecar.is_ocr_done(resolved):
+            try:
+                duration = _extract_duration(_ffprobe_json(path))
+                _ocr_file(path, duration)
+                if not sidecar.has_file(resolved):
+                    # Bare row so mark_ocr_done (an UPDATE) has something to
+                    # set; only when absent, so this never clobbers metadata
+                    # the run() pass already recorded for this file.
+                    sidecar.upsert_file(resolved)
+                sidecar.mark_ocr_done(resolved)
+            except Exception as exc:  # noqa: BLE001
+                # Same resilience philosophy as run(): one unreadable or
+                # unrecognizable file must not abort the rest of the OCR
+                # batch. Leaving it unmarked (not calling mark_ocr_done)
+                # means a later run retries it instead of silently losing
+                # its on-screen text forever.
+                failed += 1
+                print(f"[indexer_extra] OCR skipping {path}: {exc}", file=sys.stderr)
+        done += 1
+        if progress_cb is not None:
+            progress_cb(stage="ocr", done=done, total=total)
+    return {"done": done, "total": total, "failed": failed}
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         print("Usage: python -m webui.indexer_extra <footage_root>")
@@ -299,3 +467,10 @@ if __name__ == "__main__":
     result = run(sys.argv[1], progress_cb=_print_progress)
     if result["failed"]:
         print(f"[indexer_extra] {result['failed']} file(s) failed and were skipped", file=sys.stderr)
+
+    ocr_result = run_ocr(sys.argv[1], progress_cb=_print_progress)
+    if ocr_result["failed"]:
+        print(
+            f"[indexer_extra] OCR: {ocr_result['failed']} file(s) failed and were skipped",
+            file=sys.stderr,
+        )

@@ -111,6 +111,25 @@ CREATE TABLE IF NOT EXISTS favorites (
 """
 
 
+_PER_PASS_TRACKING_COLUMNS = ("ocr_done", "speech_done")
+
+
+def _migrate_per_pass_tracking_columns(con: sqlite3.Connection) -> None:
+    """Add the files.ocr_done/speech_done columns if an older table predates
+    them, without touching existing rows.
+
+    SQLite has no ADD COLUMN IF NOT EXISTS, so this checks PRAGMA
+    table_info(files) first and only runs ALTER TABLE for a column that is
+    actually missing. Both flags default to 0 (not done), so backfilled rows
+    from before this migration are picked up by the OCR and transcript
+    passes on their next run rather than being silently skipped.
+    """
+    existing = {row["name"] for row in con.execute("PRAGMA table_info(files)").fetchall()}
+    for column in _PER_PASS_TRACKING_COLUMNS:
+        if column not in existing:
+            con.execute(f"ALTER TABLE files ADD COLUMN {column} INTEGER DEFAULT 0")
+
+
 def _segments_uses_fts5(con: sqlite3.Connection) -> bool:
     """Return whether the segments table in *con* is the FTS5 virtual table."""
     row = con.execute(
@@ -134,6 +153,7 @@ def init_db() -> None:
     con = connect()
     try:
         con.execute(_SCHEMA_FILES)
+        _migrate_per_pass_tracking_columns(con)
         try:
             con.execute(_SCHEMA_SEGMENTS_FTS5)
         except sqlite3.OperationalError:
@@ -220,6 +240,56 @@ def has_file(path: str) -> bool:
         return row is not None
     finally:
         con.close()
+
+
+def _mark_pass_done(path: str, column: str) -> None:
+    """Set *column* (one of _PER_PASS_TRACKING_COLUMNS) to 1 for *path*.
+
+    A no-op (UPDATE matches zero rows) if *path* has no files row yet: there
+    is nothing to mark done. Callers that need this to stick regardless of
+    whether the metadata pass has already recorded the file are responsible
+    for ensuring a row exists first (see indexer_extra.run_ocr, which
+    inserts a bare row rather than depending on run() having run first).
+    """
+    con = connect()
+    try:
+        con.execute(f"UPDATE files SET {column} = 1 WHERE path = ?", (path,))
+        con.commit()
+    finally:
+        con.close()
+
+
+def _is_pass_done(path: str, column: str) -> bool:
+    """Return whether *column* is set for *path*; False if the row is absent."""
+    con = connect()
+    try:
+        row = con.execute(f"SELECT {column} FROM files WHERE path = ?", (path,)).fetchone()
+        return bool(row[column]) if row is not None else False
+    finally:
+        con.close()
+
+
+def mark_ocr_done(path: str) -> None:
+    """Record that the OCR pass has processed *path* (with or without text
+    found), so it is not re-OCR'd on a later incremental run."""
+    _mark_pass_done(path, "ocr_done")
+
+
+def is_ocr_done(path: str) -> bool:
+    """Return whether the OCR pass has already processed *path*."""
+    return _is_pass_done(path, "ocr_done")
+
+
+def mark_speech_done(path: str) -> None:
+    """Record that the transcript pass has processed *path* (with or
+    without speech found), so it is not re-transcribed on a later
+    incremental run."""
+    _mark_pass_done(path, "speech_done")
+
+
+def is_speech_done(path: str) -> bool:
+    """Return whether the transcript pass has already processed *path*."""
+    return _is_pass_done(path, "speech_done")
 
 
 def list_folders() -> list[str]:

@@ -67,6 +67,131 @@ class TestInitDbIdempotent:
         assert sidecar.has_file("/videos/a.mp4")
 
 
+class TestPerPassTrackingMigration:
+    """ocr_done/speech_done back the incremental OCR and transcript passes:
+    each pass skips a file once its column is set, so a clip with no text
+    or no speech is not reprocessed on every run. SQLite has no ADD COLUMN
+    IF NOT EXISTS, so init_db() must check PRAGMA table_info and only alter
+    an older files table that predates these columns."""
+
+    def test_init_db_adds_ocr_and_speech_done_columns(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        con = sidecar.connect()
+        columns = {row["name"] for row in con.execute("PRAGMA table_info(files)").fetchall()}
+        con.close()
+        assert "ocr_done" in columns
+        assert "speech_done" in columns
+
+    def test_new_rows_default_ocr_and_speech_done_to_zero(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4")
+        con = sidecar.connect()
+        row = con.execute(
+            "SELECT ocr_done, speech_done FROM files WHERE path = ?", ("/videos/a.mp4",)
+        ).fetchone()
+        con.close()
+        assert row["ocr_done"] == 0
+        assert row["speech_done"] == 0
+
+    def test_migration_adds_columns_to_older_db_without_losing_rows(self, isolated_data_dir):
+        """Simulate a pre-M3 database: a files table created without
+        ocr_done/speech_done, already holding a row. Calling init_db() must
+        add the missing columns without disturbing that row."""
+        sidecar, data_dir = isolated_data_dir
+        data_dir.mkdir(parents=True, exist_ok=True)  # normally init_db()'s job
+        con = sidecar.connect()
+        con.execute(
+            """
+            CREATE TABLE files (
+                path TEXT PRIMARY KEY,
+                folder TEXT,
+                duration REAL,
+                captured_at TEXT,
+                captured_approx INTEGER,
+                width INTEGER,
+                height INTEGER,
+                phash TEXT,
+                indexed_at TEXT
+            )
+            """
+        )
+        con.execute(
+            "INSERT INTO files(path, duration, indexed_at) VALUES (?, ?, ?)",
+            ("/videos/old.mp4", 5.0, "2026-01-01T00:00:00"),
+        )
+        con.commit()
+        con.close()
+
+        sidecar.init_db()  # must migrate the older table, not recreate it
+
+        row = sidecar.get_file("/videos/old.mp4")
+        assert row is not None
+        assert row["duration"] == 5.0
+        assert row["indexed_at"] == "2026-01-01T00:00:00"
+        assert row["ocr_done"] == 0
+        assert row["speech_done"] == 0
+
+    def test_migration_is_idempotent(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.init_db()  # must not raise on an already-migrated table
+        con = sidecar.connect()
+        columns = [row["name"] for row in con.execute("PRAGMA table_info(files)").fetchall()]
+        con.close()
+        # Exactly one ocr_done column, not duplicated by a second ALTER.
+        assert columns.count("ocr_done") == 1
+        assert columns.count("speech_done") == 1
+
+
+class TestOcrAndSpeechDoneHelpers:
+    def test_is_ocr_done_false_when_row_absent(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        assert sidecar.is_ocr_done("/videos/missing.mp4") is False
+
+    def test_is_speech_done_false_when_row_absent(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        assert sidecar.is_speech_done("/videos/missing.mp4") is False
+
+    def test_is_ocr_done_false_before_marking(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4")
+        assert sidecar.is_ocr_done("/videos/a.mp4") is False
+
+    def test_mark_ocr_done_roundtrip(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4")
+        sidecar.mark_ocr_done("/videos/a.mp4")
+        assert sidecar.is_ocr_done("/videos/a.mp4") is True
+
+    def test_mark_speech_done_roundtrip(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4")
+        sidecar.mark_speech_done("/videos/a.mp4")
+        assert sidecar.is_speech_done("/videos/a.mp4") is True
+
+    def test_marking_ocr_done_does_not_affect_speech_done(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4")
+        sidecar.mark_ocr_done("/videos/a.mp4")
+        assert sidecar.is_speech_done("/videos/a.mp4") is False
+
+    def test_mark_ocr_done_on_unknown_path_does_not_raise(self, isolated_data_dir):
+        """Marking a path with no files row yet must not error; it simply
+        has no row to update (there is nothing to mark done)."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.mark_ocr_done("/videos/never_indexed.mp4")  # must not raise
+        assert sidecar.is_ocr_done("/videos/never_indexed.mp4") is False
+
+
 class TestUpsertAndGetFile:
     def test_roundtrip_all_fields(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
