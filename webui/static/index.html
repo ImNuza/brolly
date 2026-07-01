@@ -182,6 +182,11 @@
     margin-left: auto;
   }
   .clear-filters-btn:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+  .group-toggle { cursor: pointer; user-select: none; }
+  .group-toggle input[type="checkbox"] {
+    width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer;
+  }
+  .group-toggle .lbl { cursor: pointer; }
 
   /* Results meta line */
   .results-head {
@@ -259,6 +264,48 @@
     cursor: pointer; transition: all 0.16s ease;
   }
   .icon-btn:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+
+  /* Secondary matched ranges: small clickable timecodes below the meta row */
+  .ranges-row {
+    display: flex; flex-wrap: wrap; gap: 6px; padding: 0 14px 14px;
+  }
+  .range-chip {
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+    background: var(--bg-3); border: 1px solid var(--line); border-radius: 6px;
+    padding: 3px 8px; cursor: pointer; transition: all 0.16s ease;
+  }
+  .range-chip:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+
+  /* Duplicate/best-take grouping */
+  .takes-badge {
+    position: absolute; top: 10px; right: 10px;
+    font-family: var(--mono); font-size: 11px; font-weight: 500;
+    padding: 4px 8px; border-radius: 6px;
+    background: rgba(10,10,12,0.7); backdrop-filter: blur(6px);
+    border: 1px solid var(--line-2);
+    color: var(--accent-2);
+    cursor: pointer;
+  }
+  .takes-badge:hover { color: var(--text); border-color: var(--accent); }
+  .takes-panel {
+    padding: 0 14px 14px; display: none; flex-direction: column; gap: 8px;
+  }
+  .takes-panel.open-takes { display: flex; }
+  .take-row {
+    display: flex; align-items: center; gap: 10px;
+    background: var(--bg-3); border: 1px solid var(--line); border-radius: 9px;
+    padding: 7px 10px; cursor: pointer; transition: all 0.16s ease;
+  }
+  .take-row:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .take-row img {
+    width: 56px; height: 32px; object-fit: cover; border-radius: 5px; flex: none;
+    background: #000;
+  }
+  .take-row .take-name {
+    font-family: var(--mono); font-size: 12px; color: var(--text);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1;
+  }
+  .take-row .take-score { font-family: var(--mono); font-size: 11px; color: var(--faint); flex: none; }
 
   /* States */
   .state { text-align: center; padding: 80px 20px; color: var(--faint); }
@@ -381,6 +428,11 @@
           <option value="2160">2160p</option>
         </select>
       </div>
+      <div class="sep"></div>
+      <label class="grp group-toggle">
+        <input id="fGroup" type="checkbox" />
+        <span class="lbl">Group takes</span>
+      </label>
       <button class="clear-filters-btn" id="clearFilters">Clear filters</button>
     </div>
 
@@ -407,6 +459,7 @@
           <div class="vsub" id="vsub"></div>
         </div>
         <div class="vacts">
+          <button class="btn" id="vcopytc"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg> Copy timecode</button>
           <button class="btn" id="vcopy"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> Copy path</button>
           <button class="btn primary" id="vreveal"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg> Reveal in Finder</button>
         </div>
@@ -449,6 +502,18 @@
     s = Math.round(s || 0);
     const m = Math.floor(s / 60), r = s % 60;
     return m + ":" + String(r).padStart(2, "0");
+  }
+
+  // HH:MM:SS.mmm, the standard timecode format copy-timecode places on the
+  // clipboard, so it can be pasted straight into an editor's go-to-time field.
+  function fmtTimecode(s) {
+    s = Math.max(0, s || 0);
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = Math.floor(s % 60);
+    const ms = Math.round((s - Math.floor(s)) * 1000);
+    return String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0") + ":" +
+      String(sec).padStart(2, "0") + "." + String(ms).padStart(3, "0");
   }
 
   async function refreshStatus() {
@@ -519,6 +584,14 @@
     return Object.keys(params).length > 0;
   }
 
+  // group is a display preference (collapse near-duplicate takes), not a
+  // scope/filter: it never removes a clip from the candidate set, so it is
+  // read separately from scopeAndFilterParams() and left out of the
+  // hasActiveFilters() check that drives the "no matches in scope" message.
+  function groupParam() {
+    return $("fGroup").checked ? { group: "true" } : {};
+  }
+
   async function run() {
     const q = $("q").value.trim();
     if (!q) return;
@@ -527,7 +600,7 @@
     $("rn").textContent = "searching...";
     stage.innerHTML = skeletons(8);
     const filterParams = scopeAndFilterParams();
-    const search = new URLSearchParams({ q, n: "24", ...filterParams });
+    const search = new URLSearchParams({ q, n: "24", ...filterParams, ...groupParam() });
     try {
       const r = await fetch("/api/search?" + search.toString());
       const data = await r.json();
@@ -550,6 +623,8 @@
     grid.className = "grid";
     results.forEach((res, i) => {
       const scoreClass = res.score >= 0.5 ? "hi" : res.score >= 0.4 ? "mid" : "";
+      const takeCount = res.take_count || 1;
+      const secondaryRanges = (res.ranges || []).slice(1);
       const card = document.createElement("div");
       card.className = "card";
       card.style.animationDelay = (i * 45) + "ms";
@@ -557,31 +632,96 @@
         '<div class="thumb">' +
           '<img loading="lazy" alt="' + res.filename + '" src="' + res.thumb + '" />' +
           '<div class="score ' + scoreClass + '">' + res.score.toFixed(2) + '</div>' +
+          (takeCount > 1
+            ? '<div class="takes-badge" data-act="toggle-takes">' + takeCount + ' takes</div>'
+            : '') +
           '<div class="dur">' + fmtDur(res.duration) + '</div>' +
           '<div class="play"><span><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span></div>' +
         '</div>' +
         '<div class="meta">' +
           '<span class="name">' + res.filename + '</span>' +
           '<span class="acts">' +
+            '<button class="icon-btn" title="Copy timecode" data-act="copy-timecode"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg></button>' +
             '<button class="icon-btn" title="Reveal in Finder" data-act="reveal"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></button>' +
             '<button class="icon-btn" title="Copy path" data-act="copy"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>' +
           '</span>' +
-        '</div>';
+        '</div>' +
+        (secondaryRanges.length ? renderRangesRow(secondaryRanges) : '') +
+        (takeCount > 1 ? renderTakesPanel(res.takes || []) : '');
       card.querySelector("img").addEventListener("load", (e) => e.target.classList.add("loaded"));
-      card.querySelector(".thumb").addEventListener("click", () => openViewer(res));
+      card.querySelector(".thumb").addEventListener("click", (e) => {
+        if (e.target.closest('[data-act="toggle-takes"]')) return;
+        openViewer(res);
+      });
       card.querySelector('[data-act="reveal"]').addEventListener("click", (e) => { e.stopPropagation(); reveal(res.file); });
       card.querySelector('[data-act="copy"]').addEventListener("click", (e) => { e.stopPropagation(); copyPath(res.file); });
+      card.querySelector('[data-act="copy-timecode"]').addEventListener("click", (e) => { e.stopPropagation(); copyTimecode(res.start); });
+      const takesBadge = card.querySelector('[data-act="toggle-takes"]');
+      if (takesBadge) {
+        takesBadge.addEventListener("click", (e) => {
+          e.stopPropagation();
+          card.querySelector(".takes-panel").classList.toggle("open-takes");
+        });
+      }
+      card.querySelectorAll(".range-chip").forEach((chip) => {
+        chip.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openViewer(res, parseFloat(chip.dataset.start));
+        });
+      });
+      card.querySelectorAll(".take-row").forEach((row) => {
+        row.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const take = res.takes[parseInt(row.dataset.takeIndex, 10)];
+          if (take) openViewer(take);
+        });
+      });
       grid.appendChild(card);
     });
     stage.innerHTML = "";
     stage.appendChild(grid);
   }
 
-  function openViewer(res) {
+  // Secondary matched ranges (everything past the best/primary range) as
+  // small clickable timecodes that reseek the preview to that moment.
+  function renderRangesRow(secondaryRanges) {
+    let h = '<div class="ranges-row">';
+    secondaryRanges.forEach((r) => {
+      h += '<span class="range-chip" data-start="' + r.start + '" title="score ' +
+        r.score.toFixed(2) + '">' + fmtTimecode(r.start) + '</span>';
+    });
+    return h + '</div>';
+  }
+
+  // Collapsed by default (see .takes-panel's display:none base rule in the
+  // stylesheet); the "N takes" badge toggles the open-takes class to reveal it.
+  function renderTakesPanel(takes) {
+    let h = '<div class="takes-panel">';
+    takes.forEach((t, i) => {
+      h += '<div class="take-row" data-take-index="' + i + '">' +
+        '<img loading="lazy" alt="' + t.filename + '" src="' + t.thumb + '" />' +
+        '<span class="take-name">' + t.filename + '</span>' +
+        '<span class="take-score">' + t.score.toFixed(2) + '</span>' +
+        '</div>';
+    });
+    return h + '</div>';
+  }
+
+  function openViewer(res, seekStart) {
     current = res;
+    const start = seekStart !== undefined ? seekStart : res.start;
     $("vname").textContent = res.filename;
-    $("vsub").textContent = "score " + res.score.toFixed(2) + "  ·  " + fmtDur(res.duration) + "  ·  " + res.file;
-    $("vplayer").src = res.preview;
+    $("vsub").textContent = "score " + res.score.toFixed(2) + "  ·  " + fmtDur(res.duration) +
+      "  ·  " + fmtTimecode(start) + "  ·  " + res.file;
+    const player = $("vplayer");
+    player.src = res.preview;
+    // Seek to the matched moment once metadata is loaded, rather than
+    // playing from the clip head: currentTime is only meaningful after the
+    // browser knows the video's duration.
+    player.addEventListener("loadedmetadata", function seekToMatch() {
+      player.currentTime = start;
+      player.removeEventListener("loadedmetadata", seekToMatch);
+    });
     $("modal").classList.add("open");
   }
   function closeViewer() {
@@ -599,11 +739,15 @@
     try { await navigator.clipboard.writeText(file); toast("Path copied"); }
     catch (e) { toast("Copy failed"); }
   }
+  async function copyTimecode(start) {
+    try { await navigator.clipboard.writeText(fmtTimecode(start)); toast("Timecode copied"); }
+    catch (e) { toast("Copy failed"); }
+  }
 
   $("go").onclick = run;
   $("q").addEventListener("keydown", (e) => { if (e.key === "Enter") run(); });
   $("clearFilters").onclick = clearFilters;
-  ["fFolder", "fMinDur", "fMaxDur", "fAfter", "fBefore", "fMinRes"].forEach((id) => {
+  ["fFolder", "fMinDur", "fMaxDur", "fAfter", "fBefore", "fMinRes", "fGroup"].forEach((id) => {
     $(id).addEventListener("change", () => { if ($("q").value.trim()) run(); });
   });
   $("mclose").onclick = closeViewer;
@@ -611,6 +755,7 @@
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeViewer(); });
   $("vcopy").onclick = () => current && copyPath(current.file);
   $("vreveal").onclick = () => current && reveal(current.file);
+  $("vcopytc").onclick = () => current && copyTimecode($("vplayer").currentTime);
 
   $("reindex").onclick = async () => {
     if (!confirm("Re-index the footage folder? This scans for new clips and can take a while.")) return;

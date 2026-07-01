@@ -44,12 +44,20 @@ THUMB_DIR = CACHE_DIR / "thumbs"
 PREVIEW_DIR = CACHE_DIR / "previews"
 WEB_DIR = Path(__file__).parent / "static"
 
-# /api/search over-fetches from the store when a folder scope or filter is
-# active, since post-filtering can only drop candidates, never add them.
-# Without over-fetching, a narrow filter could return fewer than n results
-# even though enough matching clips exist further down the candidate list.
+# /api/search always over-fetches from the store, since post-processing
+# (per-file grouping, and any active folder scope or filter) can only drop
+# or collapse candidates, never add them. Without over-fetching, grouping
+# several chunk hits from the same clip, or a narrow filter, could return
+# fewer than n results even though enough matching clips exist further down
+# the candidate list.
 OVERFETCH = 5
 MAX_CANDIDATES = 200
+
+# Two files cluster as duplicate takes when their dHash Hamming distance is
+# at or below this many differing bits (out of 64 for a 16-hex-char dHash).
+# Tunable: raise it to group looser near-duplicates, lower it to only merge
+# near-identical frames.
+DUP_HAMMING_THRESHOLD = 10
 
 
 def _ffmpeg_bin() -> str:
@@ -206,6 +214,135 @@ def _hit_passes_filters(
     return True
 
 
+def _range_dict(start: float, end: float, score: float) -> dict:
+    """Build one {start, end, score} entry for a result's `ranges` list,
+    rounded consistently with the top-level start/end/score fields."""
+    return {
+        "start": start,
+        "end": end,
+        "score": round(float(score), 3),
+    }
+
+
+def _build_result(file: str, ranges: list[dict]) -> dict:
+    """Build one per-file search result from *file* and its already
+    best-first-sorted `ranges` list.
+
+    The primary start/end/score/duration/thumb come from ranges[0], the
+    best-scoring matched chunk in that file; `ranges` carries every matched
+    chunk so the caller can surface secondary matches.
+    """
+    best = ranges[0]
+    start = best["start"]
+    end = best["end"]
+    mid = start + max(0.0, end - start) / 2
+    return {
+        "file": file,
+        "filename": os.path.basename(file),
+        "start": start,
+        "end": end,
+        "duration": round(max(0.0, end - start), 2),
+        "score": best["score"],
+        "thumb": f"/api/thumb?file={quote(file)}&t={mid:.2f}",
+        "preview": f"/api/preview?file={quote(file)}",
+        "ranges": ranges,
+    }
+
+
+def _group_hits_by_file(hits: list[dict]) -> list[dict]:
+    """Group already-filtered chunk hits by source_file into one result per
+    file, then rank the files by their best score, descending.
+
+    Each file's ranges are sorted best score first; the first range's
+    start/end/score become the result's primary start/end/score, matching
+    the single-chunk behavior this replaces. Insertion order (first hit seen
+    per file) seeds the per-file order before the final sort, so the sort is
+    the only thing that determines the returned order.
+    """
+    by_file: dict[str, list[dict]] = {}
+    for h in hits:
+        f = h["source_file"]
+        by_file.setdefault(f, []).append(
+            _range_dict(float(h["start_time"]), float(h["end_time"]), h["score"])
+        )
+
+    results = []
+    for f, ranges in by_file.items():
+        ranges.sort(key=lambda r: r["score"], reverse=True)
+        results.append(_build_result(f, ranges))
+    results.sort(key=lambda r: r["score"], reverse=True)
+    return results
+
+
+def _hamming(a_hex: str | None, b_hex: str | None) -> int | None:
+    """Return the bit distance between two dHash hex strings, or None if
+    either is missing or empty.
+
+    A missing/empty phash means "not groupable": it never returns 0 (which
+    would wrongly imply an exact match), so callers must treat None as
+    "cannot cluster this pair" rather than "identical".
+    """
+    if not a_hex or not b_hex:
+        return None
+    return bin(int(a_hex, 16) ^ int(b_hex, 16)).count("1")
+
+
+def _take_dict(result: dict) -> dict:
+    """Compact form of a per-file result for a duplicate cluster's `takes`
+    list: just enough to render and open the clip, without repeating its
+    full `ranges` list."""
+    return {
+        "file": result["file"],
+        "filename": result["filename"],
+        "score": result["score"],
+        "thumb": result["thumb"],
+        "preview": result["preview"],
+    }
+
+
+def _cluster_duplicate_takes(results: list[dict]) -> list[dict]:
+    """Greedily cluster *results* (already ranked best score first) into
+    duplicate-take groups using each file's sidecar phash.
+
+    Two results cluster together when their Hamming distance is at or below
+    DUP_HAMMING_THRESHOLD. A missing/empty phash is never groupable, so that
+    file always stays its own singleton cluster. Since results are already
+    sorted best score first, the first result added to a cluster is its
+    highest-scoring member and becomes the representative; the rest go in
+    `takes`. This is a simple greedy pass (each result joins the first
+    cluster it is close enough to), not exhaustive clustering: good enough
+    for the small candidate sets /api/search returns, so it is not worth
+    over-engineering into a full clustering algorithm.
+    """
+    phashes = [sidecar.get_file(r["file"]) for r in results]
+    phashes = [m.get("phash") if m else None for m in phashes]
+
+    clusters: list[dict] = []  # each: {"representative": result, "takes": [result, ...]}
+    for result, phash in zip(results, phashes):
+        placed = False
+        if phash:
+            for cluster in clusters:
+                if cluster["phash"] is None:
+                    continue
+                distance = _hamming(phash, cluster["phash"])
+                if distance is not None and distance <= DUP_HAMMING_THRESHOLD:
+                    cluster["takes"].append(result)
+                    placed = True
+                    break
+        if not placed:
+            clusters.append({"phash": phash, "representative": result, "takes": []})
+
+    grouped = []
+    for cluster in clusters:
+        rep = dict(cluster["representative"])
+        take_count = 1 + len(cluster["takes"])
+        rep["take_count"] = take_count
+        if cluster["takes"]:
+            rep["takes"] = [_take_dict(t) for t in cluster["takes"]]
+        grouped.append(rep)
+    return grouped
+
+
 # --- Routes ---------------------------------------------------------------
 
 
@@ -229,6 +366,7 @@ def search(
     after: str | None = None,
     before: str | None = None,
     min_res: int | None = None,
+    group: bool = False,
 ) -> dict:
     q = (q or "").strip()
     if not q:
@@ -241,37 +379,28 @@ def search(
     )
 
     embedding = state.embedder.embed_query(q)
-    # Over-fetch when filtering, since post-filtering can only drop
-    # candidates: asking the store for just n would under-fill the result
-    # set whenever some of those n candidates fail a filter.
-    n_results = min(n * OVERFETCH, MAX_CANDIDATES) if filters_active else n
+    # Always over-fetch: per-file grouping collapses multiple chunk hits from
+    # the same clip into one result, and an active filter can additionally
+    # drop candidates outright. Either way, post-processing can only shrink
+    # the n chunk hits down to fewer than n file results, never grow them, so
+    # asking the store for just n would under-fill the result set whenever
+    # some of the top n chunks share a file or fail a filter.
+    n_results = min(n * OVERFETCH, MAX_CANDIDATES)
     hits = state.store.search(embedding, n_results=n_results)
 
-    results = []
-    for h in hits:
-        f = h["source_file"]
-        if filters_active and not _hit_passes_filters(
-            f, folder=folder, min_dur=min_dur, max_dur=max_dur,
+    passing_hits = [
+        h for h in hits
+        if not filters_active or _hit_passes_filters(
+            h["source_file"], folder=folder, min_dur=min_dur, max_dur=max_dur,
             after=after, before=before, min_res=min_res,
-        ):
-            continue
-        start = float(h["start_time"])
-        end = float(h["end_time"])
-        mid = start + max(0.0, end - start) / 2
-        results.append(
-            {
-                "file": f,
-                "filename": os.path.basename(f),
-                "start": start,
-                "end": end,
-                "duration": round(max(0.0, end - start), 2),
-                "score": round(float(h["score"]), 3),
-                "thumb": f"/api/thumb?file={quote(f)}&t={mid:.2f}",
-                "preview": f"/api/preview?file={quote(f)}",
-            }
         )
-        if len(results) >= n:
-            break
+    ]
+    # Group by file (one result per clip, ranked by that clip's best chunk),
+    # then trim to n FILES, not n chunks, so a clip that matched several
+    # times still only takes one of the n result slots.
+    results = _group_hits_by_file(passing_hits)[:n]
+    if group:
+        results = _cluster_duplicate_takes(results)
     return {"query": q, "results": results}
 
 

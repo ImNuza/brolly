@@ -130,9 +130,10 @@ class TestApiSearchDefaultBehaviorUnchanged:
     def test_unfiltered_unscoped_search_response_shape(
         self, app_module, isolated_data_dir, client, monkeypatch
     ):
-        """The default /api/search?q=... response must be byte-for-byte the
-        same shape as before this change: {query, results: [{file, filename,
-        start, end, duration, score, thumb, preview}]}."""
+        """The default /api/search?q=... response keeps the documented
+        per-hit fields from before this change ({file, filename, start, end,
+        duration, score, thumb, preview}) plus the new `ranges` list added by
+        per-file grouping: {query, results: [{..., ranges}]}."""
         sidecar = isolated_data_dir
         sidecar.upsert_file(
             "/videos/a.mp4", folder=".", duration=6.0,
@@ -151,6 +152,7 @@ class TestApiSearchDefaultBehaviorUnchanged:
         result = data["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
+            "ranges",
         }
         assert result["file"] == "/videos/a.mp4"
         assert result["filename"] == "a.mp4"
@@ -158,6 +160,7 @@ class TestApiSearchDefaultBehaviorUnchanged:
         assert result["end"] == 4.0
         assert result["duration"] == 3.0
         assert result["score"] == 0.87
+        assert result["ranges"] == [{"start": 1.0, "end": 4.0, "score": 0.87}]
 
     def test_empty_query_returns_empty_results(self, app_module, isolated_data_dir, client, monkeypatch):
         _install_fakes(app_module, monkeypatch, [])
@@ -668,11 +671,14 @@ class TestApiSearchOverfetchTrimsToN:
 
         assert captured_n_results["value"] > 5
 
-    def test_store_search_uses_plain_n_when_no_filter_or_folder_is_active(
+    def test_store_search_overfetches_even_with_no_filter_or_folder_active(
         self, app_module, isolated_data_dir, client, monkeypatch
     ):
-        """No point over-fetching when nothing will be dropped: the default,
-        unscoped, unfiltered path asks the store for exactly n."""
+        """Per-file grouping runs unconditionally (M2.2), and it can drop
+        candidates down to fewer than n file results all on its own, e.g.
+        several of the top n chunks sharing one clip. So even the default,
+        unscoped, unfiltered path must still over-fetch, the same as an
+        active filter would, rather than asking the store for exactly n."""
         captured_n_results = {}
 
         class RecordingStore(FakeStore):
@@ -685,4 +691,325 @@ class TestApiSearchOverfetchTrimsToN:
 
         client.get("/api/search", params={"q": "q", "n": 5})
 
-        assert captured_n_results["value"] == 5
+        assert captured_n_results["value"] > 5
+
+
+# ---------------------------------------------------------------------------
+# /api/search: per-file grouping (M2.2)
+# ---------------------------------------------------------------------------
+
+
+class TestApiSearchPerFileGrouping:
+    def test_multiple_chunk_hits_for_same_file_collapse_to_one_result(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """A file that matched at three different moments must appear once,
+        with `ranges` holding every matched chunk sorted best score first,
+        and the primary start/end/score taken from the best-scoring chunk."""
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/multi.mp4", folder=".", duration=30.0)
+        hits = [
+            _hit("/videos/multi.mp4", 10.0, 13.0, 0.7),
+            _hit("/videos/multi.mp4", 1.0, 4.0, 0.92),
+            _hit("/videos/multi.mp4", 20.0, 22.0, 0.81),
+        ]
+        _install_fakes(app_module, monkeypatch, hits)
+
+        resp = client.get("/api/search", params={"q": "q"})
+
+        assert resp.status_code == 200
+        results = resp.json()["results"]
+        assert len(results) == 1
+        result = results[0]
+        assert result["file"] == "/videos/multi.mp4"
+        assert result["start"] == 1.0
+        assert result["end"] == 4.0
+        assert result["score"] == 0.92
+        assert result["duration"] == 3.0
+        assert result["ranges"] == [
+            {"start": 1.0, "end": 4.0, "score": 0.92},
+            {"start": 20.0, "end": 22.0, "score": 0.81},
+            {"start": 10.0, "end": 13.0, "score": 0.7},
+        ]
+
+    def test_single_chunk_file_has_a_single_entry_ranges_list(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/one.mp4", folder=".", duration=5.0)
+        hits = [_hit("/videos/one.mp4", 0.0, 5.0, 0.6)]
+        _install_fakes(app_module, monkeypatch, hits)
+
+        resp = client.get("/api/search", params={"q": "q"})
+
+        result = resp.json()["results"][0]
+        assert result["ranges"] == [{"start": 0.0, "end": 5.0, "score": 0.6}]
+
+    def test_thumb_uses_best_ranges_midpoint(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """thumb keeps using the best matched range's midpoint, same as a
+        single-chunk result before this change, just computed from the best
+        of several ranges instead of the file's only chunk."""
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/multi.mp4", folder=".", duration=30.0)
+        hits = [
+            _hit("/videos/multi.mp4", 10.0, 13.0, 0.7),
+            _hit("/videos/multi.mp4", 2.0, 6.0, 0.95),
+        ]
+        _install_fakes(app_module, monkeypatch, hits)
+
+        resp = client.get("/api/search", params={"q": "q"})
+
+        result = resp.json()["results"][0]
+        # Best range is 2.0-6.0, midpoint 4.0.
+        assert "t=4.00" in result["thumb"]
+
+    def test_per_file_ranking_and_trim_to_n_files_not_n_chunks(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """Seed more distinct files than n, each with multiple chunk hits, and
+        confirm the endpoint returns exactly n FILE results (not n chunks),
+        ordered by each file's best score, descending."""
+        sidecar = isolated_data_dir
+        hits = []
+        for i in range(8):
+            path = f"/videos/clip{i:03d}.mp4"
+            sidecar.upsert_file(path, folder=".", duration=10.0)
+            best_score = 0.9 - i * 0.05
+            # Two chunks per file so grouping is exercised, not just single-hit passthrough.
+            hits.append(_hit(path, 0.0, 3.0, best_score))
+            hits.append(_hit(path, 5.0, 7.0, best_score - 0.1))
+
+        _install_fakes(app_module, monkeypatch, hits)
+
+        resp = client.get("/api/search", params={"q": "q", "n": 3})
+
+        results = resp.json()["results"]
+        assert len(results) == 3
+        assert [r["file"] for r in results] == [
+            "/videos/clip000.mp4", "/videos/clip001.mp4", "/videos/clip002.mp4",
+        ]
+
+    def test_folder_scope_composes_with_per_file_grouping(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """A folder scope must still drop out-of-scope files after grouping,
+        and an in-scope file's multiple chunk hits must still collapse."""
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/shoot-a/in.mp4", folder="shoot-a", duration=10.0)
+        sidecar.upsert_file("/videos/shoot-b/out.mp4", folder="shoot-b", duration=10.0)
+        hits = [
+            _hit("/videos/shoot-a/in.mp4", 0.0, 2.0, 0.7),
+            _hit("/videos/shoot-a/in.mp4", 5.0, 7.0, 0.9),
+            _hit("/videos/shoot-b/out.mp4", 0.0, 2.0, 0.95),
+        ]
+        _install_fakes(app_module, monkeypatch, hits)
+
+        resp = client.get("/api/search", params={"q": "q", "folder": "shoot-a"})
+
+        results = resp.json()["results"]
+        assert len(results) == 1
+        assert results[0]["file"] == "/videos/shoot-a/in.mp4"
+        assert results[0]["score"] == 0.9
+        assert len(results[0]["ranges"]) == 2
+
+    def test_duration_filter_composes_with_per_file_grouping(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/short.mp4", folder=".", duration=2.0)
+        sidecar.upsert_file("/videos/long.mp4", folder=".", duration=20.0)
+        hits = [
+            _hit("/videos/short.mp4", 0.0, 1.0, 0.95),
+            _hit("/videos/long.mp4", 0.0, 3.0, 0.8),
+            _hit("/videos/long.mp4", 8.0, 10.0, 0.6),
+        ]
+        _install_fakes(app_module, monkeypatch, hits)
+
+        resp = client.get("/api/search", params={"q": "q", "min_dur": 5.0})
+
+        results = resp.json()["results"]
+        assert [r["file"] for r in results] == ["/videos/long.mp4"]
+        assert len(results[0]["ranges"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# _hamming: bit distance between two dHash hex strings
+# ---------------------------------------------------------------------------
+
+
+class TestHamming:
+    def test_identical_strings_have_zero_distance(self, app_module):
+        assert app_module._hamming("ffffffffffffffff", "ffffffffffffffff") == 0
+
+    def test_one_bit_difference(self, app_module):
+        assert app_module._hamming("ffffffffffffffff", "fffffffffffffffe") == 1
+
+    def test_completely_opposite_bits(self, app_module):
+        assert app_module._hamming("ffffffffffffffff", "0000000000000000") == 64
+
+    def test_known_partial_distance(self, app_module):
+        assert app_module._hamming("00000000000000ff", "ff00000000000000") == 16
+
+    def test_missing_phash_is_not_groupable(self, app_module):
+        """A None phash never matches anything, including another None,
+        since there is nothing to compare; callers must treat this as
+        'not groupable' rather than a valid zero-distance comparison."""
+        assert app_module._hamming(None, "ffffffffffffffff") is None
+        assert app_module._hamming("ffffffffffffffff", None) is None
+        assert app_module._hamming(None, None) is None
+
+    def test_empty_phash_is_not_groupable(self, app_module):
+        assert app_module._hamming("", "ffffffffffffffff") is None
+        assert app_module._hamming("ffffffffffffffff", "") is None
+
+
+# ---------------------------------------------------------------------------
+# /api/search: group=true duplicate/best-take clustering (M2.2)
+# ---------------------------------------------------------------------------
+
+
+class TestApiSearchDuplicateGrouping:
+    # near_a and near_b differ by 3 bits (within DUP_HAMMING_THRESHOLD=10);
+    # far differs from both by roughly 53-54 bits (well outside it).
+    NEAR_A = "a1b2c3d4e5f60718"
+    NEAR_B = "a1b2c3d4e5f6071f"
+    FAR = "5e4d3c2b1a0f9e8d"
+
+    def _seed(self, sidecar):
+        sidecar.upsert_file("/videos/take1.mp4", folder=".", duration=5.0, phash=self.NEAR_A)
+        sidecar.upsert_file("/videos/take2.mp4", folder=".", duration=5.0, phash=self.NEAR_B)
+        sidecar.upsert_file("/videos/different.mp4", folder=".", duration=5.0, phash=self.FAR)
+
+    def _hits(self):
+        return [
+            _hit("/videos/take1.mp4", 0.0, 5.0, 0.95),
+            _hit("/videos/take2.mp4", 0.0, 5.0, 0.9),
+            _hit("/videos/different.mp4", 0.0, 5.0, 0.85),
+        ]
+
+    def test_group_false_returns_every_file_uncollapsed(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        self._seed(sidecar)
+        _install_fakes(app_module, monkeypatch, self._hits())
+
+        resp = client.get("/api/search", params={"q": "q", "group": "false"})
+
+        results = resp.json()["results"]
+        assert len(results) == 3
+        for r in results:
+            assert "takes" not in r
+
+    def test_group_true_collapses_near_duplicate_takes(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        self._seed(sidecar)
+        _install_fakes(app_module, monkeypatch, self._hits())
+
+        resp = client.get("/api/search", params={"q": "q", "group": "true"})
+
+        results = resp.json()["results"]
+        assert len(results) == 2
+
+        representative = next(r for r in results if r["file"] == "/videos/take1.mp4")
+        assert representative["take_count"] == 2
+        assert representative["score"] == 0.95
+        take_files = [t["file"] for t in representative["takes"]]
+        assert take_files == ["/videos/take2.mp4"]
+
+        far_result = next(r for r in results if r["file"] == "/videos/different.mp4")
+        assert far_result.get("take_count", 1) == 1
+        assert "takes" not in far_result or far_result["takes"] == []
+
+    def test_group_true_representative_is_the_highest_scoring_take(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """The representative is whichever take scores highest for the
+        CURRENT query, not a fixed file. Swap the scores of take1/take2 and
+        confirm take2 becomes the representative."""
+        sidecar = isolated_data_dir
+        self._seed(sidecar)
+        hits = [
+            _hit("/videos/take1.mp4", 0.0, 5.0, 0.7),
+            _hit("/videos/take2.mp4", 0.0, 5.0, 0.99),
+            _hit("/videos/different.mp4", 0.0, 5.0, 0.85),
+        ]
+        _install_fakes(app_module, monkeypatch, hits)
+
+        resp = client.get("/api/search", params={"q": "q", "group": "true"})
+
+        results = resp.json()["results"]
+        representative = next(r for r in results if r["take_count"] == 2)
+        assert representative["file"] == "/videos/take2.mp4"
+        assert [t["file"] for t in representative["takes"]] == ["/videos/take1.mp4"]
+
+    def test_group_true_takes_entries_have_compact_shape(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        self._seed(sidecar)
+        _install_fakes(app_module, monkeypatch, self._hits())
+
+        resp = client.get("/api/search", params={"q": "q", "group": "true"})
+
+        representative = next(
+            r for r in resp.json()["results"] if r["file"] == "/videos/take1.mp4"
+        )
+        take = representative["takes"][0]
+        assert {"file", "filename", "score", "thumb", "preview"} <= set(take.keys())
+        assert take["file"] == "/videos/take2.mp4"
+        assert take["filename"] == "take2.mp4"
+
+    def test_group_true_missing_phash_never_clusters(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """Two files with no phash at all must never collapse together, even
+        though a naive comparison of two Nones (or two empty strings) could
+        be mistaken for a zero Hamming distance."""
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/nohash1.mp4", folder=".", duration=5.0, phash=None)
+        sidecar.upsert_file("/videos/nohash2.mp4", folder=".", duration=5.0, phash=None)
+        hits = [
+            _hit("/videos/nohash1.mp4", 0.0, 5.0, 0.9),
+            _hit("/videos/nohash2.mp4", 0.0, 5.0, 0.85),
+        ]
+        _install_fakes(app_module, monkeypatch, hits)
+
+        resp = client.get("/api/search", params={"q": "q", "group": "true"})
+
+        results = resp.json()["results"]
+        assert len(results) == 2
+        for r in results:
+            assert r.get("take_count", 1) == 1
+
+    def test_group_true_composes_with_folder_scope(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """Duplicate clustering runs on the already-filtered, already-scoped
+        result set: a file outside the folder scope must never appear in
+        another in-scope file's `takes`, even if their phashes are near."""
+        sidecar = isolated_data_dir
+        sidecar.upsert_file(
+            "/videos/shoot-a/take1.mp4", folder="shoot-a", duration=5.0, phash=self.NEAR_A,
+        )
+        sidecar.upsert_file(
+            "/videos/shoot-b/take2.mp4", folder="shoot-b", duration=5.0, phash=self.NEAR_B,
+        )
+        hits = [
+            _hit("/videos/shoot-a/take1.mp4", 0.0, 5.0, 0.95),
+            _hit("/videos/shoot-b/take2.mp4", 0.0, 5.0, 0.9),
+        ]
+        _install_fakes(app_module, monkeypatch, hits)
+
+        resp = client.get(
+            "/api/search", params={"q": "q", "folder": "shoot-a", "group": "true"}
+        )
+
+        results = resp.json()["results"]
+        assert len(results) == 1
+        assert results[0]["file"] == "/videos/shoot-a/take1.mp4"
+        assert results[0].get("take_count", 1) == 1
