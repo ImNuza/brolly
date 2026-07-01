@@ -9,6 +9,9 @@ broll.conf
 .DS_Store
 .playwright-mcp/
 
+# Subagent-driven-development scratch (ledger, briefs, reports)
+.superpowers/
+
 test_footage/
 sentrysearch.egg-info/
 clips_output/
