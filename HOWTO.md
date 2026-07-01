@@ -1,11 +1,17 @@
 # B-roll Search: How to Use It
 
-Search your B-roll by describing a scene ("someone handing over a box", "boats on the river at night") and get the matching clips back, ranked, with previews. Everything runs on your Mac. Nothing is uploaded.
+Find your B-roll three ways, all from one search box on your Mac:
+
+- **Describe a scene** ("someone handing over a box", "boats on the river at night").
+- **Search on-screen text** (a booth name, a slide title, a product box).
+- **Search spoken words** (a phrase someone said on camera).
+
+You can also drop in a reference photo to find similar-looking clips. Everything runs on your Mac. Nothing is uploaded, there are no accounts, and there is no monthly cost.
 
 ## What you need
 
 - An Apple Silicon Mac (M1 or newer) with **24GB of memory** or more.
-- About **20GB of free disk** (the AI model is ~4GB, plus room for the search index).
+- About **20GB of free disk** (the scene model is a few GB, the speech model is about 150MB, plus room for the search index).
 - macOS, and a few minutes for the one-time setup.
 
 ## One-time setup
@@ -18,7 +24,8 @@ Search your B-roll by describing a scene ("someone handing over a box", "boats o
    cd /path/to/broll-search
    ./broll.sh setup
    ```
-   This installs everything (uv, Python 3.12, ffmpeg, and PyTorch). Run it once.
+   This installs everything (uv, Python 3.12, ffmpeg, PyTorch, the on-screen-text
+   reader, and the speech-to-text model library). Run it once.
 
 3. Tell it where your footage is:
    ```
@@ -33,42 +40,91 @@ Search your B-roll by describing a scene ("someone handing over a box", "boats o
 ./broll.sh index
 ```
 
-The first run downloads the model (~4GB), then processes every clip. Indexing is
-the slow part: budget roughly 7 to 10 seconds per clip, so a large library is an
-overnight job. It only runs once. When you add new footage later, run it again
-(it skips clips it has already done) or use the **Re-index** button in the app.
+Indexing now does four things per clip: it learns the scene (for scene search),
+records basic details (length, date, resolution), reads any on-screen text, and
+transcribes any speech. The first run downloads the models (a few GB for scene
+search, about 150MB for speech). This is the slow part, so a large library is an
+overnight job. It runs once; when you add new footage later, run it again (it
+skips clips it has already done) or press **Re-index** in the app.
 
-## Search
+## Searching
 
 ```
 ./broll.sh start
 ```
 
-Your browser opens to the search page. Type what you are looking for, press Enter,
-and you get a grid of matching clips ranked by relevance (the orange number is the
-confidence score). For each result you can:
+Your browser opens to the search page. Next to the search box is a **mode**
+switch:
 
-- **Click the thumbnail** to preview the clip inline.
-- **Reveal in Finder** to grab the file and drag it into DaVinci or Premiere.
-- **Copy path** to paste the file path anywhere.
+- **Scene**: type what happens in the shot.
+- **On-screen text**: type words that appear in the picture.
+- **Spoken**: type a phrase someone said.
+
+Two more ways in:
+
+- **Search by image**: use the image button by the search box to pick a photo,
+  and get clips that look similar.
+- **Find similar**: on any scene result, ask for more clips like it.
+
+Narrow the results with the controls under the search box:
+
+- **Folder**: limit the search to one subfolder of your library.
+- **Filters**: clip length, shoot date, and minimum resolution.
+- **Group takes**: collapse near-identical takes into one card; expand to compare.
+- **Highlights**: skip the query and surface the most visually distinctive clips
+  in the chosen folder.
+
+For each result you can:
+
+- **Click the thumbnail** to preview. The preview starts at the moment that
+  matched, not the top of the clip.
+- **Copy the timecode** of that moment.
+- **Reveal in Finder** to grab the file, or **Copy path**.
+- **Favorite** it, or **add it to a collection**.
 
 To stop the app, press Ctrl+C in the Terminal window, or just close it.
 
+## Collections and favorites
+
+Gather clips as you work. Favorite a clip for one-click saving, or add clips to a
+named collection (for a project or a theme). Collections and favorites are saved
+on your Mac and are still there next time you open the app. Open a collection
+from the sidebar to see its clips with the same preview and reveal actions.
+
+## Sending clips to your editor
+
+Select several results and export them:
+
+- **As a folder**: the app gathers the selected clips into a folder (as aliases,
+  so nothing is copied or duplicated).
+- **As an import list**: the app writes an FCPXML file your editor can import,
+  with each clip's in-point.
+
+Exports go to `~/broll-exports` by default (change it with `BROLL_EXPORT_DIR`).
+Import lists are best-effort: open one in DaVinci or Premiere to confirm it comes
+in the way you expect before relying on it.
+
 ## Good to know
 
-- Keep the footage folder connected (plugged in or mounted) whenever you index or
-  open results. The index stores each file's location.
+- Everything runs locally. Your footage never leaves the Mac, and the app makes
+  no network calls once set up.
+- Search is instant. Only indexing is slow, and only the first time (and after
+  you add new footage).
+- Keep the footage folder connected whenever you index or open results. The index
+  stores each file's location.
 - Do not rename or move clips after indexing, or their results will not open. If
-  you reorganize, just run `./broll.sh index` again.
-- Search itself is instant. Only indexing is slow, and only the first time.
-- The model (`qwen2b`) is chosen to fit a 24GB Mac. If it feels slow, close heavy
-  apps (like a video editor) while the search app is running.
+  you reorganize, run `./broll.sh index` again.
+- The scene model (`qwen2b`) is chosen to fit a 24GB Mac. If it feels slow, close
+  heavy apps (like a video editor) while the search app is running.
 
 ## If something goes wrong
 
 - **"command not found: brew"** during setup: install Homebrew (step 1 above).
-- **Setup fails on PyTorch or Python**: make sure setup finished step by step; it
-  pins Python 3.12 on purpose, because newer Python breaks PyTorch.
+- **Setup fails on PyTorch or Python**: it pins Python 3.12 on purpose, because
+  newer Python breaks PyTorch. Let setup finish each step.
+- **On-screen-text or spoken search finds nothing**: those come from the indexing
+  passes. Run `./broll.sh index` (or press Re-index) so on-screen text and
+  transcripts are recorded, then search again.
 - **Results will not open / previews are blank**: the footage drive is probably
   disconnected, or files were moved. Reconnect the drive, or re-index.
 - **"address already in use"**: the app is already running, or change `BROLL_PORT`
