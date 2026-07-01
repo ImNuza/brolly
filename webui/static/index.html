@@ -4,10 +4,44 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>B-ROLL: semantic footage search</title>
-<link rel="preconnect" href="https://fonts.googleapis.com" />
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Hanken+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
 <style>
+  /* Self-hosted fonts (Instrument Serif, Hanken Grotesk, JetBrains Mono),
+     served from /static/fonts/ by the app itself. Previously loaded from
+     fonts.googleapis.com/fonts.gstatic.com, which broke the tool's
+     fully-offline promise; each family below is a single latin-subset
+     variable-font woff2 (the same file Google's own CDN serves for every
+     static weight in that family), so one @font-face per style is enough
+     to cover the weights used elsewhere in this stylesheet. All three
+     families are OFL/Apache licensed and redistributable. */
+  @font-face {
+    font-family: "Instrument Serif";
+    font-style: normal;
+    font-weight: 400;
+    font-display: swap;
+    src: url("/static/fonts/instrument-serif-latin-normal.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: "Instrument Serif";
+    font-style: italic;
+    font-weight: 400;
+    font-display: swap;
+    src: url("/static/fonts/instrument-serif-latin-italic.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: "Hanken Grotesk";
+    font-style: normal;
+    font-weight: 400 700;
+    font-display: swap;
+    src: url("/static/fonts/hanken-grotesk-latin.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: "JetBrains Mono";
+    font-style: normal;
+    font-weight: 400 500;
+    font-display: swap;
+    src: url("/static/fonts/jetbrains-mono-latin.woff2") format("woff2");
+  }
+
   :root {
     --bg: #0b0c0e;
     --bg-2: #131418;
@@ -1033,11 +1067,18 @@
   let lastRender = null;
 
   function reRenderCurrentResults() {
-    if (lastRender) render(lastRender.results, lastRender.scopedOrFiltered);
+    if (lastRender) render(lastRender.results, lastRender.scopedOrFiltered, lastRender.collectionContext);
   }
 
-  function render(results, scopedOrFiltered) {
-    lastRender = { results, scopedOrFiltered };
+  // collectionContext is {id} when these results are an opened collection's
+  // members (set by openCollectionView), null everywhere else (search
+  // results, image search, find-similar, highlights, Favorites). It is the
+  // only signal render() needs to show the remove-from-collection action
+  // instead of threading a separate "are we in a collection" flag through
+  // every call site.
+  function render(results, scopedOrFiltered, collectionContext) {
+    collectionContext = collectionContext || null;
+    lastRender = { results, scopedOrFiltered, collectionContext };
     $("rn").textContent = results.length + (results.length === 1 ? " clip" : " clips");
     if (!results.length) {
       stage.innerHTML = scopedOrFiltered
@@ -1078,10 +1119,30 @@
           '<span class="acts">' +
             '<button class="icon-btn' + (favoritedFiles.has(res.file) ? ' favorited' : '') + '" title="Favorite" data-act="favorite"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.29 1.51 4.04 3 5.5l7 7Z"/></svg></button>' +
             '<button class="icon-btn" title="Add to collection" data-act="add-to-collection"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button>' +
-            '<button class="icon-btn" title="Find similar" data-act="find-similar"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/><path d="M11 8v6M8 11h6"/></svg></button>' +
+            // /api/similar looks up a vector chunk by timestamp, which does
+            // not align to OCR/transcript segment timestamps, so find-similar
+            // on a text-search result (isTextResult) always 404s. The button
+            // stays in the DOM either way (so the unconditional
+            // querySelector(...).addEventListener(...) below never hits a
+            // null element) but is hidden and inert for text results; it
+            // still shows normally for Scene-mode, image-search,
+            // find-similar, highlights, and collection/favorite cards, none
+            // of which set `matched`.
+            '<button class="icon-btn" title="Find similar" data-act="find-similar"' +
+              (isTextResult ? ' style="display:none;"' : '') + '>' +
+              '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/><path d="M11 8v6M8 11h6"/></svg></button>' +
             '<button class="icon-btn" title="Copy timecode" data-act="copy-timecode"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg></button>' +
             '<button class="icon-btn" title="Reveal in Finder" data-act="reveal"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></button>' +
             '<button class="icon-btn" title="Copy path" data-act="copy"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>' +
+            // Remove-from-collection: only rendered inside an opened
+            // collection (collectionContext set by openCollectionView), never
+            // on a normal search-result/highlights/favorites card. Distinct
+            // icon and title from the sidebar's whole-collection delete
+            // (.cdelete), so "remove this one clip" is not confused with
+            // "delete the whole collection".
+            (collectionContext
+              ? '<button class="icon-btn" title="Remove from collection" data-act="remove-from-collection"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/></svg></button>'
+              : '') +
           '</span>' +
         '</div>' +
         (isTextResult
@@ -1106,6 +1167,17 @@
         e.stopPropagation();
         openAddPopover(res, e.currentTarget);
       });
+      // Only present in the DOM when collectionContext is set (see the
+      // conditional markup above), so this is guarded the same way the
+      // takes-badge handler below is guarded, rather than assuming the
+      // element always exists.
+      const removeBtn = card.querySelector('[data-act="remove-from-collection"]');
+      if (removeBtn) {
+        removeBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          removeFromCollection(collectionContext.id, res.file);
+        });
+      }
       const takesBadge = card.querySelector('[data-act="toggle-takes"]');
       if (takesBadge) {
         takesBadge.addEventListener("click", (e) => {
@@ -1424,11 +1496,36 @@
       const r = await fetch("/api/collections/" + collectionId);
       if (!r.ok) throw new Error("Could not load collection");
       const data = await r.json();
-      render(data.results || [], false);
+      render(data.results || [], false, { id: collectionId, name });
     } catch (e) {
       stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + e.message + "</p></div>";
       $("rn").textContent = "";
     }
+  }
+
+  // Removes one clip from the currently opened collection (the "remove from
+  // collection" card action, only shown while a collection is open) and
+  // reloads the view so the grid, and the sidebar's member count next time
+  // it is opened, both reflect the change. Distinct from unfavoriting
+  // (toggleFavorite) and from deleting the whole collection
+  // (loadCollectionList's .cdelete handler): this only unpins one file from
+  // one collection, the collection itself and every other member stay put.
+  async function removeFromCollection(collectionId, file) {
+    try {
+      const r = await fetch("/api/collections/" + collectionId + "/members", {
+        method: "DELETE", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ file }),
+      });
+      if (!r.ok) throw new Error("Could not remove clip");
+      toast("Removed from collection");
+    } catch (e) {
+      toast(e.message || "Could not remove clip");
+    }
+    // Refresh either way: even on a failed DELETE, re-fetching the
+    // collection shows its actual current membership rather than leaving a
+    // stale grid that disagrees with the server.
+    const name = (lastRender && lastRender.collectionContext && lastRender.collectionContext.name) || "";
+    openCollectionView(collectionId, name);
   }
 
   async function openFavoritesView() {

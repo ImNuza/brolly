@@ -48,6 +48,7 @@ CACHE_DIR = Path(
 THUMB_DIR = CACHE_DIR / "thumbs"
 PREVIEW_DIR = CACHE_DIR / "previews"
 WEB_DIR = Path(__file__).parent / "static"
+FONTS_DIR = WEB_DIR / "fonts"
 
 # Where /api/export writes: a destination subfolder per export (symlinked
 # clips or an FCPXML file), never anywhere else on disk. Read live via
@@ -411,6 +412,27 @@ def _cluster_duplicate_takes(results: list[dict]) -> list[dict]:
 @app.get("/", response_class=HTMLResponse)
 def index() -> str:
     return (WEB_DIR / "index.html").read_text()
+
+
+@app.get("/static/fonts/{filename}")
+def font_file(filename: str) -> FileResponse:
+    """Serve a self-hosted webfont from webui/static/fonts/, so the page's
+    @font-face rules work fully offline instead of hitting fonts.gstatic.com.
+
+    Path-guarded the same way _safe_media_path guards footage files:
+    *filename* is joined onto FONTS_DIR and the result must resolve to a path
+    still under FONTS_DIR, so a traversal attempt ("../app.py") or an
+    absolute path can never escape the fonts directory to read an arbitrary
+    file elsewhere on disk.
+    """
+    p = (FONTS_DIR / filename).resolve()
+    try:
+        p.relative_to(FONTS_DIR.resolve())
+    except ValueError:
+        raise HTTPException(status_code=403, detail="File is outside the fonts folder")
+    if not p.exists() or not p.is_file():
+        raise HTTPException(status_code=404, detail="Font not found")
+    return FileResponse(p, media_type="font/woff2")
 
 
 @app.get("/api/folders")
