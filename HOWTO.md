@@ -22,22 +22,22 @@ You can also drop in a reference photo to find similar-looking clips. Everything
 2. In Terminal, go to this project folder and run setup:
    ```
    cd /path/to/broll-search
-   ./broll.sh setup
+   ./brolly.sh setup
    ```
    This installs everything (uv, Python 3.12, ffmpeg, PyTorch, the on-screen-text
    reader, and the speech-to-text model library). Run it once.
 
 3. Tell it where your footage is:
    ```
-   cp broll.conf.example broll.conf
+   cp brolly.conf.example brolly.conf
    ```
-   Open `broll.conf` and set `BROLL_FOOTAGE` to your B-roll folder. It can be a
+   Open `brolly.conf` and set `BROLL_FOOTAGE` to your B-roll folder. It can be a
    local folder or a mounted drive such as `/Volumes/YourDrive/BRoll`.
 
 ## Index your footage (once, and after adding new clips)
 
 ```
-./broll.sh index
+./brolly.sh index
 ```
 
 Indexing now does four things per clip: it learns the scene (for scene search),
@@ -50,7 +50,7 @@ skips clips it has already done) or press **Re-index** in the app.
 ## Searching
 
 ```
-./broll.sh start
+./brolly.sh start
 ```
 
 Your browser opens to the search page. Next to the search box is a **mode**
@@ -117,7 +117,7 @@ Exports go to `~/broll-exports` by default (change it with `BROLL_EXPORT_DIR`).
 - Keep the footage folder connected whenever you index or open results. The index
   stores each file's location.
 - Do not rename or move clips after indexing, or their results will not open. If
-  you reorganize, run `./broll.sh index` again.
+  you reorganize, run `./brolly.sh index` again.
 - The scene model (`qwen2b`) is chosen to fit a 24GB Mac. If it feels slow, close
   heavy apps (like a video editor) while the search app is running.
 
@@ -127,9 +127,9 @@ Exports go to `~/broll-exports` by default (change it with `BROLL_EXPORT_DIR`).
 - **Setup fails on PyTorch or Python**: it pins Python 3.12 on purpose, because
   newer Python breaks PyTorch. Let setup finish each step.
 - **On-screen-text or spoken search finds nothing**: those come from the indexing
-  passes. Run `./broll.sh index` (or press Re-index) so on-screen text and
+  passes. Run `./brolly.sh index` (or press Re-index) so on-screen text and
   transcripts are recorded, then search again.
 - **Results will not open / previews are blank**: the footage drive is probably
   disconnected, or files were moved. Reconnect the drive, or re-index.
 - **"address already in use"**: the app is already running, or change `BROLL_PORT`
-  in `broll.conf`.
+  in `brolly.conf`.

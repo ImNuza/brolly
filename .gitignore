@@ -5,7 +5,7 @@ __pycache__/
 # Local environment and footage (never commit)
 .venv/
 BRolls/
-broll.conf
+brolly.conf
 .DS_Store
 .playwright-mcp/
 

@@ -653,7 +653,7 @@ def main(argv: list[str]) -> None:
     This is the entry point for `python -m webui.indexer_extra <root>`, so a
     command-line index is complete without a caller having to invoke each
     pass separately (vectors are a separate stage, sentrysearch index,
-    driven by broll.sh before this module runs). Each pass reports its own
+    driven by brolly.sh before this module runs). Each pass reports its own
     staged per-file progress via the same progress_cb shape run()/run_ocr()/
     run_speech() already accept, then, once that pass returns, this prints
     one summary line for it (done/total/failed) unconditionally, whether or

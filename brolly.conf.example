@@ -1,5 +1,5 @@
-# Copy this file to broll.conf and edit the footage path.
-#   cp broll.conf.example broll.conf
+# Copy this file to brolly.conf and edit the footage path.
+#   cp brolly.conf.example brolly.conf
 
 # Folder holding your B-roll. Local disk, external drive, or a mounted NAS path
 # such as /Volumes/YourDrive/BRoll. This folder must be connected when indexing

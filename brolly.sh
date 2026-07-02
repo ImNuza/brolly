@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Brolly: local semantic search over B-roll footage. One-time setup, indexing, and launching the web UI.
 # Usage:
-#   ./broll.sh setup            Install deps (uv, Python 3.12, ffmpeg, PyTorch) once
-#   ./broll.sh index [FOLDER]   Index footage (uses broll.conf if FOLDER is omitted)
-#   ./broll.sh start            Launch the web UI and open the browser
+#   ./brolly.sh setup            Install deps (uv, Python 3.12, ffmpeg, PyTorch) once
+#   ./brolly.sh index [FOLDER]   Index footage (uses brolly.conf if FOLDER is omitted)
+#   ./brolly.sh start            Launch the web UI and open the browser
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE"
 
 # Load config if present (defines BROLL_FOOTAGE, BROLL_MODEL, BROLL_PORT).
-if [ -f "$HERE/broll.conf" ]; then . "$HERE/broll.conf"; fi
+if [ -f "$HERE/brolly.conf" ]; then . "$HERE/brolly.conf"; fi
 
 MODEL="${BROLL_MODEL:-qwen2b}"
 PORT="${BROLL_PORT:-8756}"
@@ -43,16 +43,16 @@ case "${1:-help}" in
     "$UV" sync --extra local --extra webui
     echo ""
     echo "Setup complete. Next:"
-    echo "  1. Copy broll.conf.example to broll.conf and set BROLL_FOOTAGE to your footage folder."
-    echo "  2. ./broll.sh index      (first run downloads the ~4GB model, then indexes)"
-    echo "  3. ./broll.sh start"
+    echo "  1. Copy brolly.conf.example to brolly.conf and set BROLL_FOOTAGE to your footage folder."
+    echo "  2. ./brolly.sh index      (first run downloads the ~4GB model, then indexes)"
+    echo "  3. ./brolly.sh start"
     ;;
   index)
     ensure_uv
     FOOTAGE="${2:-${BROLL_FOOTAGE:-}}"
     if [ -z "$FOOTAGE" ]; then
-      echo "No footage folder set. Either edit broll.conf (BROLL_FOOTAGE) or run:"
-      echo "  ./broll.sh index /path/to/your/footage"
+      echo "No footage folder set. Either edit brolly.conf (BROLL_FOOTAGE) or run:"
+      echo "  ./brolly.sh index /path/to/your/footage"
       exit 1
     fi
     if [ ! -d "$FOOTAGE" ]; then
@@ -77,8 +77,8 @@ case "${1:-help}" in
     echo "Brolly: semantic search over B-roll footage"
     echo ""
     echo "Usage:"
-    echo "  ./broll.sh setup            One-time: install uv, Python 3.12, ffmpeg, and dependencies"
-    echo "  ./broll.sh index [FOLDER]   Index footage (uses broll.conf if FOLDER is omitted)"
-    echo "  ./broll.sh start            Launch the web UI and open the browser"
+    echo "  ./brolly.sh setup            One-time: install uv, Python 3.12, ffmpeg, and dependencies"
+    echo "  ./brolly.sh index [FOLDER]   Index footage (uses brolly.conf if FOLDER is omitted)"
+    echo "  ./brolly.sh start            Launch the web UI and open the browser"
     ;;
 esac

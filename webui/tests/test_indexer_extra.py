@@ -1206,7 +1206,7 @@ class TestRunSpeechErrorIsolation:
 # owns (metadata, then OCR, then transcripts), in that order, so a
 # command-line index is complete without a caller having to invoke each
 # pass separately. Vectors are a separate stage (sentrysearch index, driven
-# by broll.sh), not part of this module. Each pass here is monkeypatched
+# by brolly.sh), not part of this module. Each pass here is monkeypatched
 # directly, since this section tests orchestration (order, argument
 # plumbing, output), never real ffmpeg/Whisper/Vision behavior, which the
 # pass-specific test classes above already cover.
