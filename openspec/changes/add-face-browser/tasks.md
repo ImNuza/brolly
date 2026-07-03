@@ -27,11 +27,11 @@ Same process as add-face-recognition: each milestone is tests-first, ends with a
 
 ## 4. Faces page UI (M3)
 
-- [ ] 4.1 Tests first: any response-shape contracts the UI needs that are not yet pinned
-- [ ] 4.2 Implement the faces view inside People mode: cluster grid (crop, count, name or Name action), folder scope follows the active folder filter, strictness select, find-clips action rendering the standard results grid, name dialog with the global/this-folder choice, known-person clusters linking to their clips; escapeHtml on all user text; no console.log, no emojis
-- [ ] 4.3 Verify in the browser against the real library: browse, strictness re-cluster, name a cluster, find clips, promote to global, rename from the rail (pencil), merge flow from a rename collision
-- [ ] 4.4 Independent spec-and-quality review of milestone 3; fix findings
-- [ ] 4.5 Commit milestone 3
+- [x] 4.1 Tests first: any response-shape contracts the UI needs that are not yet pinned
+- [x] 4.2 Implement the faces view inside People mode: cluster grid (crop, count, name or Name action), folder scope follows the active folder filter, strictness select, find-clips action rendering the standard results grid, name dialog with the global/this-folder choice, known-person clusters linking to their clips; escapeHtml on all user text; no console.log, no emojis
+- [x] 4.3 Verify in the browser against the real library: browse, strictness re-cluster, name a cluster, find clips, promote to global, rename from the rail (pencil), merge flow from a rename collision
+- [x] 4.4 Independent spec-and-quality review of milestone 3; fix findings
+- [x] 4.5 Commit milestone 3
 
 ## 5. Player face highlighter (M4)
 

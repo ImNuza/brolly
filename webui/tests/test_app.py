@@ -4273,3 +4273,24 @@ class TestM2ReviewFindings:
         resp = client.get("/api/faces_overview")
 
         assert resp.json()["clusters"][0]["person"] is None
+
+
+class TestFacesOverviewEnvelopeContract:
+    """Response-envelope details the faces view renders from: the strictness
+    echo (so the UI select can reflect what the server actually used) and
+    the per-cluster detections count shown alongside the clip count."""
+
+    def test_envelope_echoes_strictness_and_clusters_key(
+        self, app_module, isolated_data_dir, client
+    ):
+        body = client.get("/api/faces_overview?strictness=loose").json()
+        assert set(body.keys()) == {"clusters", "strictness"}
+        assert body["strictness"] == "loose"
+
+    def test_cluster_carries_detection_count(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        _seed_face_at(sidecar, "/videos/a.mp4", 0.0, _emb_bytes(1.0))
+        _seed_face_at(sidecar, "/videos/a.mp4", 2.0, _emb_bytes(1.0))
+        cluster = client.get("/api/faces_overview").json()["clusters"][0]
+        assert cluster["count"] == 1  # one clip
+        assert cluster["detections"] == 2  # two detections in it

@@ -246,6 +246,56 @@
     padding: 7px 10px; outline: none; transition: border-color 0.2s ease;
   }
   .people-strictness select:focus { border-color: var(--accent); }
+  .person-chip .pc-scope {
+    font-family: var(--mono); font-size: 10px; color: var(--faint);
+    border: 1px solid var(--line); border-radius: 6px; padding: 1px 5px;
+    max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    transition: all 0.18s ease;
+  }
+  .person-chip .pc-scope:hover { color: var(--text); border-color: var(--accent); }
+  .person-chip.active .pc-scope { color: inherit; border-color: rgba(0, 0, 0, 0.3); }
+
+  /* Faces view: the folder cast list. Clusters render as face chips sorted
+     by clip count; unnamed clusters offer Name and Find clips, labeled
+     ones carry the person's name and link to their clips. */
+  .faces-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 18px; }
+  .faces-toolbar .lbl { font-family: var(--mono); font-size: 11px; color: var(--faint); letter-spacing: 0.1em; text-transform: uppercase; }
+  .faces-toolbar select {
+    font-family: var(--sans); font-size: 13px; color: var(--text);
+    background: var(--bg-3); border: 1px solid var(--line-2); border-radius: 8px;
+    padding: 6px 10px; outline: none; cursor: pointer;
+  }
+  .faces-toolbar select:focus { border-color: var(--accent); }
+  .faces-toolbar .fv-hint { font-size: 12.5px; color: var(--faint); }
+  .faces-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 14px; }
+  .fcluster {
+    background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--radius);
+    overflow: hidden; cursor: pointer; transition: all 0.18s ease;
+    animation: cardIn 0.35s ease backwards;
+  }
+  .fcluster:hover { border-color: var(--line-2); transform: translateY(-2px); }
+  .fc-crop { position: relative; aspect-ratio: 1; background: var(--bg-3); }
+  .fc-crop img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .fc-crop .fc-fallback { display: grid; place-items: center; width: 100%; height: 100%; font-family: var(--mono); font-size: 22px; color: var(--faint); }
+  .fc-known {
+    position: absolute; left: 0; right: 0; bottom: 0; padding: 14px 8px 6px;
+    font-size: 12.5px; font-weight: 600; color: #fff;
+    background: linear-gradient(transparent, rgba(0, 0, 0, 0.75));
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .fc-body { display: flex; flex-direction: column; gap: 8px; padding: 9px 10px 10px; }
+  .fc-count { font-family: var(--mono); font-size: 11px; color: var(--faint); }
+  .fc-acts { display: flex; gap: 6px; }
+  .fc-btn {
+    font-family: var(--sans); font-size: 12px; font-weight: 500; flex: 1;
+    padding: 5px 8px; border-radius: 7px; cursor: pointer; border: 1px solid var(--line-2);
+    background: var(--bg-3); color: var(--muted); transition: all 0.18s ease;
+  }
+  .fc-btn:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+  .fc-btn.primary { color: var(--text); border-color: var(--accent); }
+  .name-face-scope { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); cursor: pointer; margin-top: 2px; }
+  .name-face-scope input { accent-color: var(--accent); }
+  .name-face-scope.disabled { opacity: 0.55; cursor: default; }
 
   .enroll-overlay {
     position: fixed; inset: 0; background: rgba(10, 11, 14, 0.72); z-index: 55;
@@ -723,6 +773,7 @@
         <span class="people-rail" id="peopleRail"></span>
         <button class="people-add-btn" id="enrollBtn" type="button" title="Enroll a person from a few reference photos">+ Add person</button>
         <button class="people-photo-btn" id="facePhotoBtn" type="button" title="Find whoever appears in a photo, without enrolling them">Search by photo</button>
+        <button class="people-photo-btn" id="browseFacesBtn" type="button" title="Browse every face detected in the scoped footage, grouped by person and sorted by how often they appear">Browse faces</button>
         <input id="facePhotoFile" type="file" accept="image/*" style="display:none;" />
         <span class="people-strictness">
           <span class="lbl">Match</span>
@@ -859,6 +910,22 @@
     </div>
   </div>
 
+  <div class="enroll-overlay" id="nameFaceOverlay">
+    <div class="enroll-card">
+      <h3>Name this person</h3>
+      <p>They become searchable right away: the group's best face shots from your own footage are used as the reference, no photos needed. Everything stays on this Mac.</p>
+      <input id="nameFaceName" type="text" placeholder="Name..." autocomplete="off" />
+      <label class="name-face-scope" id="nameFaceScopeRow">
+        <input id="nameFaceGlobal" type="checkbox" />
+        <span id="nameFaceScopeText">Save globally (visible in every folder)</span>
+      </label>
+      <div class="enroll-acts">
+        <button class="btn" id="nameFaceCancel" type="button">Cancel</button>
+        <button class="btn primary" id="nameFaceSubmit" type="button">Save person</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast"></div>
 
 <script>
@@ -914,6 +981,13 @@
   let persons = [];
   let activePersonId = null;
   let peopleFilter = "";
+  // Faces view (the folder cast list): cluster strictness is session-only
+  // state, facesViewOpen tracks whether the stage currently shows the
+  // cluster grid (so folder changes re-cluster it), and nameFaceTarget is
+  // the cluster the name dialog is acting on.
+  let facesStrictness = "normal";
+  let facesViewOpen = false;
+  let nameFaceTarget = null;
   // The last ad-hoc photo searched (File objects stay readable), so the
   // strictness select and the filter controls can re-run a photo search
   // the same way they re-run a person search.
@@ -1212,6 +1286,7 @@
   // every call site.
   function render(results, scopedOrFiltered, collectionContext) {
     collectionContext = collectionContext || null;
+    facesViewOpen = false; // any standard grid replaces the faces view
     lastRender = { results, scopedOrFiltered, collectionContext };
     $("rn").textContent = results.length + (results.length === 1 ? " clip" : " clips");
     if (!results.length) {
@@ -1692,8 +1767,13 @@
   // ---------------------------------------------------------------------
 
   async function loadPersons() {
+    // Folder-aware: the rail lists global persons plus those scoped to the
+    // active folder, so the cast of the event you are working on is right
+    // there and other events' people stay out of the way.
+    const folder = $("fFolder").value;
+    const params = folder ? "?folder=" + encodeURIComponent(folder) : "";
     try {
-      const r = await fetch("/api/persons");
+      const r = await fetch("/api/persons" + params);
       const data = await r.json();
       persons = data.persons || [];
     } catch (e) { persons = []; }
@@ -1720,6 +1800,17 @@
       chip.innerHTML =
         '<img alt="" src="/api/persons/' + p.id + '/crop" />' +
         '<span class="pc-name">' + escapeHtml(p.name) + '</span>' +
+        // Folder-scoped persons carry their scope as a subtle badge, so a
+        // person "missing" elsewhere always traces to a visible choice;
+        // clicking the badge promotes them to global.
+        (p.folder
+          ? '<span class="pc-scope" title="Only listed while the ' + escapeHtml(p.folder) +
+            ' folder is active. Click to make them visible everywhere." data-act="promote-person">' +
+            escapeHtml(p.folder) + '</span>'
+          : '') +
+        '<span class="pc-x" title="Rename ' + escapeHtml(p.name) + '" data-act="rename-person">' +
+          '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>' +
+        '</span>' +
         '<span class="pc-x" title="Remove ' + escapeHtml(p.name) + '" data-act="delete-person">' +
           '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>' +
         '</span>';
@@ -1733,10 +1824,21 @@
         img.replaceWith(fallback);
       });
       chip.addEventListener("click", () => searchFaceByPerson(p));
+      chip.querySelector('[data-act="rename-person"]').addEventListener("click", (e) => {
+        e.stopPropagation();
+        renamePersonFlow(p);
+      });
       chip.querySelector('[data-act="delete-person"]').addEventListener("click", (e) => {
         e.stopPropagation();
         deletePerson(p);
       });
+      const scopeBadge = chip.querySelector('[data-act="promote-person"]');
+      if (scopeBadge) {
+        scopeBadge.addEventListener("click", (e) => {
+          e.stopPropagation();
+          promotePersonFlow(p);
+        });
+      }
       rail.appendChild(chip);
     });
   }
@@ -1783,7 +1885,7 @@
       const data = await r.json();
       render(data.results || [], hasActiveFilters(filterParams));
     } catch (e) {
-      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + (e.message || e) + "</p></div>";
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + escapeHtml(e.message || String(e)) + "</p></div>";
       $("rn").textContent = "";
     }
   }
@@ -1814,7 +1916,7 @@
       const data = await r.json();
       render(data.results || [], hasActiveFilters(filterParams));
     } catch (e) {
-      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + (e.message || e) + "</p></div>";
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + escapeHtml(e.message || String(e)) + "</p></div>";
       $("rn").textContent = "";
     }
   }
@@ -1873,6 +1975,266 @@
       toast("Removed " + p.name);
     } catch (e) { toast(e.message || "Could not remove person"); }
     loadPersons();
+  }
+
+  // Rename from the rail's pencil. A 409 means another person already
+  // holds that name, and the offered follow-up is merging into them
+  // (design D7): never a silent fuse, always an explicit, named choice.
+  async function renamePersonFlow(p) {
+    const entered = prompt('Rename "' + p.name + '" to:', p.name);
+    if (entered === null) return;
+    const name = entered.trim();
+    if (!name || name === p.name) return;
+    try {
+      const r = await fetch("/api/persons/" + p.id, {
+        method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      if (r.status === 409) {
+        const detail = ((await r.json()) || {}).detail || {};
+        const merge = confirm(
+          '"' + name + '" is already an enrolled person. Merge "' + p.name +
+          '" into "' + name + '" instead? Their face references combine into one person. This cannot be undone (your footage index is unaffected either way).'
+        );
+        if (merge) {
+          const mr = await fetch("/api/persons/" + p.id + "/merge", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ into_id: detail.existing_id }),
+          });
+          if (!mr.ok) throw new Error("Merge failed");
+          if (activePersonId === p.id) activePersonId = detail.existing_id;
+          toast('Merged "' + p.name + '" into "' + name + '"');
+        }
+      } else if (!r.ok) {
+        const err = await r.json().catch(() => ({}));
+        throw new Error(typeof err.detail === "string" ? err.detail : "Rename failed");
+      } else {
+        toast('Renamed to "' + name + '"');
+      }
+    } catch (e) { toast(e.message || "Rename failed"); }
+    loadPersons();
+    if (facesViewOpen) openFacesView();
+  }
+
+  async function promotePersonFlow(p) {
+    if (!confirm('Make "' + p.name + '" visible in every folder? They are currently listed only while the "' + p.folder + '" folder is active.')) return;
+    try {
+      const r = await fetch("/api/persons/" + p.id, {
+        method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ folder: null }),
+      });
+      if (!r.ok) throw new Error("Could not update scope");
+      toast(p.name + " is now global");
+    } catch (e) { toast(e.message || "Could not update scope"); }
+    loadPersons();
+  }
+
+  // ---------------------------------------------------------------------
+  // Faces view: the folder cast list. Every detected face in scope,
+  // clustered on demand by the backend (nothing persisted by browsing),
+  // sorted by how many clips each person appears in. Known persons are
+  // labeled; unnamed clusters offer find-clips and name-them actions.
+  // ---------------------------------------------------------------------
+
+  async function openFacesView() {
+    rhead.style.display = "flex";
+    const folder = $("fFolder").value;
+    $("rq").textContent = folder ? "Faces in " + folder : "Faces in the whole library";
+    $("rn").textContent = "clustering...";
+    stage.innerHTML = skeletons(8);
+    const params = new URLSearchParams({ strictness: facesStrictness });
+    if (folder) params.set("folder", folder);
+    try {
+      const r = await fetch("/api/faces_overview?" + params.toString());
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}));
+        throw new Error(typeof err.detail === "string" ? err.detail : "Could not load faces");
+      }
+      const data = await r.json();
+      renderFacesView(data.clusters || []);
+    } catch (e) {
+      facesViewOpen = false;
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + escapeHtml(e.message || String(e)) + "</p></div>";
+      $("rn").textContent = "";
+    }
+  }
+
+  function renderFacesView(clusters) {
+    facesViewOpen = true;
+    $("rn").textContent = clusters.length + (clusters.length === 1 ? " face group" : " face groups");
+    stage.innerHTML = "";
+
+    const toolbar = document.createElement("div");
+    toolbar.className = "faces-toolbar";
+    toolbar.innerHTML =
+      '<span class="lbl">Grouping</span>' +
+      '<select id="fvStrictness" title="How strictly shots are grouped into one person. Strict separates lookalikes; Loose gathers someone split across groups.">' +
+        ['strict', 'normal', 'loose'].map((s) =>
+          '<option value="' + s + '"' + (s === facesStrictness ? ' selected' : '') + '>' +
+          s.charAt(0).toUpperCase() + s.slice(1) + '</option>'
+        ).join('') +
+      '</select>' +
+      '<span class="fv-hint">Groups are recomputed each visit and never stored; naming one enrolls that person from your footage.</span>';
+    toolbar.querySelector("#fvStrictness").addEventListener("change", (e) => {
+      facesStrictness = e.target.value;
+      openFacesView();
+    });
+    stage.appendChild(toolbar);
+
+    if (!clusters.length) {
+      const empty = document.createElement("div");
+      empty.className = "state";
+      empty.innerHTML = '<div class="big">No faces here</div><p>No face detections in this scope. If the library was indexed before face support, hit Re-index to run the faces pass.</p>';
+      stage.appendChild(empty);
+      return;
+    }
+
+    const grid = document.createElement("div");
+    grid.className = "faces-grid";
+    clusters.forEach((c, i) => {
+      const card = document.createElement("div");
+      card.className = "fcluster";
+      card.style.animationDelay = (Math.min(i, 20) * 30) + "ms";
+      card.title = c.person
+        ? "Show " + c.person.name + "'s clips"
+        : "Find this person's clips";
+      card.innerHTML =
+        '<div class="fc-crop">' +
+          '<img loading="lazy" alt="" src="/api/face_crop?face_id=' + c.best.face_id + '" />' +
+          (c.person ? '<div class="fc-known">' + escapeHtml(c.person.name) + '</div>' : '') +
+        '</div>' +
+        '<div class="fc-body">' +
+          '<span class="fc-count">' + c.count + (c.count === 1 ? ' clip' : ' clips') +
+            ' · ' + c.detections + (c.detections === 1 ? ' shot' : ' shots') + '</span>' +
+          '<span class="fc-acts">' +
+            '<button class="fc-btn" type="button" data-act="find">Find clips</button>' +
+            (c.person ? '' : '<button class="fc-btn primary" type="button" data-act="name">Name</button>') +
+          '</span>' +
+        '</div>';
+      // A crop that cannot be cut (source clip moved or unreadable frame)
+      // degrades to a neutral placeholder instead of a broken-image icon.
+      const img = card.querySelector("img");
+      img.addEventListener("error", () => {
+        const fallback = document.createElement("div");
+        fallback.className = "fc-fallback";
+        fallback.textContent = "?";
+        img.replaceWith(fallback);
+      });
+      const findClips = () => {
+        if (c.person) {
+          searchFaceByPerson({ id: c.person.id, name: c.person.name });
+        } else {
+          searchFaceByFaceId(c);
+        }
+      };
+      card.addEventListener("click", findClips);
+      card.querySelector('[data-act="find"]').addEventListener("click", (e) => {
+        e.stopPropagation();
+        findClips();
+      });
+      const nameBtn = card.querySelector('[data-act="name"]');
+      if (nameBtn) {
+        nameBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openNameFaceDialog(c);
+        });
+      }
+      grid.appendChild(card);
+    });
+    stage.appendChild(grid);
+  }
+
+  // Find every clip a still-unnamed cluster's face appears in: searches by
+  // the cluster's best stored detection (its embedding is reused server-
+  // side, nothing is re-detected), through the same matching as person
+  // search, rendered in the standard results grid.
+  async function searchFaceByFaceId(cluster) {
+    activePersonId = null;
+    lastFacePhotoFile = null;
+    renderPeopleRail();
+    rhead.style.display = "flex";
+    $("rq").textContent = "an unnamed face";
+    $("rn").textContent = "searching...";
+    stage.innerHTML = skeletons(8);
+    const filterParams = scopeAndFilterParams();
+    const search = new URLSearchParams({
+      face_id: String(cluster.best.face_id), n: "24",
+      min_sim: $("faceStrictness").value, ...filterParams,
+    });
+    try {
+      const r = await fetch("/api/search_face?" + search.toString());
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}));
+        throw new Error(typeof err.detail === "string" ? err.detail : "Search failed");
+      }
+      const data = await r.json();
+      render(data.results || [], hasActiveFilters(filterParams));
+    } catch (e) {
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + escapeHtml(e.message || String(e)) + "</p></div>";
+      $("rn").textContent = "";
+    }
+  }
+
+  function openNameFaceDialog(cluster) {
+    nameFaceTarget = cluster;
+    $("nameFaceName").value = "";
+    const folder = $("fFolder").value;
+    const checkbox = $("nameFaceGlobal");
+    const row = $("nameFaceScopeRow");
+    if (folder) {
+      // Default per design D6: scoped to the folder being browsed, with
+      // saving globally as the explicit opt-in.
+      checkbox.checked = false;
+      checkbox.disabled = false;
+      row.classList.remove("disabled");
+      $("nameFaceScopeText").textContent =
+        'Save globally (otherwise only listed in "' + folder + '")';
+    } else {
+      checkbox.checked = true;
+      checkbox.disabled = true;
+      row.classList.add("disabled");
+      $("nameFaceScopeText").textContent =
+        "Saved to the global library (no folder is active)";
+    }
+    $("nameFaceOverlay").classList.add("open");
+    $("nameFaceName").focus();
+  }
+
+  function closeNameFaceDialog() {
+    $("nameFaceOverlay").classList.remove("open");
+    nameFaceTarget = null;
+  }
+
+  async function submitNameFace() {
+    if ($("nameFaceSubmit").disabled || !nameFaceTarget) return;
+    const name = $("nameFaceName").value.trim();
+    if (!name) { toast("Enter the person's name"); return; }
+    const folder = $("fFolder").value;
+    const scopeFolder = $("nameFaceGlobal").checked ? null : (folder || null);
+    const submitBtn = $("nameFaceSubmit");
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Saving...";
+    try {
+      const r = await fetch("/api/persons/from_faces", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name, face_ids: nameFaceTarget.sample_face_ids, folder: scopeFolder,
+        }),
+      });
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        throw new Error(typeof body.detail === "string" ? body.detail : "Could not save person");
+      }
+      toast('Saved "' + body.person.name + '"' + (body.person.folder ? " for this folder" : ""));
+      closeNameFaceDialog();
+      await loadPersons();
+      if (facesViewOpen) openFacesView(); // their cluster relabels immediately
+    } catch (e) {
+      toast(e.message || "Could not save person");
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Save person";
+    }
   }
 
   // ---------------------------------------------------------------------
@@ -1964,9 +2326,14 @@
     $(id).addEventListener("change", () => {
       // In People mode a filter change re-runs whatever face search is on
       // screen (person or photo), matching the strictness control; the
-      // query text is a rail filter there, not a search to re-run.
+      // query text is a rail filter there, not a search to re-run. A
+      // folder change additionally reloads the rail (folder-scoped persons
+      // appear and disappear with their folder) and re-clusters an open
+      // faces view to the new scope.
       if (currentMode === "people") {
-        rerunActiveFaceSearch();
+        if (id === "fFolder") loadPersons();
+        if (facesViewOpen) openFacesView();
+        else rerunActiveFaceSearch();
         return;
       }
       if ($("q").value.trim()) run();
@@ -2040,6 +2407,11 @@
   $("enrollSubmit").onclick = submitEnroll;
   $("enrollOverlay").addEventListener("click", (e) => { if (e.target === $("enrollOverlay")) closeEnrollModal(); });
   $("enrollName").addEventListener("keydown", (e) => { if (e.key === "Enter") submitEnroll(); });
+  $("browseFacesBtn").onclick = openFacesView;
+  $("nameFaceCancel").onclick = closeNameFaceDialog;
+  $("nameFaceSubmit").onclick = submitNameFace;
+  $("nameFaceOverlay").addEventListener("click", (e) => { if (e.target === $("nameFaceOverlay")) closeNameFaceDialog(); });
+  $("nameFaceName").addEventListener("keydown", (e) => { if (e.key === "Enter") submitNameFace(); });
   $("facePhotoBtn").onclick = () => $("facePhotoFile").click();
   $("facePhotoFile").addEventListener("change", (e) => {
     const file = e.target.files && e.target.files[0];
@@ -2060,7 +2432,7 @@
     if (popover.contains(e.target) || e.target.closest('[data-act="add-to-collection"]')) return;
     closeAddPopover();
   });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeAddPopover(); closeSidebar(); closeEnrollModal(); } });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeAddPopover(); closeSidebar(); closeEnrollModal(); closeNameFaceDialog(); } });
 
   refreshStatus();
   loadFolders();
