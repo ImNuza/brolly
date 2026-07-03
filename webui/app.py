@@ -35,10 +35,14 @@ from webui import indexer_extra, sidecar
 # --- Configuration -------------------------------------------------------
 
 MODEL = os.environ.get("BROLL_MODEL", "qwen2b")
+# Falls back to the BRolls folder beside the repo (webui/ -> repo root -> BRolls)
+# rather than a hardcoded absolute path, so renaming or moving the checkout
+# never leaves the default pointing at a directory that no longer exists.
+# brolly.conf normally sets BROLL_FOOTAGE explicitly and overrides this.
 FOOTAGE_ROOT = Path(
     os.environ.get(
         "BROLL_FOOTAGE",
-        "/Users/dewa/Documents/github-experiments/broll-search/BRolls",
+        str(Path(__file__).resolve().parent.parent / "BRolls"),
     )
 ).resolve()
 CACHE_DIR = Path(
