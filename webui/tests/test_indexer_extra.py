@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 from shutil import which
 
+import numpy as np
 import pytest
 
 
@@ -1203,9 +1204,9 @@ class TestRunSpeechErrorIsolation:
 # ---------------------------------------------------------------------------
 #
 # `python -m webui.indexer_extra <root>` must run every pass this module
-# owns (metadata, then OCR, then transcripts), in that order, so a
-# command-line index is complete without a caller having to invoke each
-# pass separately. Vectors are a separate stage (sentrysearch index, driven
+# owns (metadata, then OCR, then transcripts, then faces), in that order,
+# so a command-line index is complete without a caller having to invoke
+# each pass separately. Vectors are a separate stage (sentrysearch index, driven
 # by brolly.sh), not part of this module. Each pass here is monkeypatched
 # directly, since this section tests orchestration (order, argument
 # plumbing, output), never real ffmpeg/Whisper/Vision behavior, which the
@@ -1213,7 +1214,7 @@ class TestRunSpeechErrorIsolation:
 
 
 class TestMain:
-    def test_main_runs_metadata_then_ocr_then_speech_in_order(
+    def test_main_runs_metadata_then_ocr_then_speech_then_faces_in_order(
         self, isolated_data_dir, monkeypatch
     ):
         sidecar, indexer_extra = isolated_data_dir
@@ -1231,13 +1232,18 @@ class TestMain:
             calls.append("speech")
             return {"done": 3, "total": 3, "failed": 0}
 
+        def _fake_run_faces(root, progress_cb=None):
+            calls.append("faces")
+            return {"done": 4, "total": 4, "failed": 0}
+
         monkeypatch.setattr(indexer_extra, "run", _fake_run)
         monkeypatch.setattr(indexer_extra, "run_ocr", _fake_run_ocr)
         monkeypatch.setattr(indexer_extra, "run_speech", _fake_run_speech)
+        monkeypatch.setattr(indexer_extra, "run_faces", _fake_run_faces)
 
         indexer_extra.main(["/some/footage/root"])
 
-        assert calls == ["metadata", "ocr", "speech"]
+        assert calls == ["metadata", "ocr", "speech", "faces"]
 
     def test_main_passes_the_given_root_to_every_pass(
         self, isolated_data_dir, monkeypatch
@@ -1252,10 +1258,11 @@ class TestMain:
         monkeypatch.setattr(indexer_extra, "run", _record)
         monkeypatch.setattr(indexer_extra, "run_ocr", _record)
         monkeypatch.setattr(indexer_extra, "run_speech", _record)
+        monkeypatch.setattr(indexer_extra, "run_faces", _record)
 
         indexer_extra.main(["/my/footage"])
 
-        assert roots_seen == ["/my/footage", "/my/footage", "/my/footage"]
+        assert roots_seen == ["/my/footage"] * 4
 
     def test_main_wires_a_progress_callback_into_every_pass(
         self, isolated_data_dir, monkeypatch
@@ -1274,6 +1281,7 @@ class TestMain:
         monkeypatch.setattr(indexer_extra, "run", _fake_pass)
         monkeypatch.setattr(indexer_extra, "run_ocr", _fake_pass)
         monkeypatch.setattr(indexer_extra, "run_speech", _fake_pass)
+        monkeypatch.setattr(indexer_extra, "run_faces", _fake_pass)
 
         # main() builds its own progress printer; this test only needs to
         # confirm every pass actually receives a callable progress_cb, which
@@ -1295,6 +1303,9 @@ class TestMain:
         monkeypatch.setattr(
             indexer_extra, "run_speech", lambda root, progress_cb=None: {"done": 3, "total": 3, "failed": 2}
         )
+        monkeypatch.setattr(
+            indexer_extra, "run_faces", lambda root, progress_cb=None: {"done": 6, "total": 6, "failed": 3}
+        )
 
         indexer_extra.main(["/some/root"])
 
@@ -1306,6 +1317,7 @@ class TestMain:
         metadata_lines = [ln for ln in lines if "metadata" in ln and "done" in ln]
         ocr_lines = [ln for ln in lines if "ocr" in ln and "done" in ln]
         speech_lines = [ln for ln in lines if "speech" in ln and "done" in ln]
+        faces_lines = [ln for ln in lines if "faces" in ln and "done" in ln]
 
         assert len(metadata_lines) == 1
         assert "5" in metadata_lines[0] and "1" in metadata_lines[0]
@@ -1313,6 +1325,8 @@ class TestMain:
         assert "4" in ocr_lines[0]
         assert len(speech_lines) == 1
         assert "3" in speech_lines[0] and "2" in speech_lines[0]
+        assert len(faces_lines) == 1
+        assert "6" in faces_lines[0] and "3" in faces_lines[0]
 
     def test_main_prints_a_summary_line_even_when_nothing_failed(
         self, isolated_data_dir, monkeypatch, capsys
@@ -1331,6 +1345,9 @@ class TestMain:
         monkeypatch.setattr(
             indexer_extra, "run_speech", lambda root, progress_cb=None: {"done": 2, "total": 2, "failed": 0}
         )
+        monkeypatch.setattr(
+            indexer_extra, "run_faces", lambda root, progress_cb=None: {"done": 2, "total": 2, "failed": 0}
+        )
 
         indexer_extra.main(["/some/root"])
 
@@ -1338,6 +1355,7 @@ class TestMain:
         assert "metadata" in out
         assert "ocr" in out
         assert "speech" in out
+        assert "faces" in out
 
     def test_main_requires_exactly_one_argument(self, isolated_data_dir):
         sidecar, indexer_extra = isolated_data_dir
@@ -1360,6 +1378,9 @@ class TestMain:
         monkeypatch.setattr(
             indexer_extra, "run_speech", lambda root, progress_cb=None: {"done": 0, "total": 0, "failed": 0}
         )
+        monkeypatch.setattr(
+            indexer_extra, "run_faces", lambda root, progress_cb=None: {"done": 0, "total": 0, "failed": 0}
+        )
 
         def _boom(*args, **kwargs):
             raise AssertionError("main must not construct LocalEmbedder")
@@ -1367,3 +1388,447 @@ class TestMain:
         monkeypatch.setattr("sentrysearch.local_embedder.LocalEmbedder", _boom)
 
         indexer_extra.main(["/some/root"])  # must succeed without touching the embedder
+
+
+# ---------------------------------------------------------------------------
+# Faces pass (run_faces)
+# ---------------------------------------------------------------------------
+#
+# Detection is always monkeypatched here: these tests exercise frame
+# sampling, quality floors, sidecar wiring, incremental skip, lazy analyzer
+# loading, and error isolation, never real InsightFace output (so the test
+# suite never needs the buffalo_l model download). Real-footage recognition
+# quality is verified separately on the actual library, per the change tasks.
+
+
+def _face(det_score=0.9, h=0.4, embedding=None, x=0.1, y=0.1, w=0.2):
+    """Build one fake detection dict in _detect_faces' return shape:
+    normalized bbox fractions, detector confidence, and a float32 embedding."""
+    if embedding is None:
+        embedding = np.full(512, 0.5, dtype=np.float32)
+    return {"x": x, "y": y, "w": w, "h": h, "det_score": det_score, "embedding": embedding}
+
+
+def _install_fake_faces(
+    monkeypatch,
+    indexer_extra,
+    faces_by_call: dict[int, list] | None = None,
+    loads: list | None = None,
+    calls: list | None = None,
+    raise_on_call: int | None = None,
+):
+    """Fake the analyzer loader and the per-frame detection seam.
+
+    *faces_by_call* maps a 0-based detection call index (in sampling order,
+    across all files) to the detections that call should return; any other
+    call returns no faces. *loads* collects one entry per analyzer load and
+    *calls* one entry per detection call, so tests can assert laziness and
+    skip behavior. *raise_on_call* makes exactly that call index raise, for
+    error-isolation tests.
+    """
+    state = {"n": 0}
+
+    def _fake_load():
+        if loads is not None:
+            loads.append(True)
+        return object()
+
+    def _fake_detect(analyzer, frame_path):
+        index = state["n"]
+        state["n"] += 1
+        if calls is not None:
+            calls.append(frame_path)
+        if raise_on_call is not None and index == raise_on_call:
+            raise RuntimeError("synthetic detection failure")
+        return (faces_by_call or {}).get(index, [])
+
+    monkeypatch.setattr(indexer_extra, "load_face_analyzer", _fake_load)
+    monkeypatch.setattr(indexer_extra, "_detect_faces", _fake_detect)
+
+
+class TestRunFaces:
+    def test_run_faces_stores_detection_and_marks_done(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        embedding = np.linspace(-1.0, 1.0, 512, dtype=np.float32)
+        _install_fake_faces(
+            monkeypatch, indexer_extra,
+            faces_by_call={0: [_face(det_score=0.87, embedding=embedding)]},
+        )
+
+        result = indexer_extra.run_faces(str(root))
+
+        assert result == {"done": 1, "total": 1, "failed": 0}
+        faces = sidecar.all_faces()
+        assert len(faces) == 1
+        face = faces[0]
+        assert face["file"] == str(dest.resolve())
+        assert face["t"] == 0.0
+        assert face["x"] == 0.1
+        assert face["y"] == 0.1
+        assert face["w"] == 0.2
+        assert face["h"] == 0.4
+        assert face["det_score"] == pytest.approx(0.87)
+        assert face["embedding"] == embedding.tobytes()
+        assert sidecar.is_faces_done(str(dest.resolve())) is True
+
+    def test_run_faces_no_faces_stores_nothing_but_marks_done(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        _install_fake_faces(monkeypatch, indexer_extra)
+
+        indexer_extra.run_faces(str(root))
+
+        assert sidecar.all_faces() == []
+        assert sidecar.is_faces_done(str(dest.resolve())) is True
+
+    def test_run_faces_drops_detections_below_score_floor(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        (root / sample_clip.name).write_bytes(sample_clip.read_bytes())
+        weak = _face(det_score=indexer_extra.FACE_MIN_DET_SCORE - 0.1)
+        _install_fake_faces(monkeypatch, indexer_extra, faces_by_call={0: [weak]})
+
+        indexer_extra.run_faces(str(root))
+
+        assert sidecar.all_faces() == []
+
+    def test_run_faces_drops_detections_below_size_floor(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        (root / sample_clip.name).write_bytes(sample_clip.read_bytes())
+        tiny = _face(h=indexer_extra.FACE_MIN_SIZE_FRAC / 2)
+        _install_fake_faces(monkeypatch, indexer_extra, faces_by_call={0: [tiny]})
+
+        indexer_extra.run_faces(str(root))
+
+        assert sidecar.all_faces() == []
+
+    def test_run_faces_keeps_good_detection_while_dropping_bad_ones_in_same_frame(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        (root / sample_clip.name).write_bytes(sample_clip.read_bytes())
+        good = _face(det_score=0.9)
+        weak = _face(det_score=0.2)
+        tiny = _face(h=0.01)
+        _install_fake_faces(
+            monkeypatch, indexer_extra, faces_by_call={0: [good, weak, tiny]}
+        )
+
+        indexer_extra.run_faces(str(root))
+
+        assert len(sidecar.all_faces()) == 1
+
+    def test_run_faces_reports_progress_with_stage_faces(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        (root / sample_clip.name).write_bytes(sample_clip.read_bytes())
+        _install_fake_faces(monkeypatch, indexer_extra)
+        events = []
+
+        def _cb(stage, done, total):
+            events.append({"stage": stage, "done": done, "total": total})
+
+        indexer_extra.run_faces(str(root), progress_cb=_cb)
+
+        assert events
+        assert all(e["stage"] == "faces" for e in events)
+        assert events[-1]["done"] == events[-1]["total"] == 1
+
+    def test_run_faces_loads_analyzer_lazily_at_most_once(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        (root / "a.mp4").write_bytes(sample_clip.read_bytes())
+        (root / "b.mp4").write_bytes(sample_clip.read_bytes())
+        loads: list = []
+        _install_fake_faces(monkeypatch, indexer_extra, loads=loads)
+
+        indexer_extra.run_faces(str(root))
+
+        assert loads == [True]
+
+    def test_run_faces_does_not_load_analyzer_when_nothing_to_do(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        sidecar.upsert_file(str(dest.resolve()))
+        sidecar.mark_faces_done(str(dest.resolve()))
+        loads: list = []
+        _install_fake_faces(monkeypatch, indexer_extra, loads=loads)
+
+        indexer_extra.run_faces(str(root))
+
+        assert loads == []
+
+    def test_run_faces_does_not_import_qwen_embedder(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        (root / sample_clip.name).write_bytes(sample_clip.read_bytes())
+        _install_fake_faces(monkeypatch, indexer_extra)
+
+        def _boom(*args, **kwargs):
+            raise AssertionError("run_faces must not construct LocalEmbedder")
+
+        monkeypatch.setattr("sentrysearch.local_embedder.LocalEmbedder", _boom)
+
+        indexer_extra.run_faces(str(root))  # must succeed without the embedder
+
+
+class TestRunFacesIncremental:
+    def test_run_faces_skips_files_already_marked_faces_done(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        sidecar.upsert_file(str(dest.resolve()))
+        sidecar.mark_faces_done(str(dest.resolve()))
+        calls: list = []
+        _install_fake_faces(monkeypatch, indexer_extra, calls=calls)
+
+        result = indexer_extra.run_faces(str(root))
+
+        assert calls == []
+        assert sidecar.all_faces() == []
+        assert result == {"done": 1, "total": 1, "failed": 0}
+
+
+class TestRunFacesErrorIsolation:
+    def test_detection_error_on_one_file_does_not_abort_the_batch(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        """The first file's very first detection call raises; that file must
+        be left unmarked (so a later run retries it) while the second file
+        still completes and is marked done."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        first = root / "a.mp4"
+        second = root / "b.mp4"
+        first.write_bytes(sample_clip.read_bytes())
+        second.write_bytes(sample_clip.read_bytes())
+        _install_fake_faces(monkeypatch, indexer_extra, raise_on_call=0)
+
+        result = indexer_extra.run_faces(str(root))
+
+        assert result == {"done": 2, "total": 2, "failed": 1}
+        assert sidecar.is_faces_done(str(first.resolve())) is False
+        assert sidecar.is_faces_done(str(second.resolve())) is True
+
+    def test_run_faces_inserts_bare_row_when_metadata_pass_has_not_run(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        _install_fake_faces(monkeypatch, indexer_extra)
+
+        indexer_extra.run_faces(str(root))
+
+        assert sidecar.has_file(str(dest.resolve())) is True
+        assert sidecar.is_faces_done(str(dest.resolve())) is True
+
+    def test_run_faces_never_clobbers_existing_metadata(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        sidecar.upsert_file(str(dest.resolve()), duration=9.0, phash="abc123")
+        _install_fake_faces(monkeypatch, indexer_extra)
+
+        indexer_extra.run_faces(str(root))
+
+        row = sidecar.get_file(str(dest.resolve()))
+        assert row["duration"] == 9.0
+        assert row["phash"] == "abc123"
+        assert row["faces_done"] == 1
+
+    def test_run_faces_second_run_does_no_further_work_and_no_duplicates(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        """Run the pass twice in-process (the run_ocr/run_speech siblings'
+        two-run idiom): the second run must skip the already-done file, make
+        no detection calls, and store no duplicate rows."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        (root / sample_clip.name).write_bytes(sample_clip.read_bytes())
+        calls: list = []
+        _install_fake_faces(
+            monkeypatch, indexer_extra,
+            faces_by_call={0: [_face()]}, calls=calls,
+        )
+
+        indexer_extra.run_faces(str(root))
+        calls_after_first = len(calls)
+        assert len(sidecar.all_faces()) == 1
+
+        result = indexer_extra.run_faces(str(root))
+
+        assert len(calls) == calls_after_first  # no re-detection
+        assert len(sidecar.all_faces()) == 1  # no duplicate rows
+        assert result == {"done": 1, "total": 1, "failed": 0}
+
+
+class TestRunFacesFrameWiring:
+    def test_run_faces_extracts_at_face_width_and_interval(
+        self, isolated_data_dir, longer_clip, tmp_path, monkeypatch
+    ):
+        """Pin the wiring of the tunable constants: every extraction must ask
+        for _FACE_FRAME_WIDTH, and a 6s clip at FACE_FRAME_INTERVAL_SEC=2.0
+        samples exactly t=0, 2, 4. Uses a recording fake for
+        _extract_frame_at (returning False, so no detection runs)."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / longer_clip.name
+        dest.write_bytes(longer_clip.read_bytes())
+        _install_fake_faces(monkeypatch, indexer_extra)
+        extractions: list[dict] = []
+
+        def _record_extract(path, out_path, timestamp, width=indexer_extra._OCR_FRAME_WIDTH):
+            extractions.append({"timestamp": timestamp, "width": width})
+            return False
+
+        monkeypatch.setattr(indexer_extra, "_extract_frame_at", _record_extract)
+
+        indexer_extra.run_faces(str(root))
+
+        assert [e["timestamp"] for e in extractions] == [0.0, 2.0, 4.0]
+        assert all(e["width"] == indexer_extra._FACE_FRAME_WIDTH for e in extractions)
+        # Extraction failing on every frame is still a completed scan.
+        assert sidecar.is_faces_done(str(dest.resolve())) is True
+
+
+class _StubFace:
+    """Duck-typed stand-in for insightface's Face: just the three attributes
+    _detect_faces reads (bbox in pixels, det_score, normed_embedding)."""
+
+    def __init__(self, bbox, det_score=0.9, embedding=None):
+        self.bbox = bbox
+        self.det_score = det_score
+        self.normed_embedding = (
+            embedding if embedding is not None else np.full(512, 0.1, dtype=np.float32)
+        )
+
+
+class _StubAnalyzer:
+    """Duck-typed stand-in for FaceAnalysis: get() returns pre-seeded faces
+    regardless of the image, so _detect_faces' own math (decode, normalize,
+    clamp) is exercised with zero model dependency."""
+
+    def __init__(self, faces):
+        self._faces = faces
+
+    def get(self, img):
+        return self._faces
+
+
+class TestDetectFaces:
+    """_detect_faces is the only nontrivial math behind the mocked seam, so
+    it gets direct coverage with a real (tiny, generated) PNG and a stub
+    analyzer: the test that pins the bbox-fraction contract the faces table
+    stores forever."""
+
+    @pytest.fixture
+    def tiny_frame(self, tmp_path):
+        """A real 160x90 PNG on disk, written with cv2 (already a dependency
+        via insightface), so cv2.imread in _detect_faces exercises its real
+        decode path."""
+        import cv2
+
+        frame_path = tmp_path / "frame.png"
+        cv2.imwrite(str(frame_path), np.zeros((90, 160, 3), dtype=np.uint8))
+        return frame_path
+
+    def test_detect_faces_normalizes_bbox_to_frame_fractions(
+        self, isolated_data_dir, tiny_frame
+    ):
+        _, indexer_extra = isolated_data_dir
+        analyzer = _StubAnalyzer([_StubFace(bbox=(16.0, 9.0, 48.0, 45.0), det_score=0.8)])
+
+        detections = indexer_extra._detect_faces(analyzer, tiny_frame)
+
+        assert len(detections) == 1
+        det = detections[0]
+        assert det["x"] == pytest.approx(0.1)
+        assert det["y"] == pytest.approx(0.1)
+        assert det["w"] == pytest.approx(0.2)
+        assert det["h"] == pytest.approx(0.4)
+        assert det["det_score"] == pytest.approx(0.8)
+        assert det["embedding"].dtype == np.float32
+        assert det["embedding"].shape == (512,)
+
+    def test_detect_faces_clamps_offscreen_boxes_into_the_frame(
+        self, isolated_data_dir, tiny_frame
+    ):
+        """A partially visible face can be detected with corners past the
+        frame edges; the stored fractions must describe only the on-frame
+        span, never exceed [0, 1], and never inflate w/h with off-frame
+        pixels (which would bias the FACE_MIN_SIZE_FRAC floor)."""
+        _, indexer_extra = isolated_data_dir
+        analyzer = _StubAnalyzer(
+            [_StubFace(bbox=(-16.0, 45.0, 80.0, 135.0))]  # spills left and bottom
+        )
+
+        detections = indexer_extra._detect_faces(analyzer, tiny_frame)
+
+        det = detections[0]
+        assert det["x"] == pytest.approx(0.0)
+        assert det["y"] == pytest.approx(0.5)
+        assert det["w"] == pytest.approx(0.5)  # only the on-frame 80px of 160
+        assert det["h"] == pytest.approx(0.5)  # only the on-frame 45px of 90
+        assert 0.0 <= det["x"] <= 1.0 and 0.0 <= det["y"] <= 1.0
+        assert det["x"] + det["w"] <= 1.0
+        assert det["y"] + det["h"] <= 1.0
+
+    def test_detect_faces_returns_empty_for_undecodable_frame(
+        self, isolated_data_dir, tmp_path
+    ):
+        """A frame that fails to decode has no faces rather than raising,
+        mirroring _compute_phash's tolerance for a bad extract."""
+        _, indexer_extra = isolated_data_dir
+        not_an_image = tmp_path / "frame.png"
+        not_an_image.write_bytes(b"not a png")
+        analyzer = _StubAnalyzer([_StubFace(bbox=(0.0, 0.0, 10.0, 10.0))])
+
+        assert indexer_extra._detect_faces(analyzer, not_an_image) == []

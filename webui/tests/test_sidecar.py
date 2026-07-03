@@ -785,3 +785,297 @@ class TestListFolders:
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
         assert sidecar.list_folders() == []
+
+
+# ---------------------------------------------------------------------------
+# Faces and persons (face recognition storage)
+# ---------------------------------------------------------------------------
+#
+# The faces table stores per-detection embeddings written by the faces pass;
+# persons/person_photos store the enrolled library. Embeddings are opaque
+# BLOBs at this layer (numpy encoding is the caller's concern), so these
+# tests only assert exact byte round-trips, never vector math.
+
+
+class TestFacesSchemaMigration:
+    """faces_done backs the incremental faces pass exactly like ocr_done and
+    speech_done back theirs; the faces/persons/person_photos tables must be
+    created by init_db() and added to an older database without losing rows."""
+
+    def test_init_db_adds_faces_done_column(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        con = sidecar.connect()
+        columns = {row["name"] for row in con.execute("PRAGMA table_info(files)").fetchall()}
+        con.close()
+        assert "faces_done" in columns
+
+    def test_new_rows_default_faces_done_to_zero(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4")
+        con = sidecar.connect()
+        row = con.execute(
+            "SELECT faces_done FROM files WHERE path = ?", ("/videos/a.mp4",)
+        ).fetchone()
+        con.close()
+        assert row["faces_done"] == 0
+
+    def test_migration_adds_faces_done_to_tier2_db_without_losing_rows(self, isolated_data_dir):
+        """Simulate a database from before this change: a files table that
+        already has ocr_done/speech_done but predates faces_done, holding a
+        fully indexed row. init_db() must add only the missing column."""
+        sidecar, data_dir = isolated_data_dir
+        data_dir.mkdir(parents=True, exist_ok=True)
+        con = sidecar.connect()
+        con.execute(
+            """
+            CREATE TABLE files (
+                path TEXT PRIMARY KEY,
+                folder TEXT,
+                duration REAL,
+                captured_at TEXT,
+                captured_approx INTEGER,
+                width INTEGER,
+                height INTEGER,
+                phash TEXT,
+                indexed_at TEXT,
+                ocr_done INTEGER DEFAULT 0,
+                speech_done INTEGER DEFAULT 0
+            )
+            """
+        )
+        con.execute(
+            "INSERT INTO files(path, duration, ocr_done, speech_done) VALUES (?, ?, 1, 1)",
+            ("/videos/old.mp4", 7.5),
+        )
+        con.commit()
+        con.close()
+
+        sidecar.init_db()
+
+        row = sidecar.get_file("/videos/old.mp4")
+        assert row is not None
+        assert row["duration"] == 7.5
+        assert row["ocr_done"] == 1
+        assert row["speech_done"] == 1
+        assert row["faces_done"] == 0
+
+    def test_migration_is_idempotent_for_faces_done(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.init_db()
+        con = sidecar.connect()
+        columns = [row["name"] for row in con.execute("PRAGMA table_info(files)").fetchall()]
+        con.close()
+        assert columns.count("faces_done") == 1
+
+    def test_faces_persons_and_person_photos_tables_created(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        con = sidecar.connect()
+        names = {
+            row["name"]
+            for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        con.close()
+        assert {"faces", "persons", "person_photos"} <= names
+
+
+class TestFacesDoneHelpers:
+    def test_is_faces_done_false_when_row_absent(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        assert sidecar.is_faces_done("/videos/missing.mp4") is False
+
+    def test_mark_faces_done_roundtrip(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4")
+        assert sidecar.is_faces_done("/videos/a.mp4") is False
+        sidecar.mark_faces_done("/videos/a.mp4")
+        assert sidecar.is_faces_done("/videos/a.mp4") is True
+
+    def test_marking_faces_done_does_not_affect_other_passes(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4")
+        sidecar.mark_faces_done("/videos/a.mp4")
+        assert sidecar.is_ocr_done("/videos/a.mp4") is False
+        assert sidecar.is_speech_done("/videos/a.mp4") is False
+
+    def test_mark_faces_done_on_unknown_path_does_not_raise(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.mark_faces_done("/videos/never_indexed.mp4")  # must not raise
+        assert sidecar.is_faces_done("/videos/never_indexed.mp4") is False
+
+
+class TestAddAndListFaces:
+    def test_add_face_roundtrips_all_fields_and_exact_embedding_bytes(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        embedding = bytes(range(64))
+        sidecar.add_face(
+            "/videos/a.mp4",
+            t=4.0,
+            x=0.25,
+            y=0.1,
+            w=0.2,
+            h=0.3,
+            det_score=0.87,
+            embedding=embedding,
+        )
+        faces = sidecar.all_faces()
+        assert len(faces) == 1
+        face = faces[0]
+        assert face["file"] == "/videos/a.mp4"
+        assert face["t"] == 4.0
+        assert face["x"] == 0.25
+        assert face["y"] == 0.1
+        assert face["w"] == 0.2
+        assert face["h"] == 0.3
+        assert face["det_score"] == 0.87
+        assert face["embedding"] == embedding
+
+    def test_all_faces_returns_every_stored_detection(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        for t in (0.0, 2.0):
+            sidecar.add_face(
+                "/videos/a.mp4", t=t, x=0.1, y=0.1, w=0.2, h=0.2,
+                det_score=0.9, embedding=b"\x01",
+            )
+        sidecar.add_face(
+            "/videos/b.mp4", t=0.0, x=0.1, y=0.1, w=0.2, h=0.2,
+            det_score=0.8, embedding=b"\x02",
+        )
+        faces = sidecar.all_faces()
+        assert len(faces) == 3
+        assert {f["file"] for f in faces} == {"/videos/a.mp4", "/videos/b.mp4"}
+
+    def test_face_counts(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        assert sidecar.face_counts() == {"faces": 0, "persons": 0}
+        sidecar.add_face(
+            "/videos/a.mp4", t=0.0, x=0.1, y=0.1, w=0.2, h=0.2,
+            det_score=0.9, embedding=b"\x01",
+        )
+        sidecar.create_person("Cordillia Tan")
+        assert sidecar.face_counts() == {"faces": 1, "persons": 1}
+
+
+class TestPersons:
+    def test_create_person_returns_int_id(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        person_id = sidecar.create_person("Cordillia Tan")
+        assert isinstance(person_id, int)
+
+    def test_create_person_with_existing_name_returns_existing_id(self, isolated_data_dir):
+        """Re-enrolling a name means "add to that person", mirroring
+        create_collection's use-that-one behavior, so the storage layer must
+        hand back the same id rather than raising on the UNIQUE name."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        first = sidecar.create_person("Cordillia Tan")
+        second = sidecar.create_person("Cordillia Tan")
+        assert first == second
+        assert len(sidecar.list_persons()) == 1
+
+    def test_get_person_none_for_missing_id(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        assert sidecar.get_person(9999) is None
+
+    def test_person_photos_extend_photo_count(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        person_id = sidecar.create_person("Cordillia Tan")
+        sidecar.add_person_photo(person_id, b"\x01" * 8)
+        sidecar.add_person_photo(person_id, b"\x02" * 8)
+        persons = sidecar.list_persons()
+        assert len(persons) == 1
+        assert persons[0]["photo_count"] == 2
+        assert persons[0]["name"] == "Cordillia Tan"
+        assert persons[0]["created_at"]  # server-generated, non-empty
+
+    def test_person_photo_embeddings_roundtrip_in_insertion_order(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        person_id = sidecar.create_person("Cordillia Tan")
+        sidecar.add_person_photo(person_id, b"first")
+        sidecar.add_person_photo(person_id, b"second")
+        assert sidecar.person_photo_embeddings(person_id) == [b"first", b"second"]
+
+    def test_set_person_reference_stores_embedding_and_crop(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        person_id = sidecar.create_person("Cordillia Tan")
+        sidecar.set_person_reference(person_id, embedding=b"mean-emb", crop=b"jpeg-bytes")
+        person = sidecar.get_person(person_id)
+        assert person["embedding"] == b"mean-emb"
+        assert person["crop"] == b"jpeg-bytes"
+
+    def test_set_person_reference_without_crop_preserves_existing_crop(self, isolated_data_dir):
+        """Adding photos later recomputes the mean embedding but should not
+        wipe the display crop chosen at first enrollment."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        person_id = sidecar.create_person("Cordillia Tan")
+        sidecar.set_person_reference(person_id, embedding=b"mean-1", crop=b"jpeg-bytes")
+        sidecar.set_person_reference(person_id, embedding=b"mean-2")
+        person = sidecar.get_person(person_id)
+        assert person["embedding"] == b"mean-2"
+        assert person["crop"] == b"jpeg-bytes"
+
+    def test_get_person_includes_photo_count(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        person_id = sidecar.create_person("Cordillia Tan")
+        sidecar.add_person_photo(person_id, b"\x01")
+        person = sidecar.get_person(person_id)
+        assert person["photo_count"] == 1
+
+    def test_delete_person_removes_person_and_photos(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        person_id = sidecar.create_person("Cordillia Tan")
+        sidecar.add_person_photo(person_id, b"\x01")
+        sidecar.set_person_reference(person_id, embedding=b"mean", crop=b"crop")
+        sidecar.delete_person(person_id)
+        assert sidecar.get_person(person_id) is None
+        assert sidecar.list_persons() == []
+        assert sidecar.person_photo_embeddings(person_id) == []
+
+    def test_delete_person_does_not_touch_faces_table(self, isolated_data_dir):
+        """The unlabeled faces index is independent of the person library;
+        deleting a person must never delete footage detections."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_face(
+            "/videos/a.mp4", t=0.0, x=0.1, y=0.1, w=0.2, h=0.2,
+            det_score=0.9, embedding=b"\x01",
+        )
+        person_id = sidecar.create_person("Cordillia Tan")
+        sidecar.delete_person(person_id)
+        assert len(sidecar.all_faces()) == 1
+
+    def test_delete_unknown_person_does_not_raise(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.delete_person(9999)  # must not raise
+
+    def test_list_persons_excludes_blobs(self, isolated_data_dir):
+        """The list endpoint feeds the UI rail; blobs are served separately,
+        so the listing must stay lightweight."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        person_id = sidecar.create_person("Cordillia Tan")
+        sidecar.set_person_reference(person_id, embedding=b"mean", crop=b"crop")
+        persons = sidecar.list_persons()
+        assert "embedding" not in persons[0]
+        assert "crop" not in persons[0]

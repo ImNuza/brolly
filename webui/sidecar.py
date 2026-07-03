@@ -1,9 +1,10 @@
 """SQLite sidecar: structured and lexical storage next to the ChromaDB vector store.
 
 ChromaDB holds scene-chunk vectors. Everything else structured or literal
-(clip metadata, OCR and transcript text, collections, favorites) lives here
-in one small SQLite database, kept in a durable data dir separate from the
-disposable thumb and preview cache (see app.py's CACHE_DIR). Wiping the media
+(clip metadata, OCR and transcript text, face detections, the enrolled
+person library, collections, favorites) lives here in one small SQLite
+database, kept in a durable data dir separate from the disposable thumb
+and preview cache (see app.py's CACHE_DIR). Wiping the media
 cache to reclaim disk must never touch this database.
 
 Single-user localhost tool, so connections are simple: open one per call
@@ -111,19 +112,68 @@ CREATE TABLE IF NOT EXISTS favorites (
 )
 """
 
+# One row per face detection made by the faces pass: where (file, t, bbox) and
+# who-shaped (a 512-float32 ArcFace embedding as an opaque BLOB, L2-normalized
+# by the writer so search can treat cosine similarity as a dot product). The
+# bbox is stored as fractions of the frame (resolution-independent). A plain
+# table, not FTS5: nothing here is lexical, and at this library's scale search
+# loads every row and brute-forces cosine in numpy.
+_SCHEMA_FACES = """
+CREATE TABLE IF NOT EXISTS faces (
+    id INTEGER PRIMARY KEY,
+    file TEXT,
+    t REAL,
+    x REAL,
+    y REAL,
+    w REAL,
+    h REAL,
+    det_score REAL,
+    embedding BLOB
+)
+"""
 
-_PER_PASS_TRACKING_COLUMNS = ("ocr_done", "speech_done")
+_SCHEMA_FACES_FILE_INDEX = """
+CREATE INDEX IF NOT EXISTS idx_faces_file ON faces(file)
+"""
+
+# The enrolled person library. persons.embedding is the L2-normalized mean of
+# the per-photo embeddings in person_photos (kept so the mean can be recomputed
+# exactly when photos are added later); persons.crop is one small JPEG face
+# crop for the UI. Only embeddings and that crop persist; original enrollment
+# photo bytes are never stored.
+_SCHEMA_PERSONS = """
+CREATE TABLE IF NOT EXISTS persons (
+    id INTEGER PRIMARY KEY,
+    name TEXT UNIQUE,
+    created_at TEXT,
+    embedding BLOB,
+    crop BLOB
+)
+"""
+
+_SCHEMA_PERSON_PHOTOS = """
+CREATE TABLE IF NOT EXISTS person_photos (
+    id INTEGER PRIMARY KEY,
+    person_id INTEGER,
+    embedding BLOB,
+    added_at TEXT
+)
+"""
+
+
+_PER_PASS_TRACKING_COLUMNS = ("ocr_done", "speech_done", "faces_done")
 
 
 def _migrate_per_pass_tracking_columns(con: sqlite3.Connection) -> None:
-    """Add the files.ocr_done/speech_done columns if an older table predates
-    them, without touching existing rows.
+    """Add any missing per-pass tracking columns (_PER_PASS_TRACKING_COLUMNS:
+    ocr_done, speech_done, faces_done) to an older files table, without
+    touching existing rows.
 
     SQLite has no ADD COLUMN IF NOT EXISTS, so this checks PRAGMA
     table_info(files) first and only runs ALTER TABLE for a column that is
-    actually missing. Both flags default to 0 (not done), so backfilled rows
-    from before this migration are picked up by the OCR and transcript
-    passes on their next run rather than being silently skipped.
+    actually missing. Every flag defaults to 0 (not done), so backfilled
+    rows from before a migration are picked up by that column's pass on its
+    next run rather than being silently skipped.
     """
     existing = {row["name"] for row in con.execute("PRAGMA table_info(files)").fetchall()}
     for column in _PER_PASS_TRACKING_COLUMNS:
@@ -164,6 +214,10 @@ def init_db() -> None:
         con.execute(_SCHEMA_COLLECTIONS)
         con.execute(_SCHEMA_COLLECTION_MEMBERS)
         con.execute(_SCHEMA_FAVORITES)
+        con.execute(_SCHEMA_FACES)
+        con.execute(_SCHEMA_FACES_FILE_INDEX)
+        con.execute(_SCHEMA_PERSONS)
+        con.execute(_SCHEMA_PERSON_PHOTOS)
         con.commit()
     finally:
         con.close()
@@ -293,6 +347,17 @@ def is_speech_done(path: str) -> bool:
     return _is_pass_done(path, "speech_done")
 
 
+def mark_faces_done(path: str) -> None:
+    """Record that the faces pass has processed *path* (with or without any
+    face found), so it is not re-scanned on a later incremental run."""
+    _mark_pass_done(path, "faces_done")
+
+
+def is_faces_done(path: str) -> bool:
+    """Return whether the faces pass has already processed *path*."""
+    return _is_pass_done(path, "faces_done")
+
+
 def list_folders() -> list[str]:
     """Return the distinct non-null folder values in files, sorted.
 
@@ -383,6 +448,201 @@ def search_segments(query: str, *, source: str | None = None) -> list[dict]:
                 params.append(source)
             rows = con.execute(sql, params).fetchall()
             return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+# --- Faces and persons (face recognition) ------------------------------------
+#
+# Embeddings are opaque BLOBs at this layer: the faces pass and the search
+# endpoints agree on the encoding (512 float32, L2-normalized), and this
+# module only guarantees exact byte round-trips. The faces table (unlabeled
+# footage detections) is deliberately independent of the persons library:
+# deleting a person never touches footage detections, and re-running the
+# faces pass never touches enrolled persons.
+
+
+def add_face(
+    file: str,
+    *,
+    t: float,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    det_score: float,
+    embedding: bytes,
+) -> None:
+    """Record one face detection for *file* at *t* seconds. The bbox is in
+    frame fractions (resolution-independent), *det_score* is the detector's
+    confidence, and *embedding* is the opaque identity vector."""
+    con = connect()
+    try:
+        con.execute(
+            "INSERT INTO faces (file, t, x, y, w, h, det_score, embedding) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (file, t, x, y, w, h, det_score, embedding),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def all_faces() -> list[dict]:
+    """Return every stored face detection, embedding bytes included.
+
+    Search brute-forces cosine over the whole table (tens of MB at this
+    library's scale), so one full read per query is the deliberate design;
+    ordered by id so repeat reads are deterministic.
+    """
+    con = connect()
+    try:
+        rows = con.execute(
+            "SELECT id, file, t, x, y, w, h, det_score, embedding FROM faces ORDER BY id"
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def face_counts() -> dict:
+    """Return {"faces": n, "persons": n}. Kept separate from counts() so the
+    existing status payload (files/segments/ocr/speech) stays unchanged."""
+    con = connect()
+    try:
+        faces_n = con.execute("SELECT COUNT(*) FROM faces").fetchone()[0]
+        persons_n = con.execute("SELECT COUNT(*) FROM persons").fetchone()[0]
+        return {"faces": faces_n, "persons": persons_n}
+    finally:
+        con.close()
+
+
+def create_person(name: str) -> int:
+    """Create a person named *name* and return its id.
+
+    If a person with that name already exists, returns the existing id
+    instead of raising (name is UNIQUE): enrolling a name again means "add
+    to that person", the same use-that-one behavior as create_collection.
+    """
+    con = connect()
+    try:
+        row = con.execute("SELECT id FROM persons WHERE name = ?", (name,)).fetchone()
+        if row is not None:
+            return row["id"]
+        cur = con.execute(
+            "INSERT INTO persons(name, created_at) VALUES (?, ?)",
+            (name, _now_iso()),
+        )
+        con.commit()
+        return cur.lastrowid
+    finally:
+        con.close()
+
+
+def get_person(person_id: int) -> dict | None:
+    """Return the persons row for *person_id* as a dict (embedding and crop
+    blobs included, plus a computed photo_count), or None if unknown."""
+    con = connect()
+    try:
+        row = con.execute(
+            "SELECT id, name, created_at, embedding, crop FROM persons WHERE id = ?",
+            (person_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        person = dict(row)
+        person["photo_count"] = con.execute(
+            "SELECT COUNT(*) FROM person_photos WHERE person_id = ?", (person_id,)
+        ).fetchone()[0]
+        return person
+    finally:
+        con.close()
+
+
+def list_persons() -> list[dict]:
+    """Return every person as {id, name, created_at, photo_count}, ordered by
+    created_at. Deliberately excludes the embedding and crop blobs: this
+    feeds the UI's person rail, and blobs are fetched by dedicated routes."""
+    con = connect()
+    try:
+        rows = con.execute(
+            """
+            SELECT
+                p.id,
+                p.name,
+                p.created_at,
+                (SELECT COUNT(*) FROM person_photos ph WHERE ph.person_id = p.id)
+                    AS photo_count
+            FROM persons p
+            ORDER BY p.created_at
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def add_person_photo(person_id: int, embedding: bytes) -> None:
+    """Record one reference-photo embedding for *person_id*. The caller is
+    responsible for recomputing and storing the person's mean reference via
+    set_person_reference afterward."""
+    con = connect()
+    try:
+        con.execute(
+            "INSERT INTO person_photos(person_id, embedding, added_at) VALUES (?, ?, ?)",
+            (person_id, embedding, _now_iso()),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def person_photo_embeddings(person_id: int) -> list[bytes]:
+    """Return *person_id*'s per-photo embeddings in insertion order, so the
+    mean reference can be recomputed exactly when photos are added."""
+    con = connect()
+    try:
+        rows = con.execute(
+            "SELECT embedding FROM person_photos WHERE person_id = ? ORDER BY id",
+            (person_id,),
+        ).fetchall()
+        return [row["embedding"] for row in rows]
+    finally:
+        con.close()
+
+
+def set_person_reference(person_id: int, *, embedding: bytes, crop: bytes | None = None) -> None:
+    """Store *person_id*'s reference embedding, and the display crop when
+    given. A crop of None leaves any existing crop untouched (adding photos
+    later recomputes the mean without wiping the crop chosen at first
+    enrollment)."""
+    con = connect()
+    try:
+        if crop is None:
+            con.execute(
+                "UPDATE persons SET embedding = ? WHERE id = ?", (embedding, person_id)
+            )
+        else:
+            con.execute(
+                "UPDATE persons SET embedding = ?, crop = ? WHERE id = ?",
+                (embedding, crop, person_id),
+            )
+        con.commit()
+    finally:
+        con.close()
+
+
+def delete_person(person_id: int) -> None:
+    """Delete *person_id* and every reference-photo embedding stored for it.
+
+    A no-op if the id does not exist. Never touches the faces table: footage
+    detections are unlabeled and independent of the person library.
+    """
+    con = connect()
+    try:
+        con.execute("DELETE FROM person_photos WHERE person_id = ?", (person_id,))
+        con.execute("DELETE FROM persons WHERE id = ?", (person_id,))
+        con.commit()
     finally:
         con.close()
 

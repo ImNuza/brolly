@@ -25,3 +25,6 @@ coverage.xml
 .coverage
 
 CLAUDE.md
+
+# Personal face reference photos (never commit photos of real people)
+docs/face/

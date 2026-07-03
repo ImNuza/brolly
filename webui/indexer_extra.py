@@ -1,4 +1,4 @@
-"""Incremental metadata, perceptual-hash, OCR, and transcript indexing passes.
+"""Incremental metadata, perceptual-hash, OCR, transcript, and face indexing passes.
 
 Runs after the existing sentrysearch vector index, as its own stage(s), and
 never loads the Qwen model: it only shells out to ffprobe and ffmpeg, plus
@@ -20,10 +20,17 @@ recognizes any on-screen text with Apple Vision (fully on-device, no
 network), and stores non-empty recognized text with its timestamp in the
 sidecar's segments table for on-screen-text search.
 
-run_speech() is the final stage: it extracts each clip's audio to a 16 kHz
+run_speech() is a later stage: it extracts each clip's audio to a 16 kHz
 mono WAV and transcribes it with a local, resident Whisper model (fully
 on-device, no network), storing each non-empty transcript segment with its
 start/end time in the same sidecar segments table, for spoken-word search.
+
+run_faces() is the final stage: it samples frames at a fixed interval,
+detects faces with InsightFace buffalo_l (SCRFD-10GF detection + ArcFace
+embeddings) via onnxruntime on CPU, fully on-device, and stores each
+detection's identity embedding with its timestamp and bounding box in the
+sidecar's faces table, for person search. The models download once
+(~326MB) on first use; afterwards the pass is fully offline.
 """
 
 from __future__ import annotations
@@ -38,6 +45,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from shutil import which
 
+import numpy as np
 from ocrmac import ocrmac
 from pywhispercpp.model import Model
 
@@ -69,6 +77,30 @@ _DEFAULT_WHISPER_MODEL = "base"
 # this before being stored in the sidecar (which stores start/end in
 # seconds, matching the OCR pass's timestamps).
 _CENTISECONDS_PER_SECOND = 100.0
+
+# How often (in seconds) to sample a frame for face detection. The same 2.0s
+# cadence as OCR: b-roll subjects stay on screen for sustained stretches, so
+# halving the interval mostly re-detects the same appearances while doubling
+# a minutes-long pass. A person on screen for under ~2s can be missed; that
+# trade-off is documented in the add-face-recognition design.
+FACE_FRAME_INTERVAL_SEC = 2.0
+
+# Face frames are downscaled to this width (height preserves aspect ratio)
+# before detection. Wider than the OCR pass's 640: the detector internally
+# works at 640x640, but small background faces in 4K footage survive the
+# downscale to 1280 with more pixels than they would at 640, and extraction
+# stays cheap.
+_FACE_FRAME_WIDTH = 1280
+
+# Detections below this detector confidence are dropped: blurry, occluded,
+# or barely-there faces embed poorly and pollute person matching with noise.
+# Provisional until the milestone 5 calibration on the real library.
+FACE_MIN_DET_SCORE = 0.5
+
+# Detections whose height is below this fraction of the frame are dropped:
+# a face that small carries too few pixels for a reliable identity
+# embedding. Provisional until the milestone 5 calibration.
+FACE_MIN_SIZE_FRAC = 0.03
 
 # dHash parameters: downscale to (HASH_SIZE + 1) x HASH_SIZE grayscale, then
 # compare each pixel to its right neighbor. 8x8 (64 bits, 16 hex chars) is a
@@ -264,14 +296,18 @@ def probe_metadata(path: Path | str) -> dict:
     }
 
 
-def _extract_frame_at(path: Path, out_path: Path, timestamp: float) -> bool:
+def _extract_frame_at(
+    path: Path, out_path: Path, timestamp: float, width: int = _OCR_FRAME_WIDTH
+) -> bool:
     """Extract one frame from *path* at *timestamp* seconds to *out_path*.
 
     Same ffmpeg-seek approach as _extract_mid_frame, generalized to an
     arbitrary timestamp instead of always the clip's midpoint, and
-    downscaled to _OCR_FRAME_WIDTH (preserving aspect ratio) rather than the
-    phash pass's tiny comparison thumbnail, since OCR needs enough pixels to
-    read text. Returns whether the extraction produced a file.
+    downscaled to *width* (preserving aspect ratio) rather than the phash
+    pass's tiny comparison thumbnail: OCR needs enough pixels to read text
+    (the default _OCR_FRAME_WIDTH), and the faces pass passes its own wider
+    _FACE_FRAME_WIDTH so small faces survive the downscale. Returns whether
+    the extraction produced a file.
     """
     subprocess.run(
         [
@@ -284,7 +320,7 @@ def _extract_frame_at(path: Path, out_path: Path, timestamp: float) -> bool:
             "-frames:v",
             "1",
             "-vf",
-            f"scale={_OCR_FRAME_WIDTH}:-1",
+            f"scale={width}:-1",
             str(out_path),
         ],
         capture_output=True,
@@ -307,9 +343,12 @@ def _recognize_frame_text(frame_path: Path) -> str:
     return " ".join(pieces)
 
 
-def _sample_timestamps(duration: float) -> list[float]:
-    """Return the frame timestamps to sample for OCR: 0, OCR_FRAME_INTERVAL_SEC,
-    2 * OCR_FRAME_INTERVAL_SEC, ... up to *duration*.
+def _sample_timestamps(
+    duration: float, interval: float = OCR_FRAME_INTERVAL_SEC
+) -> list[float]:
+    """Return the frame timestamps to sample: 0, *interval*, 2 * *interval*,
+    ... up to *duration*. Defaults to the OCR cadence; the faces pass passes
+    FACE_FRAME_INTERVAL_SEC (currently the same value, tuned independently).
 
     A duration of 0 or less (probe failed to report one, or a 0-length
     clip) still samples a single frame at t=0 rather than sampling nothing,
@@ -322,7 +361,7 @@ def _sample_timestamps(duration: float) -> list[float]:
     t = 0.0
     while t < duration:
         timestamps.append(t)
-        t += OCR_FRAME_INTERVAL_SEC
+        t += interval
     return timestamps
 
 
@@ -587,7 +626,7 @@ def run_speech(root: str | Path, progress_cb=None) -> dict:
     """Walk *root* and record transcript segments (with timestamps) for
     files not yet marked speech_done in the sidecar.
 
-    Mirrors run_ocr()'s shape and resilience, as the final stage: skips any
+    Mirrors run_ocr()'s shape and resilience, as a later stage: skips any
     file already speech_done (incremental, so a full library can be re-run
     after every reindex without re-transcribing footage that has not
     changed), transcribes each remaining clip's audio with a local, resident
@@ -646,9 +685,174 @@ def run_speech(root: str | Path, progress_cb=None) -> dict:
     return {"done": done, "total": total, "failed": failed}
 
 
+def load_face_analyzer():
+    """Load the buffalo_l face detector + embedder, CPU-only, once per pass.
+
+    Public (unlike the other helpers here) because app.py's person-library
+    endpoints share the same analyzer for enrollment photos, resident in
+    app state, rather than duplicating the load configuration.
+
+    Imported lazily so the metadata/OCR/speech passes never pay the
+    insightface import, and so tests can monkeypatch this loader without the
+    package's models being present. The first call ever downloads the model
+    pack (~326MB) to ~/.insightface/models/; every later call is fully
+    offline. Only the detection and recognition sub-models are loaded (no
+    genderage/landmarks). The pretrained weights are licensed for
+    non-commercial research use only; see HOWTO.md and the
+    add-face-recognition design before any commercial use.
+    """
+    from insightface.app import FaceAnalysis
+
+    analyzer = FaceAnalysis(
+        name="buffalo_l",
+        allowed_modules=["detection", "recognition"],
+        providers=["CPUExecutionProvider"],
+    )
+    analyzer.prepare(ctx_id=0, det_size=(640, 640))
+    return analyzer
+
+
+def _detect_faces(analyzer, frame_path: Path) -> list[dict]:
+    """Run *analyzer* on one extracted frame and return one dict per face:
+    bbox as frame fractions (x, y, w, h), the detector confidence, and the
+    L2-normalized float32 identity embedding.
+
+    Fully on-device: detection and embedding run in local onnxruntime
+    sessions, no frame or footage data leaves the machine. This thin wrapper
+    is the seam tests monkeypatch (mirroring _recognize_frame_text), so the
+    suite never needs real models. A frame that fails to decode simply has
+    no faces rather than raising.
+    """
+    import cv2
+
+    img = cv2.imread(str(frame_path), cv2.IMREAD_COLOR)
+    if img is None:
+        return []
+    height, width = img.shape[:2]
+    detections = []
+    for face in analyzer.get(img):
+        x1, y1, x2, y2 = (float(v) for v in face.bbox)
+        # Clamp both corners onto the frame BEFORE dividing: the detector
+        # can return a box extending past an edge for a partially visible
+        # face, and unclamped corners would store fractions outside [0, 1]
+        # or inflate w/h past the face's true on-frame span (which would
+        # also bias the FACE_MIN_SIZE_FRAC floor).
+        x1 = min(max(x1, 0.0), float(width))
+        x2 = min(max(x2, 0.0), float(width))
+        y1 = min(max(y1, 0.0), float(height))
+        y2 = min(max(y2, 0.0), float(height))
+        detections.append(
+            {
+                "x": x1 / width,
+                "y": y1 / height,
+                "w": (x2 - x1) / width,
+                "h": (y2 - y1) / height,
+                "det_score": float(face.det_score),
+                "embedding": np.asarray(face.normed_embedding, dtype=np.float32),
+            }
+        )
+    return detections
+
+
+def _faces_file(analyzer, path: Path, duration: float, resolved: str) -> None:
+    """Sample frames across *path* and store every kept face detection.
+
+    Detections below FACE_MIN_DET_SCORE or smaller than FACE_MIN_SIZE_FRAC
+    of the frame height are dropped here (not inside _detect_faces), so the
+    floors apply to whatever the detection seam returns, monkeypatched fakes
+    included. Embeddings are stored as raw float32 bytes; the writer side of
+    the encoding contract documented in sidecar.add_face. Does not itself
+    mark the file faces_done; the caller (run_faces) does that once this
+    returns without raising, whether or not any face was found.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        frame_path = Path(tmp) / "frame.png"
+        for t in _sample_timestamps(duration, interval=FACE_FRAME_INTERVAL_SEC):
+            if not _extract_frame_at(path, frame_path, t, width=_FACE_FRAME_WIDTH):
+                continue
+            for det in _detect_faces(analyzer, frame_path):
+                if det["det_score"] < FACE_MIN_DET_SCORE:
+                    continue
+                if det["h"] < FACE_MIN_SIZE_FRAC:
+                    continue
+                sidecar.add_face(
+                    resolved,
+                    t=t,
+                    x=det["x"],
+                    y=det["y"],
+                    w=det["w"],
+                    h=det["h"],
+                    det_score=det["det_score"],
+                    embedding=np.asarray(det["embedding"], dtype=np.float32).tobytes(),
+                )
+
+
+def run_faces(root: str | Path, progress_cb=None) -> dict:
+    """Walk *root* and record face detections (with timestamps and boxes)
+    for files not yet marked faces_done in the sidecar.
+
+    Mirrors run_speech()'s shape and resilience, as the final stage: skips
+    any file already faces_done (incremental, so a full library can be
+    re-run after every reindex without re-scanning footage that has not
+    changed), samples frames every FACE_FRAME_INTERVAL_SEC seconds, and
+    stores each kept detection via sidecar.add_face. A file with no faces
+    anywhere is still marked faces_done, so it is not retried every run;
+    only a file that raises during probing, frame extraction, or detection
+    is left unmarked; per-file failure isolation guarantees.
+    *progress_cb*, if given, is called with stage="faces", done, total on
+    every file processed (including skips and failures).
+
+    The face analyzer is loaded at most ONCE per call, lazily on the first
+    file that actually needs scanning (a run with nothing new to do never
+    pays the model load or, on the very first run, the one-time model
+    download), and reused for every remaining clip in the batch. This pass
+    never loads the Qwen model: extraction here is ffmpeg only, and
+    detection/embedding is InsightFace via onnxruntime on CPU, entirely
+    on-device, no network upload of frames or footage. Runs independently
+    of the other passes (mark_faces_done() only takes effect on a files row
+    that exists, so a file with no row yet gets a bare one inserted first,
+    never overwriting what other passes already recorded). Returns
+    {"done", "total", "failed"}.
+    """
+    root = Path(root).resolve()
+    sidecar.init_db()
+    all_files = _iter_video_files(root)
+    total = len(all_files)
+    done = 0
+    failed = 0
+    analyzer = None
+    for path in all_files:
+        resolved = str(path.resolve())
+        if not sidecar.is_faces_done(resolved):
+            try:
+                if analyzer is None:
+                    analyzer = load_face_analyzer()
+                duration = _extract_duration(_ffprobe_json(path))
+                _faces_file(analyzer, path, duration, resolved)
+                if not sidecar.has_file(resolved):
+                    # Bare row so mark_faces_done (an UPDATE) has something
+                    # to set; only when absent, so this never clobbers what
+                    # the other passes already recorded for this file.
+                    sidecar.upsert_file(resolved)
+                sidecar.mark_faces_done(resolved)
+            except Exception as exc:  # noqa: BLE001
+                # Same resilience philosophy as the other passes: one
+                # unreadable or undetectable file must not abort the rest of
+                # the batch. Leaving it unmarked (not calling
+                # mark_faces_done) means a later run retries it instead of
+                # silently losing its face index forever.
+                failed += 1
+                print(f"[indexer_extra] faces skipping {path}: {exc}", file=sys.stderr)
+        done += 1
+        if progress_cb is not None:
+            progress_cb(stage="faces", done=done, total=total)
+    return {"done": done, "total": total, "failed": failed}
+
+
 def main(argv: list[str]) -> None:
     """Run every pass this module owns against *argv[0]* (the footage root):
-    metadata, then on-screen text (OCR), then transcripts, in that order.
+    metadata, then on-screen text (OCR), then transcripts, then faces, in
+    that order.
 
     This is the entry point for `python -m webui.indexer_extra <root>`, so a
     command-line index is complete without a caller having to invoke each
@@ -685,6 +889,9 @@ def main(argv: list[str]) -> None:
 
     speech_result = run_speech(root, progress_cb=_print_progress)
     _print_summary("speech", speech_result)
+
+    faces_result = run_faces(root, progress_cb=_print_progress)
+    _print_summary("faces", faces_result)
 
 
 if __name__ == "__main__":

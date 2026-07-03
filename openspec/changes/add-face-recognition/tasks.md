@@ -11,13 +11,13 @@ Each milestone ends with an independent spec-and-quality review, verification on
 
 ## 2. Sidecar schema and face index pass (M1)
 
-- [ ] 2.1 Tests first (sidecar): `faces` table insert/read helpers, `persons`/`person_photos` CRUD with delete cascade, `faces_done` mark/check, and the migration adding tables and column idempotently to an existing database
-- [ ] 2.2 Tests first (pass): `run_faces` with a monkeypatched `_detect_faces` fake covering incremental skip, per-file failure isolation (one raising clip leaves it unmarked and continues), clip with no faces still marked done, bare-row insert never clobbering metadata, `progress_cb(stage="faces")`, and the det-score/min-size floors dropping weak detections
-- [ ] 2.3 Implement sidecar additions: `faces` table with file index, `persons` and `person_photos` tables, `faces_done` via `_PER_PASS_TRACKING_COLUMNS`, and the new helpers
-- [ ] 2.4 Implement `run_faces` in indexer_extra.py: 2.0s frame sampling at 1280px extraction width, `_detect_faces` seam wrapping FaceAnalysis (lazy, loaded at most once per call), normalized bbox + L2-normalized embedding storage, appended to `main()` after speech
-- [ ] 2.5 Independent spec-and-quality review of milestone 1; fix findings
-- [ ] 2.6 Verify on the real library: run the faces pass over BRolls (401 clips), record runtime and detection counts, confirm a re-run skips everything
-- [ ] 2.7 Commit milestone 1
+- [x] 2.1 Tests first (sidecar): `faces` table insert/read helpers, `persons`/`person_photos` CRUD with delete cascade, `faces_done` mark/check, and the migration adding tables and column idempotently to an existing database
+- [x] 2.2 Tests first (pass): `run_faces` with a monkeypatched `_detect_faces` fake covering incremental skip, per-file failure isolation (one raising clip leaves it unmarked and continues), clip with no faces still marked done, bare-row insert never clobbering metadata, `progress_cb(stage="faces")`, and the det-score/min-size floors dropping weak detections
+- [x] 2.3 Implement sidecar additions: `faces` table with file index, `persons` and `person_photos` tables, `faces_done` via `_PER_PASS_TRACKING_COLUMNS`, and the new helpers
+- [x] 2.4 Implement `run_faces` in indexer_extra.py: 2.0s frame sampling at 1280px extraction width, `_detect_faces` seam wrapping FaceAnalysis (lazy, loaded at most once per call), normalized bbox + L2-normalized embedding storage, appended to `main()` after speech (plus the "faces" stage in app.py's reindex pipeline, per design D3)
+- [x] 2.5 Independent spec-and-quality review of milestone 1; fix findings. Verdict was FIX-FIRST with six should-fixes, all addressed: bbox corners now clamp onto the frame before normalizing (the one durable-data bug), `_detect_faces` gained direct tests with a stub analyzer including the clamp case, the three `main()` orchestration tests now patch and assert the faces pass, a two-run no-duplicates test and a frame-width/interval wiring test were added, and the stale "final stage" and migration docstrings were corrected. Suite: 326 passed
+- [x] 2.6 Verify on the real library: run the faces pass over BRolls (401 clips), record runtime and detection counts, confirm a re-run skips everything. Full pass: 401/401, 0 failed, 2,920 detections across 327 clips, 2,395s (~6s per 4K clip, extraction-dominated); incremental re-run: 401/401 skipped in 0.75s; stored invariants verified (bboxes within [0,1], min det_score 0.501, every embedding 2,048 bytes)
+- [x] 2.7 Commit milestone 1
 
 ## 3. Person library API (M2)
 

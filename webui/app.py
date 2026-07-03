@@ -100,7 +100,9 @@ class _State:
     # (webui.indexer_extra.run, ffprobe/phash only, no Qwen model), then
     # "ocr" (webui.indexer_extra.run_ocr, ffmpeg + on-device Apple Vision,
     # also no Qwen model), then "speech" (webui.indexer_extra.run_speech,
-    # ffmpeg + a resident, on-device Whisper model, also no Qwen model).
+    # ffmpeg + a resident, on-device Whisper model, also no Qwen model),
+    # then "faces" (webui.indexer_extra.run_faces, ffmpeg + on-device
+    # InsightFace via onnxruntime, also no Qwen model).
     reindex_status: dict = {
         "running": False,
         "stage": "idle",
@@ -1058,11 +1060,11 @@ def _run_ocr_stage() -> None:
 def _run_speech_stage() -> None:
     """Run the incremental transcript pass and report it in reindex_status.
 
-    Runs after the OCR stage (final stage in the reindex sequence): spoken-
-    word search wants a clip's duration/folder recorded first, though the
-    transcript pass itself only needs ffmpeg (audio extraction) and a
-    resident, on-device Whisper model, so like the metadata and OCR stages
-    it never loads the Qwen model either.
+    Runs after the OCR stage: spoken-word search wants a clip's
+    duration/folder recorded first, though the transcript pass itself only
+    needs ffmpeg (audio extraction) and a resident, on-device Whisper model,
+    so like the metadata and OCR stages it never loads the Qwen model
+    either.
     """
     state.reindex_status.update(stage="speech", done=0, total=0, message="speech")
 
@@ -1070,6 +1072,23 @@ def _run_speech_stage() -> None:
         state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
 
     indexer_extra.run_speech(FOOTAGE_ROOT, progress_cb=_on_progress)
+
+
+def _run_faces_stage() -> None:
+    """Run the incremental faces pass and report it in reindex_status.
+
+    Runs after the speech stage (final stage in the reindex sequence):
+    person search wants a clip's duration/folder recorded first, though the
+    faces pass itself only needs ffmpeg (frame sampling) and on-device
+    InsightFace models via onnxruntime, so like every other extra stage it
+    never loads the Qwen model either.
+    """
+    state.reindex_status.update(stage="faces", done=0, total=0, message="faces")
+
+    def _on_progress(stage: str, done: int, total: int) -> None:
+        state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
+
+    indexer_extra.run_faces(FOOTAGE_ROOT, progress_cb=_on_progress)
 
 
 def _run_reindex() -> None:
@@ -1093,16 +1112,17 @@ def _run_reindex() -> None:
                     )
             proc.wait()
             if proc.returncode == 0:
-                # Metadata/phash, OCR, and transcript passes run only after
-                # the vector index succeeds; there is little point recording
-                # metadata, on-screen text, or speech for a footage set
-                # whose scene index did not finish. Order matters: metadata
-                # before ocr before speech, so each later pass's clip
-                # already has its files row instead of needing to insert one
-                # of its own.
+                # Metadata/phash, OCR, transcript, and faces passes run only
+                # after the vector index succeeds; there is little point
+                # recording metadata, on-screen text, speech, or faces for a
+                # footage set whose scene index did not finish. Order
+                # matters: metadata before the others, so each later pass's
+                # clip already has its files row instead of needing to
+                # insert one of its own.
                 _run_metadata_stage()
                 _run_ocr_stage()
                 _run_speech_stage()
+                _run_faces_stage()
                 state.reindex_status.update(message="done")
             else:
                 state.reindex_status.update(message="error")
