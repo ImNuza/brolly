@@ -632,6 +632,31 @@ def set_person_reference(person_id: int, *, embedding: bytes, crop: bytes | None
         con.close()
 
 
+def clear_footage_data() -> None:
+    """Wipe everything derived from the current footage folder.
+
+    Used when the user switches Brolly to a different folder (the "replace"
+    behavior): clip metadata, OCR/speech segments, and detected faces all
+    describe the old files, and the saved selections (favorites, collection
+    members) point at paths that are no longer in scope, so all of those are
+    cleared. Deliberately keeps the person library (persons + person_photos):
+    an enrolled face is a reusable identity, not footage, and re-indexing the
+    new folder re-detects faces to match against it. Collection *names* are
+    kept too (emptied of members) so a user's bins survive a folder switch.
+    """
+    con = connect()
+    try:
+        for table in ("files", "segments", "faces", "favorites", "collection_members"):
+            try:
+                con.execute(f"DELETE FROM {table}")
+            except sqlite3.OperationalError:
+                # A table an older DB has not migrated to yet; nothing to clear.
+                pass
+        con.commit()
+    finally:
+        con.close()
+
+
 def delete_person(person_id: int) -> None:
     """Delete *person_id* and every reference-photo embedding stored for it.
 
