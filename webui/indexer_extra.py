@@ -94,12 +94,13 @@ _FACE_FRAME_WIDTH = 1280
 
 # Detections below this detector confidence are dropped: blurry, occluded,
 # or barely-there faces embed poorly and pollute person matching with noise.
-# Provisional until the milestone 5 calibration on the real library.
+# Calibrated on the real library (milestone 5): no junk observed across the
+# 2,920 detections it kept.
 FACE_MIN_DET_SCORE = 0.5
 
 # Detections whose height is below this fraction of the frame are dropped:
 # a face that small carries too few pixels for a reliable identity
-# embedding. Provisional until the milestone 5 calibration.
+# embedding. Calibrated alongside FACE_MIN_DET_SCORE and kept.
 FACE_MIN_SIZE_FRAC = 0.03
 
 # dHash parameters: downscale to (HASH_SIZE + 1) x HASH_SIZE grayscale, then

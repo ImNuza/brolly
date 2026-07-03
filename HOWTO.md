@@ -1,10 +1,11 @@
 # Brolly: How to Use It
 
-Brolly finds your B-roll footage three ways, all from one search box on your Mac:
+Brolly finds your B-roll footage four ways, all from one search box on your Mac:
 
 - **Describe a scene** ("someone handing over a box", "boats on the river at night").
 - **Search on-screen text** (a booth name, a slide title, a product box).
 - **Search spoken words** (a phrase someone said on camera).
+- **Find a person** (enroll someone once from a few photos, then see every clip they appear in).
 
 You can also drop in a reference photo to find similar-looking clips. Everything runs on your Mac. Nothing is uploaded, there are no accounts, and there is no monthly cost.
 
@@ -40,12 +41,13 @@ You can also drop in a reference photo to find similar-looking clips. Everything
 ./brolly.sh index
 ```
 
-Indexing now does four things per clip: it learns the scene (for scene search),
-records basic details (length, date, resolution), reads any on-screen text, and
-transcribes any speech. The first run downloads the models (a few GB for scene
-search, about 150MB for speech). This is the slow part, so a large library is an
-overnight job. It runs once; when you add new footage later, run it again (it
-skips clips it has already done) or press **Re-index** in the app.
+Indexing now does five things per clip: it learns the scene (for scene search),
+records basic details (length, date, resolution), reads any on-screen text,
+transcribes any speech, and detects faces (for People search). The first run
+downloads the models (a few GB for scene search, about 150MB for speech, about
+330MB for faces). This is the slow part, so a large library is an overnight
+job. It runs once; when you add new footage later, run it again (it skips
+clips it has already done) or press **Re-index** in the app.
 
 ## Searching
 
@@ -59,6 +61,7 @@ switch:
 - **Scene**: type what happens in the shot.
 - **On-screen text**: type words that appear in the picture.
 - **Spoken**: type a phrase someone said.
+- **People**: click a person you have enrolled and see every clip they appear in.
 
 Two more ways in:
 
@@ -83,6 +86,32 @@ For each result you can:
 - **Favorite** it, or **add it to a collection**.
 
 To stop the app, press Ctrl+C in the Terminal window, or just close it.
+
+## Finding people
+
+Switch to the **People** mode and enroll someone once:
+
+1. Click **+ Add person**, type their name, and pick a few clear photos of them
+   (2 to 5 work well; different settings help). The photos can come from
+   anywhere: exports from other videos, phone pictures, screenshots.
+2. Their face appears as a chip in the People row. Click it to see every clip
+   they are in, each pointing at the exact moments they are on screen.
+3. **Match** controls how strict the face matching is. Normal is right for most
+   libraries; use Strict if you see wrong people in the results, or Loose if
+   clips you know they are in are missing.
+4. To improve matching later, enroll the same name again with more photos; they
+   are added to the same person. The small x on a chip removes the person.
+5. **Search by photo** finds whoever is in a photo without enrolling them.
+
+Notes:
+
+- Enrollment photos are processed on your Mac and are not kept: only a compact
+  face signature and one small face image (for the chip) are stored, and
+  removing the person deletes both.
+- Faces are sampled every couple of seconds during indexing, so someone who
+  flashes past for under about two seconds can be missed.
+- The typed name only labels the person on this Mac; nothing about them is
+  looked up anywhere.
 
 ## Collections and favorites
 
@@ -120,6 +149,10 @@ Exports go to `~/broll-exports` by default (change it with `BROLL_EXPORT_DIR`).
   you reorganize, run `./brolly.sh index` again.
 - The scene model (`qwen2b`) is chosen to fit a 24GB Mac. If it feels slow, close
   heavy apps (like a video editor) while the search app is running.
+- The face models (InsightFace buffalo_l) are licensed for non-commercial
+  research use only. That is fine for using Brolly on your own footage, but if
+  Brolly is ever turned into a product or sold, the face models must be
+  replaced or relicensed first.
 
 ## If something goes wrong
 
@@ -129,6 +162,13 @@ Exports go to `~/broll-exports` by default (change it with `BROLL_EXPORT_DIR`).
 - **On-screen-text or spoken search finds nothing**: those come from the indexing
   passes. Run `./brolly.sh index` (or press Re-index) so on-screen text and
   transcripts are recorded, then search again.
+- **A person search finds nothing or misses clips**: make sure indexing has run
+  since the People feature was added (faces are recorded at index time). Then
+  try Loose match, or enroll the same name again with a few more, clearer
+  photos.
+- **The face model download failed**: the first index after adding People needs
+  internet once (about 330MB). Reconnect and run `./brolly.sh index` again; it
+  resumes where it stopped.
 - **Results will not open / previews are blank**: the footage drive is probably
   disconnected, or files were moved. Reconnect the drive, or re-index.
 - **"address already in use"**: the app is already running, or change `BROLL_PORT`

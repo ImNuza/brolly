@@ -44,7 +44,7 @@ case "${1:-help}" in
     echo ""
     echo "Setup complete. Next:"
     echo "  1. Copy brolly.conf.example to brolly.conf and set BROLL_FOOTAGE to your footage folder."
-    echo "  2. ./brolly.sh index      (first run downloads the ~4GB model, then indexes)"
+    echo "  2. ./brolly.sh index      (first run downloads the models: ~4GB scene, ~330MB face)"
     echo "  3. ./brolly.sh start"
     ;;
   index)
@@ -62,7 +62,7 @@ case "${1:-help}" in
     fi
     echo "Indexing $FOOTAGE with model $MODEL (first run downloads the model)..."
     "$UV" run --extra local --extra webui sentrysearch index "$FOOTAGE" --model "$MODEL"
-    echo "Recording clip metadata, on-screen text, and spoken-word transcripts..."
+    echo "Recording clip metadata, on-screen text, transcripts, and faces..."
     "$UV" run --extra local --extra webui python -m webui.indexer_extra "$FOOTAGE"
     ;;
   start)

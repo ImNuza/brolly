@@ -3332,6 +3332,49 @@ class TestApiSearchFaceByPerson:
         weaker = body["results"][1]
         assert weaker["score"] == pytest.approx(0.8)
 
+    def test_detection_scores_as_max_over_reference_photos(
+        self, app_module, isolated_data_dir, client
+    ):
+        """A person enrolled from several photos matches via the CLOSEST
+        reference photo, not the diluted normalized mean: a detection
+        identical to photo B must score 1.0 even though the mean of photos
+        A and B would only give ~0.707 (see design D5's calibration
+        amendment)."""
+        import numpy as np
+
+        sidecar = isolated_data_dir
+        person_id = sidecar.create_person("Cordillia Tan")
+        sidecar.add_person_photo(person_id, _emb_bytes(1.0))  # photo A: axis 0
+        photo_b = np.zeros(512, dtype=np.float32)
+        photo_b[1] = 1.0
+        sidecar.add_person_photo(person_id, photo_b.tobytes())  # photo B: axis 1
+        mean = np.zeros(512, dtype=np.float32)
+        mean[0] = mean[1] = 1.0 / np.sqrt(2.0)
+        sidecar.set_person_reference(person_id, embedding=mean.tobytes(), crop=b"crop")
+        _seed_face(sidecar, "/videos/hard-pose.mp4", 3.0, photo_b.tobytes())
+
+        resp = client.get(f"/api/search_face?person_id={person_id}")
+
+        results = resp.json()["results"]
+        assert len(results) == 1
+        assert results[0]["score"] == pytest.approx(1.0)
+
+    def test_person_search_falls_back_to_stored_mean_without_photo_rows(
+        self, app_module, isolated_data_dir, client
+    ):
+        """A person row holding a reference embedding but no per-photo rows
+        must still search via the stored mean (design D5's fallback) rather
+        than 404 or crash."""
+        sidecar = isolated_data_dir
+        person_id = sidecar.create_person("Legacy Person")
+        sidecar.set_person_reference(person_id, embedding=_emb_bytes(1.0), crop=b"crop")
+        _seed_face(sidecar, "/videos/hit.mp4", 2.0, _emb_bytes(1.0))
+
+        resp = client.get(f"/api/search_face?person_id={person_id}")
+
+        assert resp.status_code == 200
+        assert [r["file"] for r in resp.json()["results"]] == ["/videos/hit.mp4"]
+
     def test_min_sim_narrows_results(self, app_module, isolated_data_dir, client):
         sidecar = isolated_data_dir
         person_id = _seed_person(sidecar)

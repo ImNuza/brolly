@@ -807,7 +807,7 @@ def _merge_face_spans(detections: list[tuple[float, float]]) -> list[dict]:
 
 
 def _face_search_results(
-    query_embedding,
+    query_embeddings,
     *,
     n: int,
     min_sim: float,
@@ -818,23 +818,27 @@ def _face_search_results(
     before: str | None,
     min_res: int | None,
 ) -> list[dict]:
-    """Shared matching pipeline for person search and photo search: cosine
-    similarity (a plain dot product, both sides L2-normalized) between the
-    query embedding and every stored face detection, thresholded, filtered,
-    grouped into per-file presence spans, ranked by best span.
+    """Shared matching pipeline for person search and photo search: each
+    stored detection scores as its best cosine (a plain dot product, both
+    sides L2-normalized) against *query_embeddings*, one embedding per
+    reference photo (photo search passes exactly one). Max-over-photos, not
+    similarity to the averaged embedding: the mean dilutes hard poses and
+    its re-normalization inflates impostor scores (measured during
+    calibration; see design D5). Thresholded, filtered, grouped into
+    per-file presence spans, ranked by best span.
 
     Brute force over the whole faces table by design: at this library's
-    scale (thousands of detections, ~2KB each) one full read plus one numpy
-    matmul per query is milliseconds; see the change design before reaching
-    for an ANN index.
+    scale (thousands of detections, ~2KB each) one full read plus one small
+    numpy matmul per query is milliseconds; see the change design before
+    reaching for an ANN index.
     """
     rows = sidecar.all_faces()
     if not rows:
         return []
 
-    query = np.asarray(query_embedding, dtype=np.float32)
+    queries = np.stack([np.asarray(q, dtype=np.float32) for q in query_embeddings])
     matrix = np.stack([np.frombuffer(r["embedding"], dtype=np.float32) for r in rows])
-    sims = matrix @ query
+    sims = (matrix @ queries.T).max(axis=1)
 
     folder = (folder or "").strip() or None
     filters_active = bool(
@@ -883,12 +887,21 @@ def search_face(
     person = sidecar.get_person(person_id)
     if person is None:
         raise HTTPException(status_code=404, detail="Person not found")
-    if not person["embedding"]:
+
+    # Match against every reference photo (max wins; see design D5). The
+    # stored mean is only a fallback for a person row that somehow has no
+    # per-photo embeddings.
+    references = [
+        np.frombuffer(raw, dtype=np.float32)
+        for raw in sidecar.person_photo_embeddings(person_id)
+    ]
+    if not references and person["embedding"]:
+        references = [np.frombuffer(person["embedding"], dtype=np.float32)]
+    if not references:
         raise HTTPException(status_code=404, detail="Person has no reference embedding")
 
-    query = np.frombuffer(person["embedding"], dtype=np.float32)
     results = _face_search_results(
-        query, n=n, min_sim=min_sim, folder=folder, min_dur=min_dur,
+        references, n=n, min_sim=min_sim, folder=folder, min_dur=min_dur,
         max_dur=max_dur, after=after, before=before, min_res=min_res,
     )
     return {"query": person["name"], "source": "face", "results": results}
@@ -925,7 +938,7 @@ def search_face_photo(
         )
 
     results = _face_search_results(
-        faces[0]["embedding"], n=n, min_sim=min_sim, folder=folder, min_dur=min_dur,
+        [faces[0]["embedding"]], n=n, min_sim=min_sim, folder=folder, min_dur=min_dur,
         max_dur=max_dur, after=after, before=before, min_res=min_res,
     )
     return {"query": file.filename or "photo", "source": "face", "results": results}
@@ -1456,6 +1469,7 @@ def status() -> dict:
         "indexed_clips": stats["unique_source_files"],
         "indexed_chunks": stats["total_chunks"],
         "sidecar": sidecar.counts(),
+        "faces": sidecar.face_counts(),
         "reindex": state.reindex_status,
     }
 
