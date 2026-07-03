@@ -1079,3 +1079,448 @@ class TestPersons:
         persons = sidecar.list_persons()
         assert "embedding" not in persons[0]
         assert "crop" not in persons[0]
+
+
+# ---------------------------------------------------------------------------
+# Person scope, rename, merge, and folder-filtered face reads (face browser)
+# ---------------------------------------------------------------------------
+#
+# persons.folder is the scope column (NULL = global) added by an additive
+# PRAGMA-checked migration, like faces_done before it. rename/merge are the
+# library-hygiene helpers behind PATCH /api/persons/{id} and
+# POST /api/persons/{id}/merge; embeddings stay opaque BLOBs at this layer,
+# so merge moves reference rows and leaves recomputing the mean to the
+# caller. Folder visibility follows the same in-scope rule as clips (exact
+# folder or nested beneath it), so a person scoped to an event folder
+# behaves like a virtual member of that folder.
+
+
+class TestPersonsFolderMigration:
+    def test_init_db_adds_folder_column_to_persons(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        con = sidecar.connect()
+        columns = {row["name"] for row in con.execute("PRAGMA table_info(persons)").fetchall()}
+        con.close()
+        assert "folder" in columns
+
+    def test_migration_adds_folder_to_older_persons_table_without_losing_rows(
+        self, isolated_data_dir
+    ):
+        """Simulate a database from add-face-recognition: a persons table
+        created without the folder column, holding an enrolled person.
+        init_db() must add the column and the existing person must stay
+        global (folder NULL)."""
+        sidecar, data_dir = isolated_data_dir
+        data_dir.mkdir(parents=True, exist_ok=True)
+        con = sidecar.connect()
+        con.execute(
+            """
+            CREATE TABLE persons (
+                id INTEGER PRIMARY KEY,
+                name TEXT UNIQUE,
+                created_at TEXT,
+                embedding BLOB,
+                crop BLOB
+            )
+            """
+        )
+        con.execute(
+            "INSERT INTO persons(name, created_at, embedding, crop) VALUES (?, ?, ?, ?)",
+            ("Cordillia Tan", "2026-07-01T00:00:00+00:00", b"mean", b"crop"),
+        )
+        con.commit()
+        con.close()
+
+        sidecar.init_db()
+
+        person = sidecar.get_person(1)
+        assert person is not None
+        assert person["name"] == "Cordillia Tan"
+        assert person["embedding"] == b"mean"
+        assert person["crop"] == b"crop"
+        assert person["folder"] is None
+
+    def test_migration_is_idempotent_for_persons_folder(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.init_db()
+        con = sidecar.connect()
+        columns = [row["name"] for row in con.execute("PRAGMA table_info(persons)").fetchall()]
+        con.close()
+        assert columns.count("folder") == 1
+
+    def test_create_person_defaults_to_global(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        person_id = sidecar.create_person("Cordillia Tan")
+        assert sidecar.get_person(person_id)["folder"] is None
+
+    def test_create_person_with_folder_stores_scope(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        person_id = sidecar.create_person("Alex", folder="shoot-a")
+        assert sidecar.get_person(person_id)["folder"] == "shoot-a"
+
+    def test_create_person_existing_name_keeps_original_scope(self, isolated_data_dir):
+        """Same-name enrollment means add-to-that-person: the existing
+        person's scope must not be silently rewritten by the new call's
+        scope choice (scope changes go through set_person_folder)."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        first = sidecar.create_person("Alex", folder="shoot-a")
+        second = sidecar.create_person("Alex", folder=None)
+        assert first == second
+        assert sidecar.get_person(first)["folder"] == "shoot-a"
+
+
+class TestRenamePerson:
+    def test_rename_updates_name_everywhere(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        person_id = sidecar.create_person("Cordi")
+        sidecar.rename_person(person_id, "Cordillia Tan")
+        assert sidecar.get_person(person_id)["name"] == "Cordillia Tan"
+        assert [p["name"] for p in sidecar.list_persons()] == ["Cordillia Tan"]
+
+    def test_rename_preserves_references_and_crop(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        person_id = sidecar.create_person("Cordi")
+        sidecar.add_person_photo(person_id, b"ref-1")
+        sidecar.set_person_reference(person_id, embedding=b"mean", crop=b"crop")
+        sidecar.rename_person(person_id, "Cordillia Tan")
+        person = sidecar.get_person(person_id)
+        assert person["embedding"] == b"mean"
+        assert person["crop"] == b"crop"
+        assert sidecar.person_photo_embeddings(person_id) == [b"ref-1"]
+
+    def test_rename_to_own_name_is_noop_success(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        person_id = sidecar.create_person("Cordi")
+        sidecar.rename_person(person_id, "Cordi")  # must not raise
+        assert sidecar.get_person(person_id)["name"] == "Cordi"
+
+    def test_rename_collision_raises_with_existing_id(self, isolated_data_dir):
+        """Renaming onto a DIFFERENT person's name must surface the conflict
+        (never silently fuse two people); the error carries the existing
+        holder's id so the API can offer merge as the follow-up."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        cordi_id = sidecar.create_person("Cordi")
+        alex_id = sidecar.create_person("Alex")
+        with pytest.raises(sidecar.PersonNameConflictError) as excinfo:
+            sidecar.rename_person(alex_id, "Cordi")
+        assert excinfo.value.existing_id == cordi_id
+        # Nothing changed on either person.
+        assert sidecar.get_person(alex_id)["name"] == "Alex"
+        assert sidecar.get_person(cordi_id)["name"] == "Cordi"
+
+    def test_rename_unknown_id_is_noop(self, isolated_data_dir):
+        """The API layer 404s unknown persons before renaming; the storage
+        layer just updates zero rows rather than raising."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.rename_person(9999, "Nobody")  # must not raise
+        assert sidecar.list_persons() == []
+
+
+class TestSetPersonFolder:
+    def test_set_folder_scopes_person(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        person_id = sidecar.create_person("Alex")
+        sidecar.set_person_folder(person_id, "shoot-a")
+        assert sidecar.get_person(person_id)["folder"] == "shoot-a"
+
+    def test_set_folder_none_promotes_to_global(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        person_id = sidecar.create_person("Alex", folder="shoot-a")
+        sidecar.set_person_folder(person_id, None)
+        assert sidecar.get_person(person_id)["folder"] is None
+
+
+class TestMergePersons:
+    def _two_persons(self, sidecar):
+        target_id = sidecar.create_person("Cordillia Tan")
+        sidecar.add_person_photo(target_id, b"target-ref-1")
+        sidecar.set_person_reference(target_id, embedding=b"target-mean", crop=b"target-crop")
+        source_id = sidecar.create_person("Cordi Duplicate")
+        sidecar.add_person_photo(source_id, b"source-ref-1")
+        sidecar.add_person_photo(source_id, b"source-ref-2")
+        sidecar.set_person_reference(source_id, embedding=b"source-mean", crop=b"source-crop")
+        return target_id, source_id
+
+    def test_photo_references_move_to_target(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        target_id, source_id = self._two_persons(sidecar)
+        sidecar.merge_persons(source_id, into_id=target_id)
+        embeddings = sidecar.person_photo_embeddings(target_id)
+        assert set(embeddings) == {b"target-ref-1", b"source-ref-1", b"source-ref-2"}
+
+    def test_source_is_deleted(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        target_id, source_id = self._two_persons(sidecar)
+        sidecar.merge_persons(source_id, into_id=target_id)
+        assert sidecar.get_person(source_id) is None
+        assert sidecar.person_photo_embeddings(source_id) == []
+
+    def test_target_keeps_name_and_crop(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        target_id, source_id = self._two_persons(sidecar)
+        sidecar.merge_persons(source_id, into_id=target_id)
+        person = sidecar.get_person(target_id)
+        assert person["name"] == "Cordillia Tan"
+        assert person["crop"] == b"target-crop"
+
+    def test_cropless_target_backfills_from_source(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        target_id = sidecar.create_person("Cordillia Tan")
+        source_id = sidecar.create_person("Cordi Duplicate")
+        sidecar.set_person_reference(source_id, embedding=b"source-mean", crop=b"source-crop")
+        sidecar.merge_persons(source_id, into_id=target_id)
+        assert sidecar.get_person(target_id)["crop"] == b"source-crop"
+
+    def test_merge_never_touches_faces_table(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_face(
+            "/videos/a.mp4", t=0.0, x=0.1, y=0.1, w=0.2, h=0.2,
+            det_score=0.9, embedding=b"\x01",
+        )
+        target_id, source_id = self._two_persons(sidecar)
+        sidecar.merge_persons(source_id, into_id=target_id)
+        faces = sidecar.all_faces()
+        assert len(faces) == 1
+        assert faces[0]["embedding"] == b"\x01"
+
+    def test_self_merge_raises(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        person_id = sidecar.create_person("Cordillia Tan")
+        with pytest.raises(ValueError):
+            sidecar.merge_persons(person_id, into_id=person_id)
+
+    def test_unknown_source_raises(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        target_id = sidecar.create_person("Cordillia Tan")
+        with pytest.raises(ValueError):
+            sidecar.merge_persons(9999, into_id=target_id)
+
+    def test_unknown_target_raises(self, isolated_data_dir):
+        """Moving photo rows onto a nonexistent person would strand them on
+        a dangling person_id; the storage layer must refuse."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        source_id = sidecar.create_person("Cordi Duplicate")
+        with pytest.raises(ValueError):
+            sidecar.merge_persons(source_id, into_id=9999)
+        assert sidecar.get_person(source_id) is not None  # nothing deleted
+
+
+class TestListPersonsFolderScope:
+    def test_no_folder_lists_only_global_persons(self, isolated_data_dir):
+        """A folder-scoped person is visible when their folder is active,
+        and not elsewhere; no active folder means global persons only."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.create_person("Global Greta")
+        sidecar.create_person("Scoped Sam", folder="shoot-a")
+        names = [p["name"] for p in sidecar.list_persons()]
+        assert names == ["Global Greta"]
+
+    def test_folder_lists_global_plus_matching_scoped(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.create_person("Global Greta")
+        sidecar.create_person("Scoped Sam", folder="shoot-a")
+        sidecar.create_person("Other Olly", folder="shoot-b")
+        names = {p["name"] for p in sidecar.list_persons(folder="shoot-a")}
+        assert names == {"Global Greta", "Scoped Sam"}
+
+    def test_nested_folder_person_visible_under_parent_scope(self, isolated_data_dir):
+        """Same in-scope rule as clips: filtering to shoot-a shows clips in
+        shoot-a/day1, so a person scoped to shoot-a/day1 is visible too."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.create_person("Nested Nia", folder="shoot-a/day1")
+        names = {p["name"] for p in sidecar.list_persons(folder="shoot-a")}
+        assert names == {"Nested Nia"}
+
+    def test_parent_folder_person_not_visible_under_child_scope(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.create_person("Parent Pat", folder="shoot-a")
+        assert sidecar.list_persons(folder="shoot-a/day1") == []
+
+    def test_sibling_prefix_folder_not_matched(self, isolated_data_dir):
+        """shoot-a must not match a person scoped to sibling shoot-ab."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.create_person("Sibling Sue", folder="shoot-ab")
+        assert sidecar.list_persons(folder="shoot-a") == []
+
+    def test_listing_rows_include_folder(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.create_person("Scoped Sam", folder="shoot-a")
+        rows = sidecar.list_persons(folder="shoot-a")
+        assert rows[0]["folder"] == "shoot-a"
+        assert "embedding" not in rows[0]
+        assert "crop" not in rows[0]
+
+
+def _add_face_at(sidecar, file: str, t: float, emb: bytes = b"\x01") -> None:
+    sidecar.add_face(file, t=t, x=0.1, y=0.1, w=0.2, h=0.2, det_score=0.9, embedding=emb)
+
+
+class TestFacesForFiles:
+    def test_returns_only_requested_files_detections(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        _add_face_at(sidecar, "/videos/a.mp4", 0.0, b"\x01")
+        _add_face_at(sidecar, "/videos/a.mp4", 2.0, b"\x02")
+        _add_face_at(sidecar, "/videos/b.mp4", 0.0, b"\x03")
+        faces = sidecar.faces_for_files(["/videos/a.mp4"])
+        assert len(faces) == 2
+        assert {f["file"] for f in faces} == {"/videos/a.mp4"}
+
+    def test_ids_are_stable_across_reads(self, isolated_data_dir):
+        """Detection ids are the durable handle everything else references
+        (enrollment posts them, crops are fetched by them), so repeat reads
+        must return the same ids for the same rows."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        _add_face_at(sidecar, "/videos/a.mp4", 0.0)
+        _add_face_at(sidecar, "/videos/a.mp4", 2.0)
+        first = [f["id"] for f in sidecar.faces_for_files(["/videos/a.mp4"])]
+        second = [f["id"] for f in sidecar.faces_for_files(["/videos/a.mp4"])]
+        assert first == second
+        assert first == sorted(first)
+
+    def test_rows_carry_all_detection_fields(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_face(
+            "/videos/a.mp4", t=4.0, x=0.25, y=0.1, w=0.2, h=0.3,
+            det_score=0.87, embedding=b"emb-bytes",
+        )
+        face = sidecar.faces_for_files(["/videos/a.mp4"])[0]
+        assert face["file"] == "/videos/a.mp4"
+        assert face["t"] == 4.0
+        assert (face["x"], face["y"], face["w"], face["h"]) == (0.25, 0.1, 0.2, 0.3)
+        assert face["det_score"] == 0.87
+        assert face["embedding"] == b"emb-bytes"
+
+    def test_empty_file_list_returns_empty(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        _add_face_at(sidecar, "/videos/a.mp4", 0.0)
+        assert sidecar.faces_for_files([]) == []
+
+    def test_many_files_beyond_one_in_clause_chunk(self, isolated_data_dir):
+        """More paths than one SQL IN chunk holds must still return every
+        matching row exactly once (the helper chunks its queries)."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        paths = [f"/videos/clip{i:04d}.mp4" for i in range(1200)]
+        for path in paths[:3]:
+            _add_face_at(sidecar, path, 0.0)
+        faces = sidecar.faces_for_files(paths)
+        assert len(faces) == 3
+        assert [f["id"] for f in faces] == sorted(f["id"] for f in faces)
+
+
+class TestFacesByIds:
+    def test_returns_rows_for_known_ids_in_id_order(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        _add_face_at(sidecar, "/videos/a.mp4", 0.0, b"\x01")
+        _add_face_at(sidecar, "/videos/a.mp4", 2.0, b"\x02")
+        _add_face_at(sidecar, "/videos/b.mp4", 0.0, b"\x03")
+        all_ids = [f["id"] for f in sidecar.all_faces()]
+        picked = [all_ids[2], all_ids[0]]
+        rows = sidecar.faces_by_ids(picked)
+        assert [r["id"] for r in rows] == sorted(picked)
+        assert rows[0]["embedding"] == b"\x01"
+
+    def test_unknown_ids_are_simply_absent(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        _add_face_at(sidecar, "/videos/a.mp4", 0.0)
+        known = sidecar.all_faces()[0]["id"]
+        rows = sidecar.faces_by_ids([known, 9999])
+        assert [r["id"] for r in rows] == [known]
+
+    def test_empty_ids_returns_empty(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        assert sidecar.faces_by_ids([]) == []
+
+
+class TestFilesInFolder:
+    def test_exact_and_nested_folders_in_scope(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/shoot-a/a1.mp4", folder="shoot-a")
+        sidecar.upsert_file("/videos/shoot-a/day1/a2.mp4", folder="shoot-a/day1")
+        sidecar.upsert_file("/videos/shoot-b/b1.mp4", folder="shoot-b")
+        files = sidecar.files_in_folder("shoot-a")
+        assert set(files) == {"/videos/shoot-a/a1.mp4", "/videos/shoot-a/day1/a2.mp4"}
+
+    def test_sibling_prefix_folder_excluded(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/shoot-ab/x.mp4", folder="shoot-ab")
+        assert sidecar.files_in_folder("shoot-a") == []
+
+    def test_none_folder_returns_all_files(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/shoot-a/a1.mp4", folder="shoot-a")
+        sidecar.upsert_file("/videos/unfoldered.mp4", folder=None)
+        files = sidecar.files_in_folder(None)
+        assert set(files) == {"/videos/shoot-a/a1.mp4", "/videos/unfoldered.mp4"}
+
+    def test_unknown_folder_returns_empty(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/shoot-a/a1.mp4", folder="shoot-a")
+        assert sidecar.files_in_folder("never-shot") == []
+
+
+class TestMergePersonsContractDetails:
+    """Contract details surfaced by the M1 review: the target's own scope
+    survives a merge, the stale mean embedding is deliberately left for the
+    caller to recompute (opaque BLOBs at this layer), and duplicate ids
+    never double-read across chunk boundaries."""
+
+    def test_merge_keeps_target_scope_and_leaves_mean_for_caller(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        target_id = sidecar.create_person("Cordillia Tan", folder="shoot-a")
+        sidecar.set_person_reference(target_id, embedding=b"target-mean", crop=b"crop")
+        source_id = sidecar.create_person("Cordi Duplicate")
+        sidecar.add_person_photo(source_id, b"source-ref")
+        sidecar.merge_persons(source_id, into_id=target_id)
+        person = sidecar.get_person(target_id)
+        assert person["folder"] == "shoot-a"
+        assert person["embedding"] == b"target-mean"  # recompute is the caller's job
+
+    def test_faces_by_ids_deduplicates_across_chunk_boundaries(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        _add_face_at(sidecar, "/videos/a.mp4", 0.0)
+        face_id = sidecar.all_faces()[0]["id"]
+        # The duplicate id sits more than one chunk after its first
+        # occurrence, so without de-dup it would be read once per chunk.
+        ids = [face_id] + [9000 + i for i in range(sidecar._IN_CLAUSE_CHUNK)] + [face_id]
+        rows = sidecar.faces_by_ids(ids)
+        assert [r["id"] for r in rows] == [face_id]

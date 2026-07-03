@@ -11,11 +11,11 @@ Same process as add-face-recognition: each milestone is tests-first, ends with a
 
 ## 2. Sidecar: scope, rename, merge, cluster reads (M1)
 
-- [ ] 2.1 Tests first: `persons.folder` additive migration on an existing database (existing persons stay global, column defaults NULL, idempotent); `rename_person` (success, collision with a different person surfaces the conflict, same-person no-op); `merge_persons` (photo references move, target crop kept or backfilled, source deleted, faces table untouched); `list_persons(folder=...)` returns global plus matching-folder persons; `faces_for_files`/folder-filtered detection reads return stable ids
-- [ ] 2.2 Implement the sidecar additions
-- [ ] 2.3 Tests first then implement: the `cluster_faces` helper as a real module function (pure numpy over detection rows, deterministic given input order, threshold parameter, det_score-descending seeding)
-- [ ] 2.4 Independent spec-and-quality review of milestone 1; fix findings
-- [ ] 2.5 Commit milestone 1
+- [x] 2.1 Tests first: `persons.folder` additive migration on an existing database (existing persons stay global, column defaults NULL, idempotent); `rename_person` (success, collision with a different person surfaces the conflict, same-person no-op); `merge_persons` (photo references move, target crop kept or backfilled, source deleted, faces table untouched); `list_persons(folder=...)` returns global plus matching-folder persons; `faces_for_files`/folder-filtered detection reads return stable ids
+- [x] 2.2 Implement the sidecar additions
+- [x] 2.3 Tests first then implement: the `cluster_faces` helper as a real module function (pure numpy over detection rows, deterministic given input order, threshold parameter, det_score-descending seeding)
+- [x] 2.4 Independent spec-and-quality review of milestone 1; fix findings
+- [x] 2.5 Commit milestone 1
 
 ## 3. API: faces overview, crops, enroll-from-faces, rename, merge (M2)
 

@@ -139,15 +139,18 @@ CREATE INDEX IF NOT EXISTS idx_faces_file ON faces(file)
 # The enrolled person library. persons.embedding is the L2-normalized mean of
 # the per-photo embeddings in person_photos (kept so the mean can be recomputed
 # exactly when photos are added later); persons.crop is one small JPEG face
-# crop for the UI. Only embeddings and that crop persist; original enrollment
-# photo bytes are never stored.
+# crop for the UI. persons.folder is the visibility scope: NULL means global,
+# a folder value means the person is listed only while that folder is active
+# (scope never affects matching, only listing). Only embeddings and that crop
+# persist; original enrollment photo bytes are never stored.
 _SCHEMA_PERSONS = """
 CREATE TABLE IF NOT EXISTS persons (
     id INTEGER PRIMARY KEY,
     name TEXT UNIQUE,
     created_at TEXT,
     embedding BLOB,
-    crop BLOB
+    crop BLOB,
+    folder TEXT
 )
 """
 
@@ -179,6 +182,20 @@ def _migrate_per_pass_tracking_columns(con: sqlite3.Connection) -> None:
     for column in _PER_PASS_TRACKING_COLUMNS:
         if column not in existing:
             con.execute(f"ALTER TABLE files ADD COLUMN {column} INTEGER DEFAULT 0")
+
+
+def _migrate_persons_folder_column(con: sqlite3.Connection) -> None:
+    """Add the persons.folder scope column to an older persons table (from
+    add-face-recognition), without touching existing rows.
+
+    Same PRAGMA-checked pattern as _migrate_per_pass_tracking_columns:
+    SQLite has no ADD COLUMN IF NOT EXISTS. The column defaults to NULL,
+    which means global, so every already-enrolled person keeps exactly the
+    visibility they had before scope existed.
+    """
+    existing = {row["name"] for row in con.execute("PRAGMA table_info(persons)").fetchall()}
+    if "folder" not in existing:
+        con.execute("ALTER TABLE persons ADD COLUMN folder TEXT")
 
 
 def _segments_uses_fts5(con: sqlite3.Connection) -> bool:
@@ -217,6 +234,7 @@ def init_db() -> None:
         con.execute(_SCHEMA_FACES)
         con.execute(_SCHEMA_FACES_FILE_INDEX)
         con.execute(_SCHEMA_PERSONS)
+        _migrate_persons_folder_column(con)
         con.execute(_SCHEMA_PERSON_PHOTOS)
         con.commit()
     finally:
@@ -374,6 +392,38 @@ def list_folders() -> list[str]:
         con.close()
 
 
+def _folder_in_scope(folder: str | None, scope: str) -> bool:
+    """Return whether *folder* is *scope* itself or nested beneath it.
+
+    Same rule as app.py's _folder_in_scope for clips (duplicated here
+    because app imports this module, so importing back would be circular):
+    nesting is checked with a "scope + /" prefix, not a bare startswith, so
+    "shoot-a" never matches a sibling folder named "shoot-ab".
+    """
+    if folder is None:
+        return False
+    return folder == scope or folder.startswith(scope + "/")
+
+
+def files_in_folder(folder: str | None) -> list[str]:
+    """Return the indexed file paths whose folder is in scope for *folder*
+    (the folder itself or nested beneath it), or every indexed path when
+    *folder* is None.
+
+    Filtered in Python over one small read rather than with SQL LIKE, so the
+    scope rule stays byte-identical to _folder_in_scope (no LIKE-wildcard
+    escaping subtleties for folder names containing % or _).
+    """
+    con = connect()
+    try:
+        rows = con.execute("SELECT path, folder FROM files ORDER BY path").fetchall()
+    finally:
+        con.close()
+    if folder is None:
+        return [row["path"] for row in rows]
+    return [row["path"] for row in rows if _folder_in_scope(row["folder"], folder)]
+
+
 # --- Segments (OCR and transcript text) --------------------------------------
 
 
@@ -505,6 +555,62 @@ def all_faces() -> list[dict]:
         con.close()
 
 
+# SQLite's default variable limit is 999; IN-clause reads chunk their
+# parameter lists well under it so a large library (or a large cluster's
+# face_ids) never trips "too many SQL variables".
+_IN_CLAUSE_CHUNK = 500
+
+
+def _faces_in_chunks(column: str, values: list) -> list[dict]:
+    """Read faces rows whose *column* is IN *values*, chunking the IN list
+    (see _IN_CLAUSE_CHUNK) and returning the union ordered by id, so ids and
+    ordering are stable across reads regardless of chunk boundaries.
+
+    Values are de-duplicated first (order-preserving): SQL IN already
+    collapses duplicates within one chunk, but the same value landing in two
+    different chunks would return its rows twice.
+    """
+    values = list(dict.fromkeys(values))
+    rows: list[dict] = []
+    con = connect()
+    try:
+        for i in range(0, len(values), _IN_CLAUSE_CHUNK):
+            chunk = values[i : i + _IN_CLAUSE_CHUNK]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows.extend(
+                dict(r)
+                for r in con.execute(
+                    "SELECT id, file, t, x, y, w, h, det_score, embedding "
+                    f"FROM faces WHERE {column} IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+            )
+    finally:
+        con.close()
+    rows.sort(key=lambda r: r["id"])
+    return rows
+
+
+def faces_for_files(files) -> list[dict]:
+    """Return every stored detection for the given file paths, embedding
+    bytes included, ordered by id (the stable handle enrollment and crops
+    reference). Files with no detections simply contribute nothing."""
+    files = list(files)
+    if not files:
+        return []
+    return _faces_in_chunks("file", files)
+
+
+def faces_by_ids(ids) -> list[dict]:
+    """Return the detections with the given ids, ordered by id; unknown ids
+    are simply absent (callers that must reject them compare the returned
+    ids against what they asked for)."""
+    ids = list(ids)
+    if not ids:
+        return []
+    return _faces_in_chunks("id", ids)
+
+
 def face_counts() -> dict:
     """Return {"faces": n, "persons": n}. Kept separate from counts() so the
     existing status payload (files/segments/ocr/speech) stays unchanged."""
@@ -517,12 +623,16 @@ def face_counts() -> dict:
         con.close()
 
 
-def create_person(name: str) -> int:
-    """Create a person named *name* and return its id.
+def create_person(name: str, *, folder: str | None = None) -> int:
+    """Create a person named *name* scoped to *folder* (None means global)
+    and return its id.
 
     If a person with that name already exists, returns the existing id
     instead of raising (name is UNIQUE): enrolling a name again means "add
     to that person", the same use-that-one behavior as create_collection.
+    The existing person's scope is kept as-is in that case; scope changes
+    are an explicit act via set_person_folder, never a side effect of
+    re-enrollment.
     """
     con = connect()
     try:
@@ -530,8 +640,8 @@ def create_person(name: str) -> int:
         if row is not None:
             return row["id"]
         cur = con.execute(
-            "INSERT INTO persons(name, created_at) VALUES (?, ?)",
-            (name, _now_iso()),
+            "INSERT INTO persons(name, created_at, folder) VALUES (?, ?, ?)",
+            (name, _now_iso(), folder),
         )
         con.commit()
         return cur.lastrowid
@@ -541,11 +651,12 @@ def create_person(name: str) -> int:
 
 def get_person(person_id: int) -> dict | None:
     """Return the persons row for *person_id* as a dict (embedding and crop
-    blobs included, plus a computed photo_count), or None if unknown."""
+    blobs included, plus folder scope and a computed photo_count), or None
+    if unknown."""
     con = connect()
     try:
         row = con.execute(
-            "SELECT id, name, created_at, embedding, crop FROM persons WHERE id = ?",
+            "SELECT id, name, created_at, embedding, crop, folder FROM persons WHERE id = ?",
             (person_id,),
         ).fetchone()
         if row is None:
@@ -559,10 +670,18 @@ def get_person(person_id: int) -> dict | None:
         con.close()
 
 
-def list_persons() -> list[dict]:
-    """Return every person as {id, name, created_at, photo_count}, ordered by
-    created_at. Deliberately excludes the embedding and crop blobs: this
-    feeds the UI's person rail, and blobs are fetched by dedicated routes."""
+def list_persons(folder: str | None = None) -> list[dict]:
+    """Return persons visible under *folder* as {id, name, created_at,
+    folder, photo_count}, ordered by created_at: every global person, plus
+    those whose scope folder is *folder* or nested beneath it (the same
+    in-scope rule clips use, so a scoped person behaves like a virtual
+    member of their folder). With no folder active (None), only global
+    persons are listed; a folder-scoped person is visible when their folder
+    is active and not elsewhere.
+
+    Deliberately excludes the embedding and crop blobs: this feeds the UI's
+    person rail, and blobs are fetched by dedicated routes.
+    """
     con = connect()
     try:
         rows = con.execute(
@@ -571,13 +690,104 @@ def list_persons() -> list[dict]:
                 p.id,
                 p.name,
                 p.created_at,
+                p.folder,
                 (SELECT COUNT(*) FROM person_photos ph WHERE ph.person_id = p.id)
                     AS photo_count
             FROM persons p
             ORDER BY p.created_at
             """
         ).fetchall()
-        return [dict(r) for r in rows]
+    finally:
+        con.close()
+    persons = [dict(r) for r in rows]
+    return [
+        p for p in persons
+        if p["folder"] is None
+        or (folder is not None and _folder_in_scope(p["folder"], folder))
+    ]
+
+
+class PersonNameConflictError(ValueError):
+    """Raised by rename_person when the requested name already belongs to a
+    DIFFERENT person. Carries the existing holder's id so the API layer can
+    respond 409 with both ids and offer merging as the follow-up, instead of
+    ever silently fusing two people."""
+
+    def __init__(self, name: str, existing_id: int):
+        super().__init__(f"Another person is already named {name!r}")
+        self.name = name
+        self.existing_id = existing_id
+
+
+def rename_person(person_id: int, name: str) -> None:
+    """Rename *person_id* to *name*, leaving references, crop, and scope
+    untouched.
+
+    Raises PersonNameConflictError when a different person already holds
+    *name*. Renaming a person to its own current name is a no-op success,
+    and renaming an unknown id updates zero rows (the API layer 404s
+    unknown persons before calling).
+    """
+    con = connect()
+    try:
+        holder = con.execute("SELECT id FROM persons WHERE name = ?", (name,)).fetchone()
+        if holder is not None:
+            if holder["id"] == person_id:
+                return
+            raise PersonNameConflictError(name, holder["id"])
+        con.execute("UPDATE persons SET name = ? WHERE id = ?", (name, person_id))
+        con.commit()
+    finally:
+        con.close()
+
+
+def set_person_folder(person_id: int, folder: str | None) -> None:
+    """Set *person_id*'s scope folder; None promotes to global. Scope only
+    controls where the person is listed, never how matching scores."""
+    con = connect()
+    try:
+        con.execute("UPDATE persons SET folder = ? WHERE id = ?", (folder, person_id))
+        con.commit()
+    finally:
+        con.close()
+
+
+def merge_persons(source_id: int, *, into_id: int) -> None:
+    """Merge person *source_id* into *into_id*: the source's reference-photo
+    rows move to the target, the target keeps its name and crop (backfilling
+    the crop from the source only when the target has none), and the source
+    is deleted. One transaction, so a failure can never leave a half-merged
+    library.
+
+    The caller is responsible for recomputing the target's mean embedding
+    afterward (embeddings are opaque bytes at this layer). Never touches the
+    faces table: footage detections belong to the index, not the library.
+
+    Raises ValueError on a self-merge or when either id is unknown (moving
+    photo rows onto a nonexistent person would strand them).
+    """
+    if source_id == into_id:
+        raise ValueError("Cannot merge a person into themselves")
+    con = connect()
+    try:
+        source = con.execute(
+            "SELECT id, crop FROM persons WHERE id = ?", (source_id,)
+        ).fetchone()
+        target = con.execute(
+            "SELECT id, crop FROM persons WHERE id = ?", (into_id,)
+        ).fetchone()
+        if source is None or target is None:
+            raise ValueError("Both persons must exist to merge")
+        con.execute(
+            "UPDATE person_photos SET person_id = ? WHERE person_id = ?",
+            (into_id, source_id),
+        )
+        if target["crop"] is None and source["crop"] is not None:
+            con.execute(
+                "UPDATE persons SET crop = ? WHERE id = ?", (source["crop"], into_id)
+            )
+        con.execute("DELETE FROM persons WHERE id = ?", (source_id,))
+        con.commit()
     finally:
         con.close()
 
