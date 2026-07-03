@@ -11,8 +11,13 @@ You can also drop in a reference photo to find similar-looking clips. Everything
 
 ## What you need
 
-- An Apple Silicon Mac (M1 or newer) with **24GB of memory** or more.
-- About **20GB of free disk** (the scene model is a few GB, the speech model is about 150MB, plus room for the search index).
+- An Apple Silicon Mac (M1 or newer) with **24GB of memory** or more. On a
+  machine with 32GB or more you can switch to the higher-quality `qwen8b`
+  scene model (see "Good to know" below).
+- Free disk for the models (about **5GB** total: a few GB for scene search,
+  ~150MB for speech, ~330MB for faces) plus the search index. The index is
+  small next to the footage but grows with the size of your library, so leave
+  headroom for a large one.
 - macOS, and a few minutes for the one-time setup.
 
 ## One-time setup
@@ -22,7 +27,7 @@ You can also drop in a reference photo to find similar-looking clips. Everything
 
 2. In Terminal, go to this project folder and run setup:
    ```
-   cd /path/to/broll-search
+   cd /path/to/brolly
    ./brolly.sh setup
    ```
    This installs everything (uv, Python 3.12, ffmpeg, PyTorch, the on-screen-text
@@ -147,8 +152,12 @@ Exports go to `~/broll-exports` by default (change it with `BROLL_EXPORT_DIR`).
   stores each file's location.
 - Do not rename or move clips after indexing, or their results will not open. If
   you reorganize, run `./brolly.sh index` again.
-- The scene model (`qwen2b`) is chosen to fit a 24GB Mac. If it feels slow, close
-  heavy apps (like a video editor) while the search app is running.
+- The scene model defaults to `qwen2b`, which fits a 24GB Mac. If your Mac has
+  32GB or more, set `BROLL_MODEL="qwen8b"` in `brolly.conf` for a higher
+  ceiling (it uses noticeably more memory and takes longer to index). Switching
+  models means a fresh index, since the two are stored separately, so pick one
+  before indexing a large library. If search feels slow, close heavy apps (like
+  a video editor) while the app is running.
 - The face models (InsightFace buffalo_l) are licensed for non-commercial
   research use only. That is fine for using Brolly on your own footage, but if
   Brolly is ever turned into a product or sold, the face models must be
