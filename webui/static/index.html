@@ -208,6 +208,66 @@
   }
   .chip:hover { color: var(--text); border-color: var(--line-2); background: var(--bg-3); transform: translateY(-1px); }
 
+  /* People mode: the person rail replaces the example chips row, same
+     visual grammar (pill chips), plus enroll / photo-search / strictness
+     controls. Chips carry the enrollment face crop when one exists. */
+  .people-bar { display: none; flex-wrap: wrap; gap: 8px; margin-top: 16px; align-items: center; }
+  .people-bar.visible { display: flex; }
+  .people-bar .lbl { font-family: var(--mono); font-size: 11px; color: var(--faint); letter-spacing: 0.1em; text-transform: uppercase; margin-right: 4px; }
+  .people-rail { display: contents; }
+  .person-chip {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-size: 13px; color: var(--muted); background: var(--bg-2);
+    border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px 4px 4px;
+    cursor: pointer; transition: all 0.18s ease;
+  }
+  .person-chip:hover { color: var(--text); border-color: var(--line-2); background: var(--bg-3); transform: translateY(-1px); }
+  .person-chip.active { color: #1a0d05; background: var(--accent); border-color: transparent; }
+  .person-chip img, .person-chip .pc-fallback {
+    width: 26px; height: 26px; border-radius: 50%; object-fit: cover;
+    background: var(--bg-3); flex: none;
+  }
+  .person-chip .pc-fallback { display: grid; place-items: center; font-family: var(--mono); font-size: 12px; color: var(--faint); }
+  .person-chip .pc-name { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .person-chip .pc-x { display: grid; place-items: center; color: currentColor; opacity: 0.45; border-radius: 50%; width: 18px; height: 18px; transition: opacity 0.18s ease; }
+  .person-chip .pc-x:hover { opacity: 1; }
+  .people-empty { font-size: 13px; color: var(--faint); }
+  .people-add-btn, .people-photo-btn {
+    font-family: var(--mono); font-size: 12px; letter-spacing: 0.06em;
+    color: var(--muted); background: var(--bg-2);
+    border: 1px dashed var(--line-2); border-radius: 999px;
+    padding: 7px 14px; cursor: pointer; transition: all 0.18s ease;
+  }
+  .people-add-btn:hover, .people-photo-btn:hover { color: var(--text); border-color: var(--accent); }
+  .people-strictness { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; }
+  .people-strictness select {
+    font-family: var(--mono); font-size: 12.5px; color: var(--text);
+    background: var(--bg-3); border: 1px solid var(--line-2); border-radius: 7px;
+    padding: 7px 10px; outline: none; transition: border-color 0.2s ease;
+  }
+  .people-strictness select:focus { border-color: var(--accent); }
+
+  .enroll-overlay {
+    position: fixed; inset: 0; background: rgba(10, 11, 14, 0.72); z-index: 55;
+    display: none; place-items: center;
+  }
+  .enroll-overlay.open { display: grid; }
+  .enroll-card {
+    width: min(460px, calc(100vw - 40px)); background: var(--bg-2);
+    border: 1px solid var(--line-2); border-radius: 14px; padding: 24px;
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  .enroll-card h3 { font-size: 17px; }
+  .enroll-card p { font-size: 12.5px; color: var(--muted); line-height: 1.55; }
+  .enroll-card input[type="text"] {
+    font-size: 14px; color: var(--text); background: var(--bg-3);
+    border: 1px solid var(--line-2); border-radius: 8px; padding: 10px 12px;
+    outline: none; transition: border-color 0.2s ease;
+  }
+  .enroll-card input[type="text"]:focus { border-color: var(--accent); }
+  .enroll-card input[type="file"] { font-size: 12.5px; color: var(--muted); }
+  .enroll-acts { display: flex; gap: 10px; justify-content: flex-end; }
+
   /* Highlights: surfaces distinctive clips without typing a query */
   .highlights-btn {
     display: inline-flex; align-items: center; gap: 8px; margin-top: 14px;
@@ -653,9 +713,25 @@
         <button class="mode-btn active" id="modeScene" type="button" data-mode="scene" title="Search by scene content (visual meaning)">Scene</button>
         <button class="mode-btn" id="modeOcr" type="button" data-mode="ocr" title="Search words that appear on screen">On-screen text</button>
         <button class="mode-btn" id="modeSpeech" type="button" data-mode="speech" title="Search words that are spoken">Spoken</button>
+        <button class="mode-btn" id="modePeople" type="button" data-mode="people" title="Find every clip a person appears in">People</button>
       </div>
       <div class="chips" id="chips">
         <span class="lbl">Try</span>
+      </div>
+      <div class="people-bar" id="peopleBar">
+        <span class="lbl">People</span>
+        <span class="people-rail" id="peopleRail"></span>
+        <button class="people-add-btn" id="enrollBtn" type="button" title="Enroll a person from a few reference photos">+ Add person</button>
+        <button class="people-photo-btn" id="facePhotoBtn" type="button" title="Find whoever appears in a photo, without enrolling them">Search by photo</button>
+        <input id="facePhotoFile" type="file" accept="image/*" style="display:none;" />
+        <span class="people-strictness">
+          <span class="lbl">Match</span>
+          <select id="faceStrictness" title="How strict a face match must be to count">
+            <option value="0.5">Strict</option>
+            <option value="0.4" selected>Normal</option>
+            <option value="0.3">Loose</option>
+          </select>
+        </span>
       </div>
     </div>
 
@@ -770,6 +846,19 @@
     <button class="et-clear" id="etClear" type="button" title="Clear selection"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
   </div>
 
+  <div class="enroll-overlay" id="enrollOverlay">
+    <div class="enroll-card">
+      <h3>Add a person</h3>
+      <p>Pick a few clear photos of one person (2 to 5 work well). Photos are processed on this Mac only; the originals are not kept, just a compact face signature and one small face image for this list.</p>
+      <input id="enrollName" type="text" placeholder="Name..." autocomplete="off" />
+      <input id="enrollFiles" type="file" accept="image/*" multiple />
+      <div class="enroll-acts">
+        <button class="btn" id="enrollCancel" type="button">Cancel</button>
+        <button class="btn primary" id="enrollSubmit" type="button">Enroll</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast"></div>
 
 <script>
@@ -816,7 +905,19 @@
     scene: "Describe a scene, or drop an image...",
     ocr: "Search words that appear on screen...",
     speech: "Search words that are spoken...",
+    people: "Type a name to filter people, or click a person...",
   };
+
+  // People mode state: the enrolled person list (loaded on entering the
+  // mode and after enroll/delete), the id whose clips are currently shown
+  // (highlights that chip), and the rail's live name filter.
+  let persons = [];
+  let activePersonId = null;
+  let peopleFilter = "";
+  // The last ad-hoc photo searched (File objects stay readable), so the
+  // strictness select and the filter controls can re-run a photo search
+  // the same way they re-run a person search.
+  let lastFacePhotoFile = null;
 
   // Build example chips
   const chips = $("chips");
@@ -951,6 +1052,16 @@
   async function run() {
     const q = $("q").value.trim();
     if (!q) return;
+    // People mode has no free-text backend query: the input filters the
+    // person rail, and Enter resolves to a person search when the filter
+    // pins down exactly one person.
+    if (currentMode === "people") {
+      const matches = filterPeopleRail(q);
+      if (matches.length === 1) searchFaceByPerson(matches[0]);
+      else if (!matches.length) toast("No enrolled person matches that name");
+      else toast(matches.length + " people match, click one");
+      return;
+    }
     rhead.style.display = "flex";
     $("rq").textContent = "“" + q + "”";
     $("rn").textContent = "searching...";
@@ -987,6 +1098,18 @@
     $("imageSearchBtn").style.display = mode === "scene" ? "" : "none";
     const groupToggle = $("fGroup").closest(".grp");
     if (groupToggle) groupToggle.style.display = mode === "scene" ? "" : "none";
+    // People mode swaps the example chips for the person rail.
+    $("peopleBar").classList.toggle("visible", mode === "people");
+    $("chips").style.display = mode === "people" ? "none" : "";
+    if (mode === "people") {
+      // Re-sync the rail filter with whatever is in the input now: it may
+      // have been edited or cleared while another mode was active (the
+      // input listener is mode-gated), and a stale needle would filter the
+      // rail invisibly.
+      peopleFilter = $("q").value.trim();
+      loadPersons();
+      return;
+    }
     if ($("q").value.trim()) run();
   }
 
@@ -1107,6 +1230,11 @@
       // search's plain range-chip row, since a snippet of what matched is
       // more useful here than a bare score.
       const isTextResult = Array.isArray(res.matched);
+      // Find-similar resolves a vector chunk by (file, start); neither
+      // OCR/transcript segment timestamps nor face-detection timestamps
+      // align to chunk starts, so the action always 404s for both and is
+      // hidden (but kept in the DOM, see below) for either result kind.
+      const hideFindSimilar = isTextResult || res.source === "face";
       const secondaryRanges = (res.ranges || []).slice(1);
       const isSelected = selectedItems.has(res.file);
       const card = document.createElement("div");
@@ -1130,17 +1258,14 @@
           '<span class="acts">' +
             '<button class="icon-btn' + (favoritedFiles.has(res.file) ? ' favorited' : '') + '" title="Favorite" data-act="favorite"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.29 1.51 4.04 3 5.5l7 7Z"/></svg></button>' +
             '<button class="icon-btn" title="Add to collection" data-act="add-to-collection"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button>' +
-            // /api/similar looks up a vector chunk by timestamp, which does
-            // not align to OCR/transcript segment timestamps, so find-similar
-            // on a text-search result (isTextResult) always 404s. The button
-            // stays in the DOM either way (so the unconditional
+            // The button stays in the DOM either way (so the unconditional
             // querySelector(...).addEventListener(...) below never hits a
-            // null element) but is hidden and inert for text results; it
-            // still shows normally for Scene-mode, image-search,
-            // find-similar, highlights, and collection/favorite cards, none
-            // of which set `matched`.
+            // null element) but is hidden and inert when hideFindSimilar is
+            // set (text and face results); it still shows normally for
+            // Scene-mode, image-search, find-similar, highlights, and
+            // collection/favorite cards.
             '<button class="icon-btn" title="Find similar" data-act="find-similar"' +
-              (isTextResult ? ' style="display:none;"' : '') + '>' +
+              (hideFindSimilar ? ' style="display:none;"' : '') + '>' +
               '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/><path d="M11 8v6M8 11h6"/></svg></button>' +
             '<button class="icon-btn" title="Copy timecode" data-act="copy-timecode"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg></button>' +
             '<button class="icon-btn" title="Reveal in Finder" data-act="reveal"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></button>' +
@@ -1559,6 +1684,198 @@
   }
 
   // ---------------------------------------------------------------------
+  // People: enroll persons from reference photos, browse the rail, and
+  // find every clip a person appears in (or whoever is in an uploaded
+  // photo). All face processing happens on this machine via the local
+  // endpoints; results render through the same render() card path with
+  // presence spans as range chips.
+  // ---------------------------------------------------------------------
+
+  async function loadPersons() {
+    try {
+      const r = await fetch("/api/persons");
+      const data = await r.json();
+      persons = data.persons || [];
+    } catch (e) { persons = []; }
+    renderPeopleRail();
+  }
+
+  function renderPeopleRail() {
+    const rail = $("peopleRail");
+    rail.innerHTML = "";
+    if (!persons.length) {
+      const empty = document.createElement("span");
+      empty.className = "people-empty";
+      empty.textContent = "No people enrolled yet";
+      rail.appendChild(empty);
+      return;
+    }
+    const needle = peopleFilter.toLowerCase();
+    persons.forEach((p) => {
+      if (needle && !p.name.toLowerCase().includes(needle)) return;
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "person-chip" + (p.id === activePersonId ? " active" : "");
+      chip.title = "Show clips with " + p.name;
+      chip.innerHTML =
+        '<img alt="" src="/api/persons/' + p.id + '/crop" />' +
+        '<span class="pc-name">' + escapeHtml(p.name) + '</span>' +
+        '<span class="pc-x" title="Remove ' + escapeHtml(p.name) + '" data-act="delete-person">' +
+          '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>' +
+        '</span>';
+      // A person without a stored face image (crop route 404s) gets an
+      // initial-letter placeholder instead of a broken image icon.
+      const img = chip.querySelector("img");
+      img.addEventListener("error", () => {
+        const fallback = document.createElement("span");
+        fallback.className = "pc-fallback";
+        fallback.textContent = (p.name || "?").slice(0, 1).toUpperCase();
+        img.replaceWith(fallback);
+      });
+      chip.addEventListener("click", () => searchFaceByPerson(p));
+      chip.querySelector('[data-act="delete-person"]').addEventListener("click", (e) => {
+        e.stopPropagation();
+        deletePerson(p);
+      });
+      rail.appendChild(chip);
+    });
+  }
+
+  // Re-render the rail against *text* and return the matching persons, so
+  // run() can resolve an unambiguous name straight to a search.
+  function filterPeopleRail(text) {
+    peopleFilter = (text || "").trim();
+    renderPeopleRail();
+    const needle = peopleFilter.toLowerCase();
+    return needle
+      ? persons.filter((p) => p.name.toLowerCase().includes(needle))
+      : persons.slice();
+  }
+
+  // Re-run whatever face search is currently displayed (an active person,
+  // else the last ad-hoc photo), so the strictness and filter controls have
+  // an immediate, visible effect on the grid they are looking at.
+  function rerunActiveFaceSearch() {
+    const active = persons.find((p) => p.id === activePersonId);
+    if (active) searchFaceByPerson(active);
+    else if (lastFacePhotoFile) runFacePhotoSearch(lastFacePhotoFile);
+  }
+
+  async function searchFaceByPerson(p) {
+    activePersonId = p.id;
+    lastFacePhotoFile = null;
+    renderPeopleRail();
+    rhead.style.display = "flex";
+    $("rq").textContent = p.name;
+    $("rn").textContent = "searching...";
+    stage.innerHTML = skeletons(8);
+    const filterParams = scopeAndFilterParams();
+    const search = new URLSearchParams({
+      person_id: String(p.id), n: "24",
+      min_sim: $("faceStrictness").value, ...filterParams,
+    });
+    try {
+      const r = await fetch("/api/search_face?" + search.toString());
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}));
+        throw new Error(err.detail || "Search failed");
+      }
+      const data = await r.json();
+      render(data.results || [], hasActiveFilters(filterParams));
+    } catch (e) {
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + (e.message || e) + "</p></div>";
+      $("rn").textContent = "";
+    }
+  }
+
+  // Search by an ad-hoc photo without enrolling: the photo goes only to
+  // the local /api/search_face_photo endpoint, mirroring image search.
+  async function runFacePhotoSearch(file) {
+    if (!file) return;
+    activePersonId = null;
+    lastFacePhotoFile = file;
+    renderPeopleRail();
+    rhead.style.display = "flex";
+    $("rq").textContent = "person in " + file.name;
+    $("rn").textContent = "searching...";
+    stage.innerHTML = skeletons(8);
+    const filterParams = scopeAndFilterParams();
+    const formData = new FormData();
+    formData.append("file", file);
+    formData.append("n", "24");
+    formData.append("min_sim", $("faceStrictness").value);
+    Object.entries(filterParams).forEach(([k, v]) => formData.append(k, v));
+    try {
+      const r = await fetch("/api/search_face_photo", { method: "POST", body: formData });
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}));
+        throw new Error(err.detail || "Search failed");
+      }
+      const data = await r.json();
+      render(data.results || [], hasActiveFilters(filterParams));
+    } catch (e) {
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + (e.message || e) + "</p></div>";
+      $("rn").textContent = "";
+    }
+  }
+
+  function openEnrollModal() {
+    $("enrollName").value = "";
+    $("enrollFiles").value = "";
+    $("enrollOverlay").classList.add("open");
+    $("enrollName").focus();
+  }
+  function closeEnrollModal() {
+    $("enrollOverlay").classList.remove("open");
+  }
+
+  async function submitEnroll() {
+    // Reentrancy guard: Enter in the name field and the button share this
+    // path, and a double-Enter must not fire two concurrent enrollments
+    // (the backend's same-name merge would duplicate the photos).
+    if ($("enrollSubmit").disabled) return;
+    const name = $("enrollName").value.trim();
+    const fileList = $("enrollFiles").files;
+    if (!name) { toast("Enter the person's name"); return; }
+    if (!fileList.length) { toast("Pick at least one photo"); return; }
+    const formData = new FormData();
+    formData.append("name", name);
+    Array.from(fileList).forEach((f) => formData.append("files", f));
+    const submitBtn = $("enrollSubmit");
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Enrolling...";
+    try {
+      const r = await fetch("/api/persons", { method: "POST", body: formData });
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(body.detail || "Enrollment failed");
+      const skipped = (body.photos_skipped || []).length;
+      toast(
+        "Enrolled " + body.person.name + " from " + body.photos_used +
+        " photo" + (body.photos_used === 1 ? "" : "s") +
+        (skipped ? " (" + skipped + " skipped)" : "")
+      );
+      closeEnrollModal();
+      await loadPersons();
+    } catch (e) {
+      toast(e.message || "Enrollment failed");
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Enroll";
+    }
+  }
+
+  async function deletePerson(p) {
+    if (!confirm('Remove "' + p.name + '" from the person library? Their indexed clips stay; only the enrollment is deleted.')) return;
+    try {
+      const r = await fetch("/api/persons/" + p.id, { method: "DELETE" });
+      if (!r.ok) throw new Error("Could not remove person");
+      if (activePersonId === p.id) activePersonId = null;
+      toast("Removed " + p.name);
+    } catch (e) { toast(e.message || "Could not remove person"); }
+    loadPersons();
+  }
+
+  // ---------------------------------------------------------------------
   // Add-to-collection popover: opened from a card's "+" action, lets the
   // user pick an existing collection or create a new one in place. The
   // result's primary `start` becomes the member's stored timecode, so
@@ -1633,13 +1950,27 @@
 
   $("go").onclick = run;
   $("q").addEventListener("keydown", (e) => { if (e.key === "Enter") run(); });
+  // In People mode the input filters the rail as you type; other modes
+  // keep the search-on-Enter behavior only.
+  $("q").addEventListener("input", (e) => {
+    if (currentMode === "people") filterPeopleRail(e.target.value);
+  });
   document.querySelectorAll(".mode-btn").forEach((btn) => {
     btn.addEventListener("click", () => setMode(btn.dataset.mode));
   });
   $("highlightsBtn").onclick = runHighlights;
   $("clearFilters").onclick = clearFilters;
   ["fFolder", "fMinDur", "fMaxDur", "fAfter", "fBefore", "fMinRes", "fGroup"].forEach((id) => {
-    $(id).addEventListener("change", () => { if ($("q").value.trim()) run(); });
+    $(id).addEventListener("change", () => {
+      // In People mode a filter change re-runs whatever face search is on
+      // screen (person or photo), matching the strictness control; the
+      // query text is a rail filter there, not a search to re-run.
+      if (currentMode === "people") {
+        rerunActiveFaceSearch();
+        return;
+      }
+      if ($("q").value.trim()) run();
+    });
   });
 
   // Search by image: click the icon to open a file picker, or drop an
@@ -1668,7 +1999,12 @@
   });
   searchField.addEventListener("drop", (e) => {
     const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-    if (file && file.type.startsWith("image/")) runImageSearch(file);
+    if (!file || !file.type.startsWith("image/")) return;
+    // In People mode a dropped photo means "find this person", matching the
+    // mode's Search-by-photo affordance; everywhere else it stays a scene
+    // similarity search.
+    if (currentMode === "people") runFacePhotoSearch(file);
+    else runImageSearch(file);
   });
   $("mclose").onclick = closeViewer;
   $("modal").addEventListener("click", (e) => { if (e.target === $("modal")) closeViewer(); });
@@ -1699,6 +2035,23 @@
   $("newCollectionBtn").onclick = createCollectionFromSidebar;
   $("newCollectionName").addEventListener("keydown", (e) => { if (e.key === "Enter") createCollectionFromSidebar(); });
 
+  $("enrollBtn").onclick = openEnrollModal;
+  $("enrollCancel").onclick = closeEnrollModal;
+  $("enrollSubmit").onclick = submitEnroll;
+  $("enrollOverlay").addEventListener("click", (e) => { if (e.target === $("enrollOverlay")) closeEnrollModal(); });
+  $("enrollName").addEventListener("keydown", (e) => { if (e.key === "Enter") submitEnroll(); });
+  $("facePhotoBtn").onclick = () => $("facePhotoFile").click();
+  $("facePhotoFile").addEventListener("change", (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (file) runFacePhotoSearch(file);
+    e.target.value = "";
+  });
+  // Changing strictness re-runs the active person search so the control
+  // has an immediate, visible effect.
+  $("faceStrictness").addEventListener("change", () => {
+    if (currentMode === "people") rerunActiveFaceSearch();
+  });
+
   $("apopNewBtn").onclick = createCollectionFromPopover;
   $("apopNewName").addEventListener("keydown", (e) => { if (e.key === "Enter") createCollectionFromPopover(); });
   document.addEventListener("click", (e) => {
@@ -1707,7 +2060,7 @@
     if (popover.contains(e.target) || e.target.closest('[data-act="add-to-collection"]')) return;
     closeAddPopover();
   });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeAddPopover(); closeSidebar(); } });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeAddPopover(); closeSidebar(); closeEnrollModal(); } });
 
   refreshStatus();
   loadFolders();
