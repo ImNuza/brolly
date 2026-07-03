@@ -1042,6 +1042,10 @@
   // can surface an off-folder scoped person, and re-running their search
   // must still work when they are not in the rail's list.
   let lastFaceSearchPerson = null;
+  // The last unnamed detection searched (find-clips on a cluster or a
+  // highlighter box), so Match strictness and the filters re-run it the
+  // same way they re-run person and photo searches.
+  let lastFaceIdSearch = null;
 
   // Build example chips
   const chips = $("chips");
@@ -1925,12 +1929,14 @@
         : null);
     if (active) searchFaceByPerson(active);
     else if (lastFacePhotoFile) runFacePhotoSearch(lastFacePhotoFile);
+    else if (lastFaceIdSearch !== null) searchFaceByFaceId({ best: { face_id: lastFaceIdSearch } });
   }
 
   async function searchFaceByPerson(p) {
     activePersonId = p.id;
     lastFaceSearchPerson = { id: p.id, name: p.name };
     lastFacePhotoFile = null;
+    lastFaceIdSearch = null;
     renderPeopleRail();
     rhead.style.display = "flex";
     $("rq").textContent = p.name;
@@ -1961,6 +1967,7 @@
     if (!file) return;
     activePersonId = null;
     lastFacePhotoFile = file;
+    lastFaceIdSearch = null;
     renderPeopleRail();
     rhead.style.display = "flex";
     $("rq").textContent = "person in " + file.name;
@@ -2216,6 +2223,7 @@
   async function searchFaceByFaceId(cluster) {
     activePersonId = null;
     lastFacePhotoFile = null;
+    lastFaceIdSearch = cluster.best.face_id;
     renderPeopleRail();
     rhead.style.display = "flex";
     $("rq").textContent = "an unnamed face";

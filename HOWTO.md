@@ -108,6 +108,46 @@ Switch to the **People** mode and enroll someone once:
    are added to the same person. The small x on a chip removes the person.
 5. **Search by photo** finds whoever is in a photo without enrolling them.
 
+### Browse faces: the cast list
+
+You do not need reference photos at all. **Browse faces** shows every face
+detected in the footage you are looking at (scoped to the folder filter, or the
+whole library), grouped by person and sorted by how many clips they appear in:
+the cast list for that event.
+
+- Anyone already enrolled is labeled with their name; click their card to see
+  their clips.
+- An unnamed group offers **Find clips** (where else they appear) and **Name**.
+  Naming enrolls them straight from the footage, using that group's best face
+  shots as the reference, so it is one click from "who is this?" to searchable.
+- When a folder is active, a new person is saved **for that folder only** by
+  default: they show up in the People row whenever that folder is active and
+  stay out of the way otherwise. Tick "Save globally" to make them visible
+  everywhere, or click the small folder badge on their chip later to promote
+  them.
+- **Grouping** controls how strictly shots are grouped into one person. If two
+  similar-looking people got merged into one group, switch to Strict; if one
+  person is split across several groups, Loose gathers them. Groups are
+  recomputed each visit and never stored: browsing writes nothing.
+
+### Renaming and merging people
+
+The pencil on a person's chip renames them. If the new name already belongs to
+someone else, nothing is silently combined: you are asked whether to merge the
+two into one person instead (their face references combine, so searches find
+what either matched before). Merging cannot be undone, but your footage index
+is never touched by it.
+
+### Face boxes in the player
+
+The **Faces** button in the clip viewer outlines the indexed faces while the
+clip is paused (it stays off unless you turn it on). Click a box to see who it
+is, jump to their clips, or name them on the spot; naming from a single box
+automatically pulls in the closest matching face shots from the rest of your
+footage as references. Faces are indexed every couple of seconds, so while
+paused between sampled moments the boxes show the nearest sampled moment and
+say which one they came from. Boxes never draw during playback.
+
 Notes:
 
 - Enrollment photos are processed on your Mac and are not kept: only a compact

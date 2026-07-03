@@ -43,9 +43,9 @@ Same process as add-face-recognition: each milestone is tests-first, ends with a
 
 ## 6. Docs, calibration record, end-to-end, archive (M5)
 
-- [ ] 6.1 HOWTO.md: extend the Finding People section with the faces view (cast list per folder, naming from footage, scope, rename/merge) and the highlighter toggle; AGENTS.md People paragraph updated
-- [ ] 6.2 Re-verify the calibrated thresholds against the whole library and record final defaults and measurements in design.md
-- [ ] 6.3 Full end-to-end verification on the real library through the live app: browse folder cast list, name, find, rename, merge, promote, highlighter on a real clip, full test suite green
-- [ ] 6.4 Independent final review across the whole change; fix findings
-- [ ] 6.5 Commit milestone 5
+- [x] 6.1 HOWTO.md: extend the Finding People section with the faces view (cast list per folder, naming from footage, scope, rename/merge) and the highlighter toggle; AGENTS.md People paragraph updated
+- [x] 6.2 Re-verify the calibrated thresholds against the whole library and record final defaults and measurements in design.md
+- [x] 6.3 Full end-to-end verification on the real library through the live app: browse folder cast list, name, find, rename, merge, promote, highlighter on a real clip, full test suite green
+- [x] 6.4 Independent final review across the whole change; fix findings
+- [x] 6.5 Commit milestone 5
 - [ ] 6.6 Archive the change (sync specs to main) once verified

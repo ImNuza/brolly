@@ -55,12 +55,18 @@ job; it is incremental, so adding footage later just re-runs the index command.
 ## Face recognition (People mode)
 
 InsightFace buffalo_l (RetinaFace-family detection plus ArcFace embeddings) via
-onnxruntime, on-device. Enroll a person from a few reference photos, then find
-every clip they appear in. Enrollment photos are never persisted, only a face
-signature plus one small crop for the UI. The pretrained face model weights are
-licensed for non-commercial research use only: fine for internal use on your
-own footage, but they must be replaced or relicensed before Brolly could become
-a commercial product.
+onnxruntime, on-device. Enroll a person from a few reference photos, or skip
+photos entirely: Browse faces clusters every indexed detection into a per-folder
+cast list (on demand, never persisted; webui/faces.py holds the calibrated
+greedy clustering), where naming a group enrolls that person from their own
+footage, scoped globally or to one folder. Persons can be renamed, merged, and
+promoted between scopes; the clip viewer has an off-by-default Faces toggle
+that outlines indexed detections while paused, with find-or-name actions per
+box. Enrollment photos are never persisted, only a face signature plus one
+small crop for the UI. The pretrained face model weights are licensed for
+non-commercial research use only: fine for internal use on your own footage,
+but they must be replaced or relicensed before Brolly could become a
+commercial product.
 
 ## Conventions (when editing)
 
