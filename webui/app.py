@@ -30,7 +30,7 @@ from sentrysearch.local_embedder import LocalEmbedder
 from sentrysearch.store import SentryStore
 
 from webui import indexer_extra, sidecar
-from webui.faces import CLUSTER_THRESHOLDS, cluster_faces
+from webui.faces import CLUSTER_THRESHOLDS, FACE_CLUSTER_THRESHOLD, cluster_faces
 
 
 # --- Configuration -------------------------------------------------------
@@ -1647,10 +1647,102 @@ def face_crop(face_id: int):
     return FileResponse(out, media_type="image/jpeg")
 
 
+def _label_embedding(embedding: np.ndarray, references: list[dict], ref_matrix) -> dict | None:
+    """Return the {id, name} of the enrolled person best matching
+    *embedding* at or above FACE_MATCH_THRESHOLD, or None. Max-cosine over
+    per-reference rows, the shipped matching; scope-blind by design D6."""
+    if ref_matrix is None:
+        return None
+    sims = ref_matrix @ embedding
+    top = int(np.argmax(sims))
+    if float(sims[top]) < FACE_MATCH_THRESHOLD:
+        return None
+    return {"id": references[top]["person_id"], "name": references[top]["name"]}
+
+
+@app.get("/api/clip_faces")
+def clip_faces(file: str, t: float) -> dict:
+    """The player highlighter's data: the stored detections at the sampled
+    moment nearest *t*, within one sampling interval, plus that moment's
+    timestamp so the UI can say which moment the boxes belong to when the
+    playhead sits between samples (design D8). Beyond one interval there
+    are no honest boxes to draw, so the payload is empty rather than
+    showing far-away detections on the wrong content. Each detection
+    carries the enrolled person it matches, so a known face is identified
+    in place.
+    """
+    p = _safe_media_path(file)
+    # Look up by both the raw client string and the resolved path: faces
+    # rows key on whatever string the indexer stored, which the UI echoes
+    # back verbatim, but a caller may also pass an unresolved variant.
+    rows = sidecar.faces_for_files({file, str(p)})
+    empty = {"file": file, "t": None, "faces": []}
+    if not rows:
+        return empty
+    # Deterministic tie-break: a playhead exactly between two samples takes
+    # the earlier one, rather than set-iteration order.
+    nearest = min({r["t"] for r in rows}, key=lambda s: (abs(s - t), s))
+    if abs(nearest - t) > indexer_extra.FACE_FRAME_INTERVAL_SEC:
+        return empty
+
+    references = sidecar.all_person_references()
+    ref_matrix = None
+    if references:
+        ref_matrix = np.stack(
+            [np.frombuffer(r["embedding"], dtype=np.float32) for r in references]
+        )
+    faces = []
+    for row in rows:
+        if row["t"] != nearest:
+            continue
+        embedding = np.frombuffer(row["embedding"], dtype=np.float32)
+        faces.append(
+            {
+                "face_id": row["id"],
+                "bbox": {"x": row["x"], "y": row["y"], "w": row["w"], "h": row["h"]},
+                "det_score": row["det_score"],
+                "person": _label_embedding(embedding, references, ref_matrix),
+            }
+        )
+    return {"file": file, "t": nearest, "faces": faces}
+
+
 class PersonFromFacesBody(BaseModel):
     name: str
     face_ids: list[int]
     folder: str | None = None
+    # The highlighter's name-from-one-box path: the index is searched for
+    # the detections closest to the given ones (at the calibrated
+    # same-footage cluster threshold) to fill the reference set up to the
+    # cap, so a single-detection enrollment still gets multi-angle
+    # references ("strengthened by matching detections the index already
+    # holds", face-highlighter spec).
+    strengthen: bool = False
+
+
+def _strengthen_from_index(rows: list[dict]) -> list[dict]:
+    """Fill *rows* (already det_score-capped) up to FACE_ENROLL_REFERENCES
+    with the stored detections most similar to them: max-cosine against the
+    given embeddings, admitted at or above FACE_CLUSTER_THRESHOLD, the M0-
+    calibrated same-person-in-footage bar, best matches first. Same
+    brute-force full-table read as search, so a single-detection enrollment
+    costs one extra scan."""
+    given = {r["id"] for r in rows}
+    queries = np.stack(
+        [np.frombuffer(r["embedding"], dtype=np.float32) for r in rows]
+    )
+    candidates = [r for r in sidecar.all_faces() if r["id"] not in given]
+    if not candidates:
+        return rows
+    matrix = np.stack(
+        [np.frombuffer(r["embedding"], dtype=np.float32) for r in candidates]
+    )
+    sims = (matrix @ queries.T).max(axis=1)
+    ranked = sorted(zip(candidates, sims), key=lambda cs: -float(cs[1]))
+    extra = [
+        c for c, s in ranked if float(s) >= FACE_CLUSTER_THRESHOLD
+    ][: FACE_ENROLL_REFERENCES - len(rows)]
+    return rows + extra
 
 
 @app.post("/api/persons/from_faces")
@@ -1683,6 +1775,15 @@ def create_person_from_faces(body: PersonFromFacesBody) -> dict:
     # references), so it is enforced here rather than trusted client-side.
     rows = sorted(rows, key=lambda r: -float(r["det_score"]))[:FACE_ENROLL_REFERENCES]
 
+    # The display crop comes from the detections the CLIENT chose, before
+    # any strengthening: a highlighter click is a pointing gesture, and the
+    # chip must show the face that was pointed at, not a sharper frame of
+    # the same person from elsewhere in the library (M4 review). Strengthen
+    # only ever widens the reference embeddings.
+    given_rows = rows
+    if body.strengthen and len(rows) < FACE_ENROLL_REFERENCES:
+        rows = _strengthen_from_index(rows)
+
     folder = (body.folder or "").strip() or None
     existing = sidecar.get_person_by_name(name)
     person_id = sidecar.create_person(name, folder=folder)
@@ -1691,11 +1792,11 @@ def create_person_from_faces(body: PersonFromFacesBody) -> dict:
             sidecar.add_person_photo(person_id, row["embedding"])
         crop = None
         if existing is None or existing["crop"] is None:
-            # The cluster's sharpest face becomes the chip; an uncuttable
-            # frame (moved file, decode failure) degrades to a faceless
-            # person rather than failing the enrollment, since the
+            # The client-chosen sharpest face becomes the chip; an
+            # uncuttable frame (moved file, decode failure) degrades to a
+            # faceless person rather than failing the enrollment, since the
             # references are already safely in the sidecar.
-            best = max(rows, key=lambda r: r["det_score"])
+            best = max(given_rows, key=lambda r: r["det_score"])
             crop = _face_crop_jpeg_for_row(best)
         _recompute_person_reference(person_id, crop)
     except BaseException:

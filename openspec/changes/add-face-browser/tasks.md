@@ -35,11 +35,11 @@ Same process as add-face-recognition: each milestone is tests-first, ends with a
 
 ## 5. Player face highlighter (M4)
 
-- [ ] 5.1 Tests first: `GET /api/clip_faces?file&t` (nearest-sample selection within one interval, its timestamp in the payload, `_safe_media_path` guard, empty for face-less clips)
-- [ ] 5.2 Implement the highlighter: viewer toggle (default off, session-only state), paused-only boxes via the letterbox-aware mapping seam, nearest-sample hint when paused between samples, click a box for find / name / known-person shortcut, reusing the faces-page actions
-- [ ] 5.3 Verify in the browser on real clips at two aspect ratios (portrait and landscape) that boxes sit on the faces; verify toggle default, playback hides boxes, and both click actions end to end
-- [ ] 5.4 Independent spec-and-quality review of milestone 4; fix findings
-- [ ] 5.5 Commit milestone 4
+- [x] 5.1 Tests first: `GET /api/clip_faces?file&t` (nearest-sample selection within one interval, its timestamp in the payload, `_safe_media_path` guard, empty for face-less clips)
+- [x] 5.2 Implement the highlighter: viewer toggle (default off, session-only state), paused-only boxes via the letterbox-aware mapping seam, nearest-sample hint when paused between samples, click a box for find / name / known-person shortcut, reusing the faces-page actions
+- [x] 5.3 Verify in the browser on real clips at two aspect ratios (portrait and landscape) that boxes sit on the faces; verify toggle default, playback hides boxes, and both click actions end to end
+- [x] 5.4 Independent spec-and-quality review of milestone 4; fix findings
+- [x] 5.5 Commit milestone 4
 
 ## 6. Docs, calibration record, end-to-end, archive (M5)
 

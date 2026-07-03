@@ -4294,3 +4294,251 @@ class TestFacesOverviewEnvelopeContract:
         cluster = client.get("/api/faces_overview").json()["clusters"][0]
         assert cluster["count"] == 1  # one clip
         assert cluster["detections"] == 2  # two detections in it
+
+
+# ---------------------------------------------------------------------------
+# Clip faces (player highlighter) and strengthen-from-index enrollment
+# ---------------------------------------------------------------------------
+#
+# The highlighter draws stored detections over the paused player: the
+# endpoint returns the sampled moment nearest the playhead (within one
+# sampling interval, else nothing) plus its detections, each labeled with
+# the enrolled person it matches so a known face is identified in place.
+
+
+class TestApiClipFaces:
+    def _clip(self, footage_root, name="clip.mp4"):
+        clip = footage_root / name
+        clip.write_bytes(b"fake video")
+        return str(clip)
+
+    def test_returns_nearest_sample_detections_and_timestamp(
+        self, app_module, isolated_data_dir, footage_root, client
+    ):
+        sidecar = isolated_data_dir
+        clip = self._clip(footage_root)
+        _seed_face_at(sidecar, clip, 4.0, _emb_bytes(1.0), det=0.9)
+        _seed_face_at(sidecar, clip, 6.0, _emb_bytes(1.0), det=0.8, x=0.5)
+        _seed_face_at(sidecar, clip, 6.0, _emb_bytes(0.0, 1.0), det=0.7, x=0.1)
+
+        resp = client.get(f"/api/clip_faces?file={clip}&t=5.4")
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["t"] == 6.0  # nearest sample to 5.4
+        assert len(body["faces"]) == 2  # both detections of that frame
+        face = body["faces"][0]
+        assert isinstance(face["face_id"], int)
+        assert set(face["bbox"].keys()) == {"x", "y", "w", "h"}
+        assert "det_score" in face
+
+    def test_beyond_one_interval_returns_empty(
+        self, app_module, isolated_data_dir, footage_root, client
+    ):
+        """A playhead more than one sampling interval from any sampled
+        moment has no honest boxes to show; stale boxes from far away
+        would sit on the wrong content."""
+        sidecar = isolated_data_dir
+        clip = self._clip(footage_root)
+        _seed_face_at(sidecar, clip, 4.0, _emb_bytes(1.0))
+
+        resp = client.get(f"/api/clip_faces?file={clip}&t=9.0")
+
+        body = resp.json()
+        assert body["t"] is None
+        assert body["faces"] == []
+
+    def test_exact_sample_time_hits_that_sample(
+        self, app_module, isolated_data_dir, footage_root, client
+    ):
+        sidecar = isolated_data_dir
+        clip = self._clip(footage_root)
+        _seed_face_at(sidecar, clip, 4.0, _emb_bytes(1.0))
+        body = client.get(f"/api/clip_faces?file={clip}&t=4.0").json()
+        assert body["t"] == 4.0
+        assert len(body["faces"]) == 1
+
+    def test_faceless_clip_returns_empty(
+        self, app_module, isolated_data_dir, footage_root, client
+    ):
+        clip = self._clip(footage_root)
+        body = client.get(f"/api/clip_faces?file={clip}&t=1.0").json()
+        assert body["t"] is None
+        assert body["faces"] == []
+
+    def test_file_outside_footage_root_rejected(
+        self, app_module, isolated_data_dir, tmp_path, client
+    ):
+        outside = tmp_path / "outside.mp4"
+        outside.write_bytes(b"fake")
+        resp = client.get(f"/api/clip_faces?file={outside}&t=1.0")
+        assert resp.status_code == 403
+
+    def test_missing_file_404(self, app_module, isolated_data_dir, footage_root, client):
+        resp = client.get(f"/api/clip_faces?file={footage_root / 'gone.mp4'}&t=1.0")
+        assert resp.status_code == 404
+
+    def test_known_person_labeled_per_face(
+        self, app_module, isolated_data_dir, footage_root, client
+    ):
+        sidecar = isolated_data_dir
+        clip = self._clip(footage_root)
+        person_id = _seed_person(sidecar, "Cordillia Tan", _emb_bytes(1.0))
+        _seed_face_at(sidecar, clip, 4.0, _emb_bytes(1.0), det=0.9, x=0.5)
+        _seed_face_at(sidecar, clip, 4.0, _emb_bytes(0.0, 1.0), det=0.8, x=0.1)
+
+        faces = client.get(f"/api/clip_faces?file={clip}&t=4.0").json()["faces"]
+
+        by_x = {f["bbox"]["x"]: f for f in faces}
+        assert by_x[0.5]["person"] == {"id": person_id, "name": "Cordillia Tan"}
+        assert by_x[0.1]["person"] is None
+
+
+class TestApiPersonsFromFacesStrengthen:
+    """The highlighter names a person from ONE clicked detection; with
+    strengthen=true the server adds the closest matching detections the
+    index already holds (at the calibrated same-person threshold), so a
+    single-box enrollment still gets multi-angle references."""
+
+    def test_strengthen_adds_matching_index_detections(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        import math
+
+        sidecar = isolated_data_dir
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video")
+        # The clicked detection, two near-identical detections elsewhere
+        # (cos ~0.995 and 0.98), and one unrelated face.
+        _seed_face_at(sidecar, str(clip), 0.0, _emb_bytes(1.0), det=0.9)
+        _seed_face_at(sidecar, str(clip), 2.0, _emb_bytes(0.995, math.sqrt(1 - 0.995**2)), det=0.8)
+        _seed_face_at(sidecar, str(clip), 4.0, _emb_bytes(0.98, math.sqrt(1 - 0.98**2)), det=0.7)
+        _seed_face_at(sidecar, str(clip), 6.0, _emb_bytes(0.0, 1.0), det=0.95)
+        clicked = sidecar.all_faces()[0]["id"]
+        monkeypatch.setattr(app_module, "_face_crop_jpeg_for_row", lambda row: None)
+
+        resp = client.post(
+            "/api/persons/from_faces",
+            json={"name": "C", "face_ids": [clicked], "strengthen": True},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["person"]["photo_count"] == 3  # clicked + 2 matches
+        assert resp.json()["references_added"] == 3
+
+    def test_strengthen_never_exceeds_the_reference_cap(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video")
+        for i in range(8):
+            _seed_face_at(sidecar, str(clip), float(i * 2), _emb_bytes(1.0), det=0.9 - i * 0.02)
+        clicked = sidecar.all_faces()[0]["id"]
+        monkeypatch.setattr(app_module, "_face_crop_jpeg_for_row", lambda row: None)
+
+        resp = client.post(
+            "/api/persons/from_faces",
+            json={"name": "C", "face_ids": [clicked], "strengthen": True},
+        )
+
+        assert resp.json()["person"]["photo_count"] == 5  # FACE_ENROLL_REFERENCES
+
+    def test_strengthen_ignores_below_cluster_threshold(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        import math
+
+        sidecar = isolated_data_dir
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video")
+        _seed_face_at(sidecar, str(clip), 0.0, _emb_bytes(1.0), det=0.9)
+        # cos 0.5: same person by search standards maybe, but below the
+        # 0.55 same-footage cluster threshold, so not auto-added.
+        _seed_face_at(sidecar, str(clip), 2.0, _emb_bytes(0.5, math.sqrt(0.75)), det=0.8)
+        clicked = sidecar.all_faces()[0]["id"]
+        monkeypatch.setattr(app_module, "_face_crop_jpeg_for_row", lambda row: None)
+
+        resp = client.post(
+            "/api/persons/from_faces",
+            json={"name": "C", "face_ids": [clicked], "strengthen": True},
+        )
+
+        assert resp.json()["person"]["photo_count"] == 1
+
+    def test_default_remains_exactly_the_given_ids(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video")
+        _seed_face_at(sidecar, str(clip), 0.0, _emb_bytes(1.0), det=0.9)
+        _seed_face_at(sidecar, str(clip), 2.0, _emb_bytes(1.0), det=0.8)
+        clicked = sidecar.all_faces()[0]["id"]
+        monkeypatch.setattr(app_module, "_face_crop_jpeg_for_row", lambda row: None)
+
+        resp = client.post(
+            "/api/persons/from_faces", json={"name": "C", "face_ids": [clicked]},
+        )
+
+        assert resp.json()["person"]["photo_count"] == 1
+
+
+class TestM4ReviewFindings:
+    """Behaviors pinned by the M4 review: the interval cutoff is inclusive
+    at its exact boundary, an equidistant playhead resolves to the earlier
+    sample deterministically, and a strengthened one-box enrollment still
+    cuts its chip from the face the user actually clicked."""
+
+    def test_interval_boundary_is_inclusive(
+        self, app_module, isolated_data_dir, footage_root, client
+    ):
+        sidecar = isolated_data_dir
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video")
+        _seed_face_at(sidecar, str(clip), 4.0, _emb_bytes(1.0))
+        # Exactly one sampling interval away from the only sample.
+        t = 4.0 + app_module.indexer_extra.FACE_FRAME_INTERVAL_SEC
+        body = client.get(f"/api/clip_faces?file={clip}&t={t}").json()
+        assert body["t"] == 4.0
+        assert len(body["faces"]) == 1
+
+    def test_equidistant_playhead_takes_earlier_sample(
+        self, app_module, isolated_data_dir, footage_root, client
+    ):
+        sidecar = isolated_data_dir
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video")
+        _seed_face_at(sidecar, str(clip), 2.0, _emb_bytes(1.0))
+        _seed_face_at(sidecar, str(clip), 6.0, _emb_bytes(1.0))
+        body = client.get(f"/api/clip_faces?file={clip}&t=4.0").json()
+        assert body["t"] == 2.0
+
+    def test_strengthened_enrollment_crops_the_clicked_face(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        """A highlighter click is a pointing gesture: even when strengthen
+        pulls in sharper same-person frames as references, the chip must be
+        cut from the detection that was clicked."""
+        sidecar = isolated_data_dir
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video")
+        _seed_face_at(sidecar, str(clip), 0.0, _emb_bytes(1.0), det=0.3)  # clicked, soft
+        _seed_face_at(sidecar, str(clip), 2.0, _emb_bytes(1.0), det=0.99)  # sharper extra
+        clicked = sidecar.all_faces()[0]["id"]
+        cropped = []
+
+        def _fake(row):
+            cropped.append(row["id"])
+            return b"chip"
+
+        monkeypatch.setattr(app_module, "_face_crop_jpeg_for_row", _fake)
+
+        resp = client.post(
+            "/api/persons/from_faces",
+            json={"name": "C", "face_ids": [clicked], "strengthen": True},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["person"]["photo_count"] == 2  # reference set widened
+        assert cropped == [clicked]  # chip from the clicked face only

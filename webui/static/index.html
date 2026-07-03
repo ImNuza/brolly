@@ -297,6 +297,47 @@
   .name-face-scope input { accent-color: var(--accent); }
   .name-face-scope.disabled { opacity: 0.55; cursor: default; }
 
+  /* Player face highlighter: boxes over the paused video, drawn from the
+     stored detections nearest the playhead. The wrapper is the positioning
+     context; boxes map through the letterbox-aware content rect. */
+  .vwrap { position: relative; }
+  .face-overlay { position: absolute; inset: 0; pointer-events: none; }
+  .face-box {
+    position: absolute; pointer-events: auto; cursor: pointer;
+    border: 2px solid var(--accent); border-radius: 8px;
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5), inset 0 0 0 1px rgba(0, 0, 0, 0.35);
+    transition: border-color 0.15s ease;
+  }
+  .face-box:hover { border-color: var(--accent-2); }
+  .face-box .fb-name {
+    position: absolute; left: -2px; top: 100%; margin-top: 4px; max-width: 200px;
+    font-family: var(--sans); font-size: 11.5px; font-weight: 600; color: #fff;
+    background: rgba(0, 0, 0, 0.72); border-radius: 6px; padding: 2px 7px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .face-hint {
+    position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
+    pointer-events: none; font-family: var(--mono); font-size: 11px; color: #fff;
+    background: rgba(0, 0, 0, 0.65); border-radius: 7px; padding: 3px 9px;
+  }
+  .face-menu {
+    position: absolute; z-index: 5; min-width: 150px;
+    background: var(--bg-3); border: 1px solid var(--line-2); border-radius: 10px;
+    padding: 5px; display: flex; flex-direction: column; gap: 2px;
+    box-shadow: 0 18px 50px -18px rgba(0, 0, 0, 0.85);
+  }
+  .face-menu .fm-title {
+    font-size: 12px; font-weight: 600; color: var(--text); padding: 6px 9px 4px;
+    max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .face-menu button {
+    font-family: var(--sans); font-size: 12.5px; text-align: left; cursor: pointer;
+    color: var(--muted); background: none; border: none; border-radius: 7px; padding: 7px 9px;
+    transition: all 0.15s ease;
+  }
+  .face-menu button:hover { color: var(--text); background: var(--accent-soft); }
+  .vacts .btn.face-toggle-on { border-color: var(--accent); color: var(--accent); }
+
   .enroll-overlay {
     position: fixed; inset: 0; background: rgba(10, 11, 14, 0.72); z-index: 55;
     display: none; place-items: center;
@@ -868,13 +909,17 @@
   <div class="modal" id="modal">
     <button class="modal-close" id="mclose"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
     <div class="viewer">
-      <video id="vplayer" controls autoplay playsinline></video>
+      <div class="vwrap">
+        <video id="vplayer" controls autoplay playsinline></video>
+        <div class="face-overlay" id="faceOverlay"></div>
+      </div>
       <div class="vmeta">
         <div>
           <div class="vname" id="vname"></div>
           <div class="vsub" id="vsub"></div>
         </div>
         <div class="vacts">
+          <button class="btn" id="vfaces" title="Outline the indexed faces while paused; click one to find or name that person"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 20H4a2 2 0 0 1-2-2v-4"/><path d="M14 4h6a2 2 0 0 1 2 2v4"/><circle cx="12" cy="11" r="3"/><path d="M8 18c.8-1.8 2.3-3 4-3s3.2 1.2 4 3"/></svg> Faces</button>
           <button class="btn" id="vcopytc"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg> Copy timecode</button>
           <button class="btn" id="vcopy"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> Copy path</button>
           <button class="btn primary" id="vreveal"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg> Reveal in Finder</button>
@@ -992,6 +1037,11 @@
   // strictness select and the filter controls can re-run a photo search
   // the same way they re-run a person search.
   let lastFacePhotoFile = null;
+  // The last person searched, kept independently of the folder-filtered
+  // rail: labeling is scope-blind, so the faces view or the highlighter
+  // can surface an off-folder scoped person, and re-running their search
+  // must still work when they are not in the rail's list.
+  let lastFaceSearchPerson = null;
 
   // Build example chips
   const chips = $("chips");
@@ -1155,7 +1205,7 @@
       const data = await r.json();
       render(data.results || [], hasActiveFilters(filterParams));
     } catch (e) {
-      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + (e.message || e) + "</p></div>";
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + escapeHtml(e.message || String(e)) + "</p></div>";
       $("rn").textContent = "";
     }
   }
@@ -1210,7 +1260,7 @@
       const data = await r.json();
       render(data.results || [], hasActiveFilters(filterParams));
     } catch (e) {
-      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + e.message + "</p></div>";
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + escapeHtml(e.message || String(e)) + "</p></div>";
       $("rn").textContent = "";
     }
   }
@@ -1235,7 +1285,7 @@
       const data = await r.json();
       render(data.results || [], hasActiveFilters(filterParams));
     } catch (e) {
-      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + e.message + "</p></div>";
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + escapeHtml(e.message || String(e)) + "</p></div>";
       $("rn").textContent = "";
     }
   }
@@ -1264,7 +1314,7 @@
       const data = await r.json();
       render(data.results || [], Boolean(folder));
     } catch (e) {
-      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + e.message + "</p></div>";
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + escapeHtml(e.message || String(e)) + "</p></div>";
       $("rn").textContent = "";
     }
   }
@@ -1479,10 +1529,16 @@
       player.currentTime = start;
       player.removeEventListener("loadedmetadata", seekToMatch);
     });
+    // Boxes from the previous clip must never sit over the new one; the
+    // highlighter toggle itself keeps its session state.
+    closeFaceMenu();
+    clearFaceOverlay();
     $("modal").classList.add("open");
   }
   function closeViewer() {
     $("modal").classList.remove("open");
+    closeFaceMenu();
+    clearFaceOverlay();
     const v = $("vplayer"); v.pause(); v.removeAttribute("src"); v.load();
   }
 
@@ -1711,7 +1767,7 @@
       const data = await r.json();
       render(data.results || [], false, { id: collectionId, name });
     } catch (e) {
-      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + e.message + "</p></div>";
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + escapeHtml(e.message || String(e)) + "</p></div>";
       $("rn").textContent = "";
     }
   }
@@ -1753,7 +1809,7 @@
       const data = await r.json();
       render(data.results || [], false);
     } catch (e) {
-      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + e.message + "</p></div>";
+      stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + escapeHtml(e.message || String(e)) + "</p></div>";
       $("rn").textContent = "";
     }
   }
@@ -1856,15 +1912,24 @@
 
   // Re-run whatever face search is currently displayed (an active person,
   // else the last ad-hoc photo), so the strictness and filter controls have
-  // an immediate, visible effect on the grid they are looking at.
+  // an immediate, visible effect on the grid they are looking at. The
+  // active person may be absent from the rail's folder-filtered list
+  // (labeling is scope-blind, so an off-folder scoped person can be
+  // searched from the faces view or the highlighter); the cached last
+  // search keeps the controls working for them.
   function rerunActiveFaceSearch() {
-    const active = persons.find((p) => p.id === activePersonId);
+    const active =
+      persons.find((p) => p.id === activePersonId) ||
+      (lastFaceSearchPerson && lastFaceSearchPerson.id === activePersonId
+        ? lastFaceSearchPerson
+        : null);
     if (active) searchFaceByPerson(active);
     else if (lastFacePhotoFile) runFacePhotoSearch(lastFacePhotoFile);
   }
 
   async function searchFaceByPerson(p) {
     activePersonId = p.id;
+    lastFaceSearchPerson = { id: p.id, name: p.name };
     lastFacePhotoFile = null;
     renderPeopleRail();
     rhead.style.display = "flex";
@@ -2219,6 +2284,9 @@
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           name, face_ids: nameFaceTarget.sample_face_ids, folder: scopeFolder,
+          // Set by the highlighter's one-box naming path: the server fills
+          // the reference set with the index's closest detections.
+          strengthen: Boolean(nameFaceTarget.strengthen),
         }),
       });
       const body = await r.json().catch(() => ({}));
@@ -2229,12 +2297,163 @@
       closeNameFaceDialog();
       await loadPersons();
       if (facesViewOpen) openFacesView(); // their cluster relabels immediately
+      refreshFaceOverlay(); // a paused highlighter picks up the new name
     } catch (e) {
       toast(e.message || "Could not save person");
     } finally {
       submitBtn.disabled = false;
       submitBtn.textContent = "Save person";
     }
+  }
+
+  // ---------------------------------------------------------------------
+  // Player face highlighter (design D8): an off-by-default toggle that
+  // outlines the stored detections nearest the paused playhead. Boxes
+  // never render during playback (detections are sampled seconds apart, so
+  // live boxes would stutter and mislead). Clicking a box offers the same
+  // find-or-name actions as the faces page; a known face is identified in
+  // place. Toggle state lives for this page load only.
+  // ---------------------------------------------------------------------
+
+  let highlighterOn = false;
+  let highlighterFaces = null; // the paused moment's /api/clip_faces payload
+  let highlighterSeq = 0;      // guards against stale responses after a scrub
+
+  // The <video> element letterboxes its content (object-fit contain
+  // behavior), so a frame-fraction bbox cannot map straight onto the
+  // element box. Compute the displayed content rect from the video's
+  // intrinsic size vs the element size and map through it. Isolated as its
+  // own seam so verification can exercise both bar regimes (design D8).
+  function mapBboxToContentRect(bbox, videoW, videoH, elemW, elemH) {
+    const scale = Math.min(elemW / videoW, elemH / videoH);
+    const contentW = videoW * scale;
+    const contentH = videoH * scale;
+    const offX = (elemW - contentW) / 2;
+    const offY = (elemH - contentH) / 2;
+    return {
+      left: offX + bbox.x * contentW,
+      top: offY + bbox.y * contentH,
+      width: bbox.w * contentW,
+      height: bbox.h * contentH,
+    };
+  }
+
+  function clearFaceOverlay() {
+    highlighterFaces = null;
+    $("faceOverlay").innerHTML = "";
+  }
+
+  async function refreshFaceOverlay() {
+    const player = $("vplayer");
+    if (!highlighterOn || !current || !player.paused) { clearFaceOverlay(); return; }
+    const seq = ++highlighterSeq;
+    const params = new URLSearchParams({
+      file: current.file, t: String(player.currentTime || 0),
+    });
+    try {
+      const r = await fetch("/api/clip_faces?" + params.toString());
+      if (!r.ok) throw new Error("clip_faces failed");
+      const data = await r.json();
+      // A newer scrub or a state change happened while this was in flight.
+      if (seq !== highlighterSeq || !highlighterOn || !player.paused) return;
+      highlighterFaces = data;
+      drawFaceOverlay();
+    } catch (e) {
+      if (seq === highlighterSeq) clearFaceOverlay();
+    }
+  }
+
+  function drawFaceOverlay() {
+    const overlay = $("faceOverlay");
+    overlay.innerHTML = "";
+    const player = $("vplayer");
+    const data = highlighterFaces;
+    if (!data || !highlighterOn || !player.paused) return;
+    if (data.t === null || !data.faces.length) return;
+    if (!player.videoWidth || !player.videoHeight) return;
+    data.faces.forEach((f) => {
+      const m = mapBboxToContentRect(
+        f.bbox, player.videoWidth, player.videoHeight,
+        player.clientWidth, player.clientHeight
+      );
+      const box = document.createElement("div");
+      box.className = "face-box";
+      box.style.left = m.left + "px";
+      box.style.top = m.top + "px";
+      box.style.width = m.width + "px";
+      box.style.height = m.height + "px";
+      box.title = f.person ? f.person.name : "Find or name this person";
+      if (f.person) {
+        const tag = document.createElement("span");
+        tag.className = "fb-name";
+        tag.textContent = f.person.name;
+        box.appendChild(tag);
+      }
+      box.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openFaceMenu(f, m);
+      });
+      overlay.appendChild(box);
+    });
+    // Paused between sampled moments: boxes belong to the nearest sample,
+    // and honesty about which moment beats silently lying boxes.
+    if (Math.abs((player.currentTime || 0) - data.t) > 0.35) {
+      const hint = document.createElement("div");
+      hint.className = "face-hint";
+      hint.textContent = "faces from " + fmtTimecode(data.t);
+      overlay.appendChild(hint);
+    }
+  }
+
+  function closeFaceMenu() {
+    const menu = document.querySelector(".face-menu");
+    if (menu) menu.remove();
+  }
+
+  function faceMenuButton(label, onClick) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.addEventListener("click", (e) => { e.stopPropagation(); onClick(); });
+    return button;
+  }
+
+  function openFaceMenu(face, boxRect) {
+    closeFaceMenu();
+    const overlay = $("faceOverlay");
+    const menu = document.createElement("div");
+    menu.className = "face-menu";
+    if (face.person) {
+      const title = document.createElement("div");
+      title.className = "fm-title";
+      title.textContent = face.person.name;
+      menu.appendChild(title);
+      menu.appendChild(faceMenuButton("Show their clips", () => {
+        closeViewer();
+        searchFaceByPerson({ id: face.person.id, name: face.person.name });
+      }));
+    } else {
+      menu.appendChild(faceMenuButton("Find their clips", () => {
+        closeViewer();
+        searchFaceByFaceId({ best: { face_id: face.face_id } });
+      }));
+      menu.appendChild(faceMenuButton("Name this person...", () => {
+        closeFaceMenu();
+        // One clicked detection; the server strengthens it with the
+        // index's closest matches (design D8).
+        openNameFaceDialog({ sample_face_ids: [face.face_id], strengthen: true });
+      }));
+    }
+    menu.style.left = Math.max(0, Math.min(boxRect.left, overlay.clientWidth - 170)) + "px";
+    menu.style.top = Math.max(0, Math.min(boxRect.top + boxRect.height + 6, overlay.clientHeight - 90)) + "px";
+    overlay.appendChild(menu);
+  }
+
+  function setHighlighter(on) {
+    highlighterOn = on;
+    $("vfaces").classList.toggle("face-toggle-on", on);
+    if (on) refreshFaceOverlay();
+    else { closeFaceMenu(); clearFaceOverlay(); }
   }
 
   // ---------------------------------------------------------------------
@@ -2379,6 +2598,20 @@
   $("vcopy").onclick = () => current && copyPath(current.file);
   $("vreveal").onclick = () => current && reveal(current.file);
   $("vcopytc").onclick = () => current && copyTimecode($("vplayer").currentTime);
+  $("vfaces").onclick = () => setHighlighter(!highlighterOn);
+  $("vplayer").addEventListener("pause", () => refreshFaceOverlay());
+  $("vplayer").addEventListener("play", () => { closeFaceMenu(); clearFaceOverlay(); });
+  $("vplayer").addEventListener("seeked", () => {
+    if ($("vplayer").paused) refreshFaceOverlay();
+  });
+  // The mapping depends on the element box, so a resized window redraws
+  // the boxes from the already-fetched payload.
+  window.addEventListener("resize", () => { if (highlighterFaces) drawFaceOverlay(); });
+  document.addEventListener("click", (e) => {
+    if (!document.querySelector(".face-menu")) return;
+    if (e.target.closest(".face-menu") || e.target.closest(".face-box")) return;
+    closeFaceMenu();
+  });
 
   $("reindex").onclick = async () => {
     if (!confirm("Re-index the footage folder? This scans for new clips and can take a while.")) return;
