@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 from contextlib import asynccontextmanager
@@ -1072,6 +1073,53 @@ def reveal(body: RevealBody) -> dict:
     p = _safe_reveal_path(body.file)
     subprocess.run(["open", "-R", str(p)])
     return {"ok": True}
+
+
+class ShelfBody(BaseModel):
+    file: str
+    x: float
+    y: float
+
+
+_shelf_proc: subprocess.Popen | None = None
+
+
+@app.post("/api/shelf")
+def shelf(body: ShelfBody) -> dict:
+    """Finish a drag-out natively: spawn the hand-off chip (webui/shelf.py)
+    at the screen point where the user released a card drag outside the
+    browser window.
+
+    A web-page drag cannot deliver a real file to another macOS app — Chrome
+    blocks file:// URLs on the drag pasteboard and never fulfils its
+    DownloadURL drag-out promises on current Chrome/macOS, so a drop into
+    CapCut (or even Finder) lands nothing. The chip carries a real file URL
+    on a real drag session, which every app accepts; with event-posting
+    permission it even completes the drop by itself at the release point.
+
+    One chip at a time: a newer drag replaces the previous chip, so stale
+    chips never pile up on screen.
+    """
+    global _shelf_proc
+    p = _safe_media_path(body.file)
+    if _shelf_proc is not None and _shelf_proc.poll() is None:
+        _shelf_proc.terminate()
+    log_path = sidecar.data_dir() / "shelf.log"
+    env = dict(
+        os.environ,
+        SHELF_FILE=str(p),
+        SHELF_X=str(body.x),
+        SHELF_Y=str(body.y),
+        SHELF_LABEL=p.name,
+    )
+    with open(log_path, "ab") as log_f:
+        _shelf_proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).with_name("shelf.py"))],
+            env=env,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+        )
+    return {"ok": True, "pid": _shelf_proc.pid}
 
 
 # --- Collections and favorites ---------------------------------------------

@@ -1440,6 +1440,14 @@
     });
   }
 
+  // True while the current drag was cancelled with Esc: a cancelled drag
+  // still fires dragend at the cursor's last position, which must NOT
+  // summon the native hand-off chip.
+  let dragEscaped = false;
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") dragEscaped = true;
+  });
+
   function wireDragOut(el, res) {
     el.draggable = true;
     el.addEventListener("dragstart", (e) => {
@@ -1447,6 +1455,7 @@
       // compete with the drag, and so the ghost is the clean still image.
       deactivateScrub();
       suppressClick = true;
+      dragEscaped = false;
       const url = location.origin + "/api/file?file=" + encodeURIComponent(res.file);
       const mime = res.filename.toLowerCase().endsWith(".mov") ? "video/quicktime" : "video/mp4";
       // Chrome splits DownloadURL on ':', so a colon in the name would
@@ -1464,9 +1473,27 @@
       const card = el.closest(".card");
       if (card) card.classList.add("dragging");
     });
-    el.addEventListener("dragend", () => {
+    el.addEventListener("dragend", (e) => {
       const card = el.closest(".card");
       if (card) card.classList.remove("dragging");
+      // The browser cannot actually deliver the file: Chrome blocks
+      // file:// URLs on the drag pasteboard and never fulfils its
+      // DownloadURL promise on current Chrome/macOS, so the drop above
+      // landed nothing — into CapCut, Finder, anywhere. When the drag
+      // ends outside this window (and wasn't Esc-cancelled), hand the
+      // release point to the server: a tiny native chip finishes the
+      // drop with a real file URL, automatically when Brolly has
+      // event-posting permission, otherwise with one short manual drag.
+      const outside =
+        e.clientX < 0 || e.clientY < 0 ||
+        e.clientX >= window.innerWidth || e.clientY >= window.innerHeight;
+      if (outside && !dragEscaped) {
+        fetch("/api/shelf", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ file: res.file, x: e.screenX, y: e.screenY }),
+        }).catch(() => {});
+      }
       // Deferred so a click event already queued by a cancelled drag is
       // still swallowed, but the NEXT real click works.
       setTimeout(() => { suppressClick = false; }, 0);
@@ -1545,7 +1572,7 @@
       card.className = "card" + (selectMode ? " selectable" : "") + (isSelected ? " selected" : "");
       card.style.animationDelay = (i * 45) + "ms";
       card.innerHTML =
-        '<div class="thumb" title="Drag to your desktop to copy this clip">' +
+        '<div class="thumb" title="Drag into CapCut or Finder — a small chip finishes the drop">' +
           '<img loading="lazy" alt="' + res.filename + '" src="' + res.thumb + '" />' +
           '<div class="select-check" data-act="select">' +
             '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>' +
@@ -1716,7 +1743,7 @@
   function renderTakesPanel(takes) {
     let h = '<div class="takes-panel">';
     takes.forEach((t, i) => {
-      h += '<div class="take-row" draggable="true" data-take-index="' + i + '" title="Drag to your desktop to copy this clip">' +
+      h += '<div class="take-row" draggable="true" data-take-index="' + i + '" title="Drag into CapCut or Finder — a small chip finishes the drop">' +
         '<img loading="lazy" alt="' + t.filename + '" src="' + t.thumb + '" />' +
         '<span class="take-name">' + t.filename + '</span>' +
         '<span class="take-score">' + t.score.toFixed(2) + '</span>' +

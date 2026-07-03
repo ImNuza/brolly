@@ -2029,6 +2029,98 @@ class TestApiReveal:
 
 
 # ---------------------------------------------------------------------------
+# /api/shelf: spawn the native drag hand-off chip at the point where the
+# user released a card drag outside the browser window (webui/shelf.py).
+# ---------------------------------------------------------------------------
+
+
+class _FakeShelfProc:
+    """Stands in for the spawned shelf subprocess: alive until terminated."""
+
+    def __init__(self):
+        self.pid = 4242
+        self.terminated = False
+
+    def poll(self):
+        return 0 if self.terminated else None
+
+    def terminate(self):
+        self.terminated = True
+
+
+class TestApiShelf:
+    def _capture_popen(self, app_module, monkeypatch, spawned):
+        def fake_popen(cmd, **kwargs):
+            proc = _FakeShelfProc()
+            spawned.append({"cmd": cmd, "env": kwargs.get("env", {}), "proc": proc})
+            return proc
+
+        monkeypatch.setattr(app_module.subprocess, "Popen", fake_popen)
+
+    def test_spawns_shelf_with_file_and_release_point(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+
+        resp = client.post(
+            "/api/shelf", json={"file": str(clip), "x": 812.5, "y": 431.0}
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["ok"] is True
+        assert len(spawned) == 1
+        cmd, env = spawned[0]["cmd"], spawned[0]["env"]
+        assert cmd[-1].endswith("shelf.py")
+        assert env["SHELF_FILE"] == str(clip.resolve())
+        assert env["SHELF_X"] == "812.5"
+        assert env["SHELF_Y"] == "431.0"
+        assert env["SHELF_LABEL"] == "clip.mp4"
+
+    def test_new_shelf_replaces_a_live_previous_one(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """One chip at a time: dragging a second card must terminate the
+        first card's still-running chip, not stack a second chip on it."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+
+        client.post("/api/shelf", json={"file": str(clip), "x": 1.0, "y": 2.0})
+        client.post("/api/shelf", json={"file": str(clip), "x": 3.0, "y": 4.0})
+
+        assert len(spawned) == 2
+        assert spawned[0]["proc"].terminated is True
+        assert spawned[1]["proc"].terminated is False
+
+    def test_path_outside_footage_root_returns_403_and_spawns_nothing(
+        self, app_module, client, monkeypatch
+    ):
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        resp = client.post(
+            "/api/shelf", json={"file": "/etc/passwd", "x": 0.0, "y": 0.0}
+        )
+        assert resp.status_code == 403
+        assert spawned == []
+
+    def test_missing_file_returns_404_and_spawns_nothing(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        missing = footage_root / "gone.mp4"
+        resp = client.post(
+            "/api/shelf", json={"file": str(missing), "x": 0.0, "y": 0.0}
+        )
+        assert resp.status_code == 404
+        assert spawned == []
+
+
+# ---------------------------------------------------------------------------
 # /api/collections: create, list, delete (M4.1)
 # ---------------------------------------------------------------------------
 
