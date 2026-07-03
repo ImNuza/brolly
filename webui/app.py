@@ -9,6 +9,7 @@ authentication by design.
 from __future__ import annotations
 
 import hashlib
+import mimetypes
 import os
 import re
 import shutil
@@ -953,11 +954,22 @@ def thumb(file: str, t: float = 1.0):
     p = _safe_media_path(file)
     out = THUMB_DIR / f"{_cache_key(p, round(t, 2))}.jpg"
     if not out.exists():
-        subprocess.run(
+        # Render to a REQUEST-UNIQUE temp name and publish atomically, only
+        # on ffmpeg success. A shared temp name would let two simultaneous
+        # requests for the same uncached frame truncate each other's
+        # half-written output and cache a corrupt jpeg forever; the
+        # returncode gate keeps a failed or killed encode from publishing a
+        # truncated file as if it succeeded.
+        tmp = out.with_name(f"{out.name}.{os.urandom(4).hex()}.part.jpg")
+        proc = subprocess.run(
             [FFMPEG, "-y", "-ss", str(max(0.0, t)), "-i", str(p),
-             "-frames:v", "1", "-vf", "scale=480:-1", str(out)],
+             "-frames:v", "1", "-vf", "scale=480:-1", str(tmp)],
             capture_output=True,
         )
+        if proc.returncode == 0 and tmp.exists():
+            os.replace(tmp, out)
+        else:
+            tmp.unlink(missing_ok=True)
     if not out.exists():
         raise HTTPException(status_code=500, detail="Thumbnail generation failed")
     return FileResponse(out, media_type="image/jpeg")
@@ -965,19 +977,53 @@ def thumb(file: str, t: float = 1.0):
 
 @app.get("/api/preview")
 def preview(file: str):
-    """Return a cached 480p transcode so 4K clips preview smoothly in-browser."""
+    """Return a cached 480p transcode so 4K clips preview smoothly in-browser.
+
+    Encoded with dense keyframes (-g 15, one every ~0.5s at 30fps) so hover
+    scrubbing seeks land within a frame or two instead of decoding from a
+    keyframe up to ~8s away. The cache token is bumped to preview480v2 so
+    previews made with the old sparse-keyframe args regenerate on next
+    request. ffmpeg writes to a REQUEST-UNIQUE temp name and, only on
+    success, os.replace publishes it atomically: hover-scrub and the viewer
+    can request the same uncached clip near-simultaneously, and neither may
+    ever be served (or cache forever) a half-written or interleaved file.
+    """
     p = _safe_media_path(file)
-    out = PREVIEW_DIR / f"{_cache_key(p, 'preview480')}.mp4"
+    out = PREVIEW_DIR / f"{_cache_key(p, 'preview480v2')}.mp4"
     if not out.exists():
-        subprocess.run(
+        tmp = out.with_name(f"{out.name}.{os.urandom(4).hex()}.part.mp4")
+        proc = subprocess.run(
             [FFMPEG, "-y", "-i", str(p),
              "-vf", "scale=-2:480", "-c:v", "libx264", "-preset", "veryfast",
-             "-crf", "26", "-c:a", "aac", "-movflags", "+faststart", str(out)],
+             "-crf", "26", "-g", "15", "-sc_threshold", "0",
+             "-c:a", "aac", "-movflags", "+faststart", str(tmp)],
             capture_output=True,
         )
+        if proc.returncode == 0 and tmp.exists():
+            os.replace(tmp, out)
+        else:
+            tmp.unlink(missing_ok=True)
     if not out.exists():
         raise HTTPException(status_code=500, detail="Preview generation failed")
     return FileResponse(out, media_type="video/mp4")
+
+
+@app.get("/api/file")
+def original_file(file: str):
+    """Serve the original clip untouched, backing drag-out-of-browser: the
+    UI puts a DownloadURL on each card's dragstart, and Chrome fetches this
+    URL with a plain GET when the thumbnail is dropped on the Desktop or
+    Finder. Same traversal guard as /api/thumb and /api/preview; filename=
+    makes FileResponse emit Content-Disposition so the saved file keeps the
+    clip's real name.
+    """
+    p = _safe_media_path(file)
+    media_type = (
+        {".mp4": "video/mp4", ".mov": "video/quicktime", ".m4v": "video/x-m4v"}.get(p.suffix.lower())
+        or mimetypes.guess_type(p.name)[0]
+        or "application/octet-stream"
+    )
+    return FileResponse(p, media_type=media_type, filename=p.name)
 
 
 class RevealBody(BaseModel):
