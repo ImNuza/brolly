@@ -5,6 +5,7 @@ Qwen3-VL-Embedding repository (Apache 2.0 license).
 Source: https://github.com/QwenLM/Qwen3-VL-Embedding
 """
 
+import itertools
 import os
 import platform
 import sys
@@ -254,10 +255,76 @@ class LocalEmbedder(BaseEmbedder):
             if quantization_config is None:
                 self._model = self._model.to(device)
             self._model.eval()
+            self._patch_rope_index(torch)
             print(f"Model loaded on {device}", file=sys.stderr)
 
         except Exception as e:
             raise LocalModelError(f"Failed to load {self._model_name}: {e}") from e
+
+    def _patch_rope_index(self, torch):
+        """Work around a transformers 5.3.0 bug in Qwen3VLModel.get_rope_index.
+
+        The Qwen3-VL processor interleaves timestamp text between each frame
+        group of a video, so one video appears in the token stream as many
+        separate runs of video tokens.  get_rope_index consumes one
+        video_grid_thw row per *run*, but the processor emits only one row per
+        *video* ([t, h, w]) — so any clip with more than one frame group
+        exhausts the row iterator and raises StopIteration.  (Half-second
+        clips have a single frame group, which is why only those indexed.)
+
+        Fix: when the stream has more video runs than grid rows, expand each
+        [t, h, w] row into t rows of [1, h, w].  Each run then consumes one
+        single-frame row, whose position math is exactly what the loop already
+        computes (h*w tokens per run, position advanced by max(h, w)).  The
+        expansion only rewrites the argument to the position-id computation;
+        the vision tower still receives the original grid.  Guarded so it
+        activates only on a run/row mismatch, and leaves the call untouched
+        (original failure mode) if the expansion would not line up either.
+        """
+        inner = self._model.model
+        orig_get_rope_index = inner.get_rope_index
+
+        def patched_get_rope_index(
+            input_ids=None,
+            mm_token_type_ids=None,
+            image_grid_thw=None,
+            video_grid_thw=None,
+            attention_mask=None,
+            **kwargs,
+        ):
+            if (
+                video_grid_thw is not None
+                and input_ids is not None
+                and mm_token_type_ids is not None
+            ):
+                video_runs = 0
+                for batch_idx in range(mm_token_type_ids.shape[0]):
+                    token_types = mm_token_type_ids[batch_idx]
+                    if attention_mask is not None:
+                        token_types = token_types[attention_mask[batch_idx].bool()]
+                    for token_type, _ in itertools.groupby(token_types.tolist()):
+                        if token_type == 2:  # video tokens
+                            video_runs += 1
+                if video_runs > video_grid_thw.shape[0]:
+                    expanded = []
+                    for t, h, w in video_grid_thw.tolist():
+                        expanded.extend([[1, h, w]] * int(t))
+                    if len(expanded) == video_runs:
+                        video_grid_thw = torch.tensor(
+                            expanded,
+                            dtype=video_grid_thw.dtype,
+                            device=video_grid_thw.device,
+                        )
+            return orig_get_rope_index(
+                input_ids,
+                mm_token_type_ids,
+                image_grid_thw=image_grid_thw,
+                video_grid_thw=video_grid_thw,
+                attention_mask=attention_mask,
+                **kwargs,
+            )
+
+        inner.get_rope_index = patched_get_rope_index
 
     @staticmethod
     def _pooling_last(hidden_state, attention_mask):
