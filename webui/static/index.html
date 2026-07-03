@@ -147,6 +147,28 @@
   .reindex-btn:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
   .reindex-btn:disabled { opacity: 0.5; cursor: default; }
 
+  /* Re-index progress bar */
+  .reindex-bar {
+    margin: 0 0 22px; padding: 16px 18px;
+    background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 14px;
+  }
+  .rb-top { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 10px; }
+  .rb-label { font-size: 14px; color: var(--text); font-weight: 500; }
+  .rb-label b { color: var(--accent); font-weight: 600; }
+  .rb-eta { font-family: var(--mono); font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .rb-track { height: 8px; border-radius: 999px; background: var(--bg-3); overflow: hidden; }
+  .rb-fill {
+    height: 100%; width: 0%; border-radius: 999px;
+    background: linear-gradient(90deg, var(--accent), var(--accent-2));
+    transition: width 0.4s ease;
+  }
+  /* Indeterminate state: a stage has started but its clip count isn't known
+     yet (or the qwen model is still loading), so slide a partial bar instead
+     of implying a false percentage. */
+  .rb-fill.indet { width: 35%; animation: rbIndet 1.2s ease-in-out infinite; transition: none; }
+  @keyframes rbIndet { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+  .rb-sub { margin-top: 8px; font-family: var(--mono); font-size: 11px; color: var(--muted); }
+
   /* Search */
   .search {
     position: relative; margin: 18px 0 8px;
@@ -784,6 +806,15 @@
       <div class="n" id="rn"></div>
     </div>
 
+    <div class="reindex-bar" id="reindexBar" hidden>
+      <div class="rb-top">
+        <span class="rb-label" id="rbLabel">Indexing…</span>
+        <span class="rb-eta" id="rbEta"></span>
+      </div>
+      <div class="rb-track"><div class="rb-fill" id="rbFill"></div></div>
+      <div class="rb-sub" id="rbSub"></div>
+    </div>
+
     <div id="stage">
       <div class="state" id="welcome">
         <div class="big">What are you looking for?</div>
@@ -969,16 +1000,75 @@
     return `${p2(hr)}:${p2(min)}:${p2(sec)}.${p3(ms)}`;
   }
 
+  // Re-index runs four stages back to back, each reporting done/total.
+  // Give each a plain-language name and a step number so the bar reads as
+  // "Step 2 of 4 · Reading clip details" rather than a bare code word.
+  const RX_STAGES = {
+    vectors:  { n: 1, label: "Scene indexing" },
+    metadata: { n: 2, label: "Reading clip details" },
+    ocr:      { n: 3, label: "Reading on-screen text" },
+    speech:   { n: 4, label: "Transcribing speech" },
+  };
+  const RX_TOTAL_STAGES = 4;
+
+  // Throughput tracker for the time-remaining estimate. Reset whenever the
+  // stage changes (each stage runs at a very different speed, so an estimate
+  // must not carry rate across a stage boundary). Client-side timing keeps
+  // the backend simple and survives fine for a single long-running index.
+  let rxTrack = { stage: null, startT: 0, startDone: 0 };
+
+  function fmtEta(sec) {
+    sec = Math.max(0, Math.round(sec));
+    if (sec < 60) return "about " + sec + "s left";
+    const m = Math.floor(sec / 60), s = sec % 60;
+    if (m < 60) return "about " + m + "m " + (s ? s + "s " : "") + "left";
+    const h = Math.floor(m / 60), mm = m % 60;
+    return "about " + h + "h " + mm + "m left";
+  }
+
   async function refreshStatus() {
     try {
       const r = await fetch("/api/status"); const s = await r.json();
       const rx = s.reindex || {};
+      const bar = $("reindexBar");
       if (rx.running) {
-        $("count").innerHTML = "indexing <b>" + rx.done + "/" + rx.total + "</b>...";
         $("reindex").disabled = true;
+        $("count").innerHTML = "indexing…";
+        bar.hidden = false;
+
+        const info = RX_STAGES[rx.stage] || { n: 1, label: "Getting ready" };
+        const total = rx.total || 0, done = rx.done || 0;
+        const fill = $("rbFill");
+
+        const now = Date.now();
+        if (rxTrack.stage !== rx.stage) rxTrack = { stage: rx.stage, startT: now, startDone: done };
+
+        if (total > 0) {
+          const pct = Math.min(100, Math.round((done / total) * 100));
+          fill.classList.remove("indet");
+          fill.style.width = pct + "%";
+          $("rbSub").textContent = done + " of " + total + " clips · " + pct + "%";
+
+          const elapsed = (now - rxTrack.startT) / 1000;      // seconds in this stage
+          const processed = done - rxTrack.startDone;
+          if (processed > 0 && elapsed > 3 && done < total) {
+            const rate = processed / elapsed;                 // clips per second
+            $("rbEta").textContent = fmtEta((total - done) / rate);
+          } else {
+            $("rbEta").textContent = done >= total ? "finishing…" : "estimating…";
+          }
+        } else {
+          // Stage just started, count not known yet (or model still loading).
+          fill.classList.add("indet");
+          $("rbSub").textContent = "getting ready…";
+          $("rbEta").textContent = "";
+        }
+        $("rbLabel").innerHTML = "Step <b>" + info.n + "</b> of " + RX_TOTAL_STAGES + " · " + info.label;
       } else {
-        $("count").innerHTML = "<b>" + s.indexed_clips + "</b> clips indexed";
         $("reindex").disabled = false;
+        $("count").innerHTML = "<b>" + s.indexed_clips + "</b> clips indexed";
+        bar.hidden = true;
+        rxTrack = { stage: null, startT: 0, startDone: 0 };
       }
       return rx.running;
     } catch (e) { $("count").textContent = ""; return false; }
@@ -2013,11 +2103,23 @@
   $("vreveal").onclick = () => current && reveal(current.file);
   $("vcopytc").onclick = () => current && copyTimecode($("vplayer").currentTime);
 
+  // Poll status once a second while an index runs so the progress bar and
+  // time estimate update smoothly, then stop as soon as it finishes.
+  let reindexPoll = null;
+  function startReindexPoll() {
+    if (reindexPoll) return;
+    reindexPoll = setInterval(async () => {
+      const running = await refreshStatus();
+      if (!running) { clearInterval(reindexPoll); reindexPoll = null; }
+    }, 1000);
+  }
+
   $("reindex").onclick = async () => {
     if (!confirm("Re-index the footage folder? This scans for new clips and can take a while.")) return;
+    rxTrack = { stage: null, startT: 0, startDone: 0 };
     await fetch("/api/reindex", { method: "POST" });
     toast("Re-indexing started");
-    const poll = setInterval(async () => { const running = await refreshStatus(); if (!running) clearInterval(poll); }, 2000);
+    startReindexPoll();
   };
 
   $("selectModeBtn").onclick = toggleSelectMode;
@@ -2062,7 +2164,9 @@
   });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeAddPopover(); closeSidebar(); closeEnrollModal(); } });
 
-  refreshStatus();
+  // If an index is already running when the page loads (e.g. it was kicked
+  // off from another tab), show the bar and start polling straight away.
+  refreshStatus().then((running) => { if (running) startReindexPoll(); });
   loadFolders();
   loadFavorites();
   $("q").focus();
