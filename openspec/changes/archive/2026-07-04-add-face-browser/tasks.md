@@ -48,4 +48,4 @@ Same process as add-face-recognition: each milestone is tests-first, ends with a
 - [x] 6.3 Full end-to-end verification on the real library through the live app: browse folder cast list, name, find, rename, merge, promote, highlighter on a real clip, full test suite green
 - [x] 6.4 Independent final review across the whole change; fix findings
 - [x] 6.5 Commit milestone 5
-- [ ] 6.6 Archive the change (sync specs to main) once verified
+- [x] 6.6 Archive the change (sync specs to main) once verified
