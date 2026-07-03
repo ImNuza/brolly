@@ -707,6 +707,45 @@ def list_persons(folder: str | None = None) -> list[dict]:
     ]
 
 
+def get_person_by_name(name: str) -> dict | None:
+    """Return the person named *name* (same dict shape as get_person), or
+    None. Scope-blind by design: names are globally UNIQUE, so enrollment
+    endpoints probing "does this name exist" must see folder-scoped persons
+    that a scope-filtered listing hides, or same-name enrollment would
+    misclassify an existing scoped person as brand new."""
+    con = connect()
+    try:
+        row = con.execute("SELECT id FROM persons WHERE name = ?", (name,)).fetchone()
+    finally:
+        con.close()
+    return get_person(row["id"]) if row is not None else None
+
+
+def all_person_references() -> list[dict]:
+    """Return one {person_id, name, embedding} row per enrolled reference
+    embedding, across every person regardless of scope (matching is
+    scope-blind, design D6). A person with no photo rows contributes their
+    stored mean embedding instead, the same fallback person search uses; a
+    person with neither is omitted (nothing to match against)."""
+    con = connect()
+    try:
+        rows = con.execute(
+            """
+            SELECT p.id AS person_id, p.name, ph.embedding
+            FROM persons p JOIN person_photos ph ON ph.person_id = p.id
+            UNION ALL
+            SELECT p.id, p.name, p.embedding
+            FROM persons p
+            WHERE p.embedding IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM person_photos ph WHERE ph.person_id = p.id)
+            ORDER BY person_id
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
 class PersonNameConflictError(ValueError):
     """Raised by rename_person when the requested name already belongs to a
     DIFFERENT person. Carries the existing holder's id so the API layer can

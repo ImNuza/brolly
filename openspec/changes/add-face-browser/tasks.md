@@ -19,11 +19,11 @@ Same process as add-face-recognition: each milestone is tests-first, ends with a
 
 ## 3. API: faces overview, crops, enroll-from-faces, rename, merge (M2)
 
-- [ ] 3.1 Tests first: `GET /api/faces_overview` (folder scoping, frequency sort, known-person labeling above the match threshold, strictness param mapping, cluster payload carries stable face ids and a best detection); `GET /api/face_crop?face_id` (cached jpeg, 404 unknown id); `POST /api/persons/from_faces` (name + face_ids + scope, references from the faces table, crop from best detection, same-name extends, unknown ids rejected, scope stored); `PATCH /api/persons/{id}` (rename, 409 with both ids on collision, promote-to-global via folder null); `POST /api/persons/{id}/merge` (references move, source gone, 404s, self-merge rejected); `GET /api/search_face` accepting a `face_id` query variant (search by a stored detection without re-embedding); `GET /api/persons` folder-aware listing
-- [ ] 3.2 Implement the endpoints
-- [ ] 3.3 Independent spec-and-quality review of milestone 2; fix findings
-- [ ] 3.4 Verify on the real library: overview for the BRolls folder returns Cordillia Tan labeled on her cluster, crops render as her face, enroll a second real person from their cluster, rename them, merge a deliberately duplicated person, confirm searches behave
-- [ ] 3.5 Commit milestone 2
+- [x] 3.1 Tests first: `GET /api/faces_overview` (folder scoping, frequency sort, known-person labeling above the match threshold, strictness param mapping, cluster payload carries stable face ids and a best detection); `GET /api/face_crop?face_id` (cached jpeg, 404 unknown id); `POST /api/persons/from_faces` (name + face_ids + scope, references from the faces table, crop from best detection, same-name extends, unknown ids rejected, scope stored); `PATCH /api/persons/{id}` (rename, 409 with both ids on collision, promote-to-global via folder null); `POST /api/persons/{id}/merge` (references move, source gone, 404s, self-merge rejected); `GET /api/search_face` accepting a `face_id` query variant (search by a stored detection without re-embedding); `GET /api/persons` folder-aware listing
+- [x] 3.2 Implement the endpoints
+- [x] 3.3 Independent spec-and-quality review of milestone 2; fix findings
+- [x] 3.4 Verify on the real library: overview for the BRolls folder returns Cordillia Tan labeled on her cluster, crops render as her face, enroll a second real person from their cluster, rename them, merge a deliberately duplicated person, confirm searches behave
+- [x] 3.5 Commit milestone 2
 
 ## 4. Faces page UI (M3)
 

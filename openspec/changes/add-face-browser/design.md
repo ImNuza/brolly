@@ -71,7 +71,7 @@ Findings that locked the defaults:
 
 ### D5: Enroll-from-cluster references the cluster's best detections
 
-`POST /api/persons/from_faces` takes `{name, face_ids, scope}`: the server loads those detections' embeddings from the `faces` table, stores each as a person photo-reference (the same `person_photos` rows the photo path writes), computes the normalized mean for the fallback column, and cuts the display crop from the best detection's (file, t, bbox) frame. The client sends the cluster's top `FACE_ENROLL_REFERENCES = 5` detection ids by det_score. Because matching is already max-over-references, a cluster enrollment is multi-angle by construction, typically stronger than photo-upload enrollment. Same-name behavior mirrors the existing endpoint: an existing name means add-to-that-person.
+`POST /api/persons/from_faces` takes `{name, face_ids, scope}`: the server loads those detections' embeddings from the `faces` table, stores each as a person photo-reference (the same `person_photos` rows the photo path writes), computes the normalized mean for the fallback column, and cuts the display crop from the best detection's (file, t, bbox) frame. The client sends the cluster's top `FACE_ENROLL_REFERENCES = 5` detection ids by det_score, and the server enforces the same cap (top 5 by det_score of whatever was sent): the over-merge risk mitigation counts on this bound, so it is not trusted client-side (M2 review). Because matching is already max-over-references, a cluster enrollment is multi-angle by construction, typically stronger than photo-upload enrollment. Same-name behavior mirrors the existing endpoint: an existing name means add-to-that-person.
 
 ### D6: Person scope is one nullable column
 

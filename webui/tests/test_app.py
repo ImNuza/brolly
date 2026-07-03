@@ -130,12 +130,26 @@ def export_root(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def app_module(isolated_data_dir, footage_root, export_root):
+def cache_root(tmp_path, monkeypatch):
+    """Point BROLL_CACHE at a tmp dir, so endpoints that write into the
+    disposable cache (face crops; thumbs and previews if ever exercised)
+    never touch the real ~/.sentrysearch/webui_cache, and no cache entry
+    survives from one test into the next (a face_crop cached by an earlier
+    test must not satisfy a later one). Depended on by app_module (below)
+    for the same reload-time reason as footage_root."""
+    root = tmp_path / "cache_root"
+    monkeypatch.setenv("BROLL_CACHE", str(root))
+    return root
+
+
+@pytest.fixture
+def app_module(isolated_data_dir, footage_root, export_root, cache_root):
     """Reload webui.app after sidecar is reloaded, so app's own `from webui
     import sidecar` binding points at the same reloaded module instance.
-    Also depends on footage_root and export_root so FOOTAGE_ROOT/EXPORT_ROOT
-    (module-level constants computed at import time) always resolve to tmp
-    dirs, never the real BRolls/ folder or the real ~/broll-exports."""
+    Also depends on footage_root, export_root, and cache_root so
+    FOOTAGE_ROOT/EXPORT_ROOT/CACHE_DIR (module-level constants computed at
+    import time) always resolve to tmp dirs, never the real BRolls/ folder,
+    the real ~/broll-exports, or the real webui cache."""
     from webui import app as app_module
 
     importlib.reload(app_module)
@@ -3550,3 +3564,712 @@ class TestApiSearchFacePhoto:
 
         assert len(loose.json()["results"]) == 1
         assert strict.json()["results"] == []
+
+
+# ---------------------------------------------------------------------------
+# Faces overview, face crops, enroll-from-faces, rename, merge, face_id search
+# (face browser)
+# ---------------------------------------------------------------------------
+#
+# The overview clusters stored detections on demand (design D1/D2): clusters
+# are ephemeral, carry stable faces.id values, and nothing persists until a
+# cluster is named. Known persons are labeled, never hidden (D3). Crops are
+# cut on demand into the disposable cache (D9). These tests drive the
+# endpoints with crafted unit-vector embeddings so every cosine is exact.
+
+
+def _seed_face_at(sidecar, file, t, emb, det=0.9, x=0.25, y=0.1, w=0.2, h=0.3):
+    sidecar.add_face(file, t=t, x=x, y=y, w=w, h=h, det_score=det, embedding=emb)
+
+
+def _emb_pair_cos(cosine):
+    """Two embeddings whose mutual cosine is exactly *cosine*."""
+    import math
+    a = _emb_bytes(1.0)
+    b = _emb_bytes(cosine, math.sqrt(1 - cosine * cosine))
+    return a, b
+
+
+class TestApiFacesOverview:
+    def test_clusters_sorted_by_clip_count_with_payload_shape(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        # Person A appears in two files, person B (orthogonal) in one.
+        _seed_face_at(sidecar, "/videos/a1.mp4", 2.0, _emb_bytes(1.0), det=0.95)
+        _seed_face_at(sidecar, "/videos/a2.mp4", 4.0, _emb_bytes(1.0), det=0.9)
+        _seed_face_at(sidecar, "/videos/b.mp4", 0.0, _emb_bytes(0.0, 1.0), det=0.8)
+
+        resp = client.get("/api/faces_overview")
+
+        assert resp.status_code == 200
+        clusters = resp.json()["clusters"]
+        assert len(clusters) == 2
+        first, second = clusters
+        assert first["count"] == 2
+        assert set(first["files"]) == {"/videos/a1.mp4", "/videos/a2.mp4"}
+        assert second["count"] == 1
+        # Payload shape per design D2.
+        assert first["cluster_index"] == 0
+        assert second["cluster_index"] == 1
+        best = first["best"]
+        assert best["file"] == "/videos/a1.mp4"  # det 0.95 seeds the cluster
+        assert best["t"] == 2.0
+        assert best["det_score"] == 0.95
+        assert best["bbox"] == {"x": 0.25, "y": 0.1, "w": 0.2, "h": 0.3}
+        assert isinstance(best["face_id"], int)
+        assert first["person"] is None
+
+    def test_sample_face_ids_are_stable_ids_capped_at_five_by_det_score(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        for i in range(7):
+            _seed_face_at(
+                sidecar, f"/videos/clip{i}.mp4", 0.0, _emb_bytes(1.0), det=0.9 - i * 0.05
+            )
+        all_ids = [f["id"] for f in sidecar.all_faces()]
+
+        resp = client.get("/api/faces_overview")
+
+        cluster = resp.json()["clusters"][0]
+        assert cluster["sample_face_ids"] == all_ids[:5]  # seeded det-descending
+        assert cluster["best"]["face_id"] == all_ids[0]
+
+    def test_folder_param_scopes_detections(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/shoot-a/a.mp4", folder="shoot-a")
+        sidecar.upsert_file("/videos/shoot-b/b.mp4", folder="shoot-b")
+        _seed_face_at(sidecar, "/videos/shoot-a/a.mp4", 0.0, _emb_bytes(1.0))
+        _seed_face_at(sidecar, "/videos/shoot-b/b.mp4", 0.0, _emb_bytes(0.0, 1.0))
+
+        resp = client.get("/api/faces_overview?folder=shoot-a")
+
+        clusters = resp.json()["clusters"]
+        assert len(clusters) == 1
+        assert clusters[0]["files"] == ["/videos/shoot-a/a.mp4"]
+
+    def test_no_folder_covers_whole_library(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/shoot-a/a.mp4", folder="shoot-a")
+        _seed_face_at(sidecar, "/videos/shoot-a/a.mp4", 0.0, _emb_bytes(1.0))
+        _seed_face_at(sidecar, "/videos/no-meta.mp4", 0.0, _emb_bytes(0.0, 1.0))
+
+        resp = client.get("/api/faces_overview")
+
+        assert len(resp.json()["clusters"]) == 2
+
+    def test_known_person_labeled_above_match_threshold(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        person_id = _seed_person(sidecar, "Cordillia Tan", _emb_bytes(1.0))
+        _seed_face_at(sidecar, "/videos/a.mp4", 0.0, _emb_bytes(1.0))
+        _seed_face_at(sidecar, "/videos/b.mp4", 0.0, _emb_bytes(0.0, 1.0))
+
+        resp = client.get("/api/faces_overview")
+
+        clusters = resp.json()["clusters"]
+        labeled = [c for c in clusters if c["person"] is not None]
+        assert len(labeled) == 1
+        assert labeled[0]["person"] == {"id": person_id, "name": "Cordillia Tan"}
+
+    def test_labeling_is_scope_blind(self, app_module, isolated_data_dir, client):
+        """Scope only controls listing, never matching (design D6): a person
+        scoped to another folder still labels a matching cluster here."""
+        sidecar = isolated_data_dir
+        person_id = _seed_person(sidecar, "Scoped Sam", _emb_bytes(1.0))
+        sidecar.set_person_folder(person_id, "somewhere-else")
+        sidecar.upsert_file("/videos/shoot-a/a.mp4", folder="shoot-a")
+        _seed_face_at(sidecar, "/videos/shoot-a/a.mp4", 0.0, _emb_bytes(1.0))
+
+        resp = client.get("/api/faces_overview?folder=shoot-a")
+
+        assert resp.json()["clusters"][0]["person"]["id"] == person_id
+
+    def test_strictness_maps_to_calibrated_thresholds(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        a, b = _emb_pair_cos(0.5)  # between loose (0.48) and normal (0.55)
+        _seed_face_at(sidecar, "/videos/a.mp4", 0.0, a, det=0.9)
+        _seed_face_at(sidecar, "/videos/b.mp4", 0.0, b, det=0.8)
+
+        normal = client.get("/api/faces_overview").json()["clusters"]
+        loose = client.get("/api/faces_overview?strictness=loose").json()["clusters"]
+
+        assert len(normal) == 2
+        assert len(loose) == 1
+
+    def test_strict_splits_what_normal_merges(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        a, b = _emb_pair_cos(0.58)  # between normal (0.55) and strict (0.62)
+        _seed_face_at(sidecar, "/videos/a.mp4", 0.0, a, det=0.9)
+        _seed_face_at(sidecar, "/videos/b.mp4", 0.0, b, det=0.8)
+
+        normal = client.get("/api/faces_overview?strictness=normal").json()["clusters"]
+        strict = client.get("/api/faces_overview?strictness=strict").json()["clusters"]
+
+        assert len(normal) == 1
+        assert len(strict) == 2
+
+    def test_unknown_strictness_rejected(self, app_module, isolated_data_dir, client):
+        resp = client.get("/api/faces_overview?strictness=extreme")
+        assert resp.status_code == 422
+
+    def test_empty_index_returns_empty_clusters(self, app_module, isolated_data_dir, client):
+        resp = client.get("/api/faces_overview")
+        assert resp.status_code == 200
+        assert resp.json()["clusters"] == []
+
+    def test_browsing_persists_nothing(self, app_module, isolated_data_dir, client):
+        """Spec: nothing persisted by browsing; the sidecar gains no rows."""
+        sidecar = isolated_data_dir
+        _seed_face_at(sidecar, "/videos/a.mp4", 0.0, _emb_bytes(1.0))
+
+        client.get("/api/faces_overview")
+
+        assert sidecar.counts()["files"] == 0
+        assert sidecar.face_counts() == {"faces": 1, "persons": 0}
+
+
+class TestApiFaceCrop:
+    def _seed_one_face(self, sidecar, footage_root, emb=None):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video")
+        _seed_face_at(sidecar, str(clip), 2.0, emb or _emb_bytes(1.0))
+        return sidecar.all_faces()[0]["id"]
+
+    def test_unknown_face_id_404(self, app_module, isolated_data_dir, client):
+        resp = client.get("/api/face_crop?face_id=9999")
+        assert resp.status_code == 404
+
+    def test_returns_jpeg_from_the_detections_frame(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        face_id = self._seed_one_face(isolated_data_dir, footage_root)
+        monkeypatch.setattr(app_module, "_face_crop_jpeg_for_row", lambda row: b"jpeg!")
+
+        resp = client.get(f"/api/face_crop?face_id={face_id}")
+
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == "image/jpeg"
+        assert resp.content == b"jpeg!"
+
+    def test_crop_is_cached_after_first_cut(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        face_id = self._seed_one_face(isolated_data_dir, footage_root)
+        calls = {"n": 0}
+
+        def _fake(row):
+            calls["n"] += 1
+            return b"jpeg!"
+
+        monkeypatch.setattr(app_module, "_face_crop_jpeg_for_row", _fake)
+
+        first = client.get(f"/api/face_crop?face_id={face_id}")
+        second = client.get(f"/api/face_crop?face_id={face_id}")
+
+        assert first.content == second.content == b"jpeg!"
+        assert calls["n"] == 1
+
+    def test_detection_file_outside_footage_root_is_rejected(
+        self, app_module, isolated_data_dir, tmp_path, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        outside = tmp_path / "outside.mp4"
+        outside.write_bytes(b"fake")
+        _seed_face_at(sidecar, str(outside), 0.0, _emb_bytes(1.0))
+        face_id = sidecar.all_faces()[0]["id"]
+        monkeypatch.setattr(app_module, "_face_crop_jpeg_for_row", lambda row: b"jpeg!")
+
+        resp = client.get(f"/api/face_crop?face_id={face_id}")
+
+        assert resp.status_code == 403
+
+    def test_failed_cut_is_500_not_crash(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        face_id = self._seed_one_face(isolated_data_dir, footage_root)
+        monkeypatch.setattr(app_module, "_face_crop_jpeg_for_row", lambda row: None)
+
+        resp = client.get(f"/api/face_crop?face_id={face_id}")
+
+        assert resp.status_code == 500
+
+
+class TestApiPersonsFromFaces:
+    def _seed_cluster(self, sidecar, footage_root, n=3):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video")
+        for i in range(n):
+            _seed_face_at(sidecar, str(clip), float(i * 2), _emb_bytes(1.0), det=0.9 - i * 0.1)
+        return [f["id"] for f in sidecar.all_faces()]
+
+    def test_enrolls_person_from_detection_embeddings(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        import numpy as np
+
+        sidecar = isolated_data_dir
+        ids = self._seed_cluster(sidecar, footage_root)
+        monkeypatch.setattr(app_module, "_face_crop_jpeg_for_row", lambda row: b"face-crop")
+
+        resp = client.post(
+            "/api/persons/from_faces",
+            json={"name": "Cordillia Tan", "face_ids": ids},
+        )
+
+        assert resp.status_code == 200
+        person = resp.json()["person"]
+        assert person["name"] == "Cordillia Tan"
+        assert person["photo_count"] == 3
+        assert person["folder"] is None
+        stored = sidecar.get_person(person["id"])
+        mean = np.frombuffer(stored["embedding"], dtype=np.float32)
+        assert mean[0] == pytest.approx(1.0)
+        assert stored["crop"] == b"face-crop"
+
+    def test_crop_cut_from_best_detection(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        ids = self._seed_cluster(sidecar, footage_root)
+        seen = []
+
+        def _fake(row):
+            seen.append(row["id"])
+            return b"face-crop"
+
+        monkeypatch.setattr(app_module, "_face_crop_jpeg_for_row", _fake)
+
+        client.post("/api/persons/from_faces", json={"name": "C", "face_ids": ids})
+
+        assert seen == [ids[0]]  # det 0.9 is the best detection
+
+    def test_scope_stored_when_folder_given(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        ids = self._seed_cluster(sidecar, footage_root)
+        monkeypatch.setattr(app_module, "_face_crop_jpeg_for_row", lambda row: None)
+
+        resp = client.post(
+            "/api/persons/from_faces",
+            json={"name": "Scoped Sam", "face_ids": ids, "folder": "shoot-a"},
+        )
+
+        assert resp.json()["person"]["folder"] == "shoot-a"
+
+    def test_same_name_extends_existing_person(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        person_id = _seed_person(sidecar, "Cordillia Tan", _emb_bytes(0.0, 1.0))
+        ids = self._seed_cluster(sidecar, footage_root)
+        monkeypatch.setattr(app_module, "_face_crop_jpeg_for_row", lambda row: b"new-crop")
+
+        resp = client.post(
+            "/api/persons/from_faces", json={"name": "Cordillia Tan", "face_ids": ids},
+        )
+
+        assert resp.json()["person"]["id"] == person_id
+        stored = sidecar.get_person(person_id)
+        assert stored["photo_count"] == 4  # 1 photo + 3 detections
+        assert stored["crop"] == b"crop"  # existing crop kept
+
+    def test_unknown_face_ids_rejected_and_nothing_created(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        ids = self._seed_cluster(sidecar, footage_root)
+        monkeypatch.setattr(app_module, "_face_crop_jpeg_for_row", lambda row: None)
+
+        resp = client.post(
+            "/api/persons/from_faces",
+            json={"name": "Ghost", "face_ids": ids + [9999]},
+        )
+
+        assert resp.status_code == 400
+        assert sidecar.list_persons() == []
+
+    def test_blank_name_rejected(self, app_module, isolated_data_dir, footage_root, client):
+        resp = client.post("/api/persons/from_faces", json={"name": "  ", "face_ids": [1]})
+        assert resp.status_code == 400
+
+    def test_empty_face_ids_rejected(self, app_module, isolated_data_dir, client):
+        resp = client.post("/api/persons/from_faces", json={"name": "C", "face_ids": []})
+        assert resp.status_code == 400
+
+    def test_enrollment_survives_uncuttable_crop(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        """A missing or unreadable source frame must not block enrollment:
+        the references are already in the index; the person is just
+        faceless in the rail (same tolerance as _person_crop_jpeg)."""
+        sidecar = isolated_data_dir
+        ids = self._seed_cluster(sidecar, footage_root)
+        monkeypatch.setattr(app_module, "_face_crop_jpeg_for_row", lambda row: None)
+
+        resp = client.post(
+            "/api/persons/from_faces", json={"name": "C", "face_ids": ids},
+        )
+
+        assert resp.status_code == 200
+        assert sidecar.get_person(resp.json()["person"]["id"])["crop"] is None
+
+
+class TestApiPersonPatch:
+    def test_rename_updates_person(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        person_id = _seed_person(sidecar, "Cordi")
+
+        resp = client.patch(f"/api/persons/{person_id}", json={"name": "Cordillia Tan"})
+
+        assert resp.status_code == 200
+        assert resp.json()["person"]["name"] == "Cordillia Tan"
+        stored = sidecar.get_person(person_id)
+        assert stored["name"] == "Cordillia Tan"
+        assert stored["crop"] == b"crop"
+        assert stored["photo_count"] == 1
+
+    def test_rename_collision_409_with_both_ids(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        cordi_id = _seed_person(sidecar, "Cordi")
+        alex_id = _seed_person(sidecar, "Alex")
+
+        resp = client.patch(f"/api/persons/{alex_id}", json={"name": "Cordi"})
+
+        assert resp.status_code == 409
+        detail = resp.json()["detail"]
+        assert detail["person_id"] == alex_id
+        assert detail["existing_id"] == cordi_id
+        assert detail["name"] == "Cordi"
+        assert sidecar.get_person(alex_id)["name"] == "Alex"
+
+    def test_rename_to_own_name_is_noop_success(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        person_id = _seed_person(sidecar, "Cordi")
+        resp = client.patch(f"/api/persons/{person_id}", json={"name": "Cordi"})
+        assert resp.status_code == 200
+
+    def test_blank_name_rejected(self, app_module, isolated_data_dir, client):
+        person_id = _seed_person(isolated_data_dir, "Cordi")
+        resp = client.patch(f"/api/persons/{person_id}", json={"name": "   "})
+        assert resp.status_code == 400
+
+    def test_unknown_person_404(self, app_module, isolated_data_dir, client):
+        resp = client.patch("/api/persons/9999", json={"name": "Nobody"})
+        assert resp.status_code == 404
+
+    def test_promote_to_global_via_folder_null(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        person_id = sidecar.create_person("Scoped Sam", folder="shoot-a")
+
+        resp = client.patch(f"/api/persons/{person_id}", json={"folder": None})
+
+        assert resp.status_code == 200
+        assert resp.json()["person"]["folder"] is None
+        assert sidecar.get_person(person_id)["folder"] is None
+
+    def test_set_folder_value(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        person_id = _seed_person(sidecar, "Cordi")
+        resp = client.patch(f"/api/persons/{person_id}", json={"folder": "shoot-a"})
+        assert resp.json()["person"]["folder"] == "shoot-a"
+
+    def test_patch_with_no_fields_rejected(self, app_module, isolated_data_dir, client):
+        person_id = _seed_person(isolated_data_dir, "Cordi")
+        resp = client.patch(f"/api/persons/{person_id}", json={})
+        assert resp.status_code == 400
+
+    def test_rename_and_promote_together(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        person_id = sidecar.create_person("Scoped Sam", folder="shoot-a")
+        resp = client.patch(
+            f"/api/persons/{person_id}", json={"name": "Global Sam", "folder": None}
+        )
+        stored = sidecar.get_person(person_id)
+        assert stored["name"] == "Global Sam"
+        assert stored["folder"] is None
+
+
+class TestApiPersonMerge:
+    def _two_enrolled(self, sidecar):
+        target = _seed_person(sidecar, "Cordillia Tan", _emb_bytes(1.0))
+        source = _seed_person(sidecar, "Cordi Duplicate", _emb_bytes(0.0, 1.0))
+        return target, source
+
+    def test_merge_moves_references_and_deletes_source(
+        self, app_module, isolated_data_dir, client
+    ):
+        import numpy as np
+
+        sidecar = isolated_data_dir
+        target, source = self._two_enrolled(sidecar)
+
+        resp = client.post(f"/api/persons/{source}/merge", json={"into_id": target})
+
+        assert resp.status_code == 200
+        assert resp.json()["person"]["id"] == target
+        assert resp.json()["person"]["photo_count"] == 2
+        assert sidecar.get_person(source) is None
+        # Mean recomputed over the union of references.
+        mean = np.frombuffer(sidecar.get_person(target)["embedding"], dtype=np.float32)
+        assert mean[0] == pytest.approx(mean[1])
+        assert mean[0] > 0
+
+    def test_search_matches_union_after_merge(self, app_module, isolated_data_dir, client):
+        """Spec: searching the merged person returns the union of what
+        either matched before (max-over-references matching)."""
+        sidecar = isolated_data_dir
+        target, source = self._two_enrolled(sidecar)
+        _seed_face(sidecar, "/videos/target-clip.mp4", 0.0, _emb_bytes(1.0))
+        _seed_face(sidecar, "/videos/source-clip.mp4", 0.0, _emb_bytes(0.0, 1.0))
+
+        client.post(f"/api/persons/{source}/merge", json={"into_id": target})
+        resp = client.get(f"/api/search_face?person_id={target}")
+
+        files = {r["file"] for r in resp.json()["results"]}
+        assert files == {"/videos/target-clip.mp4", "/videos/source-clip.mp4"}
+
+    def test_target_keeps_crop(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        target, source = self._two_enrolled(sidecar)
+        client.post(f"/api/persons/{source}/merge", json={"into_id": target})
+        assert sidecar.get_person(target)["crop"] == b"crop"
+
+    def test_cropless_target_backfilled(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        target = sidecar.create_person("Cordillia Tan")
+        sidecar.add_person_photo(target, _emb_bytes(1.0))
+        sidecar.set_person_reference(target, embedding=_emb_bytes(1.0), crop=None)
+        source = _seed_person(sidecar, "Cordi Duplicate", _emb_bytes(0.0, 1.0))
+
+        client.post(f"/api/persons/{source}/merge", json={"into_id": target})
+
+        assert sidecar.get_person(target)["crop"] == b"crop"
+
+    def test_unknown_source_404(self, app_module, isolated_data_dir, client):
+        target = _seed_person(isolated_data_dir, "Cordillia Tan")
+        resp = client.post("/api/persons/9999/merge", json={"into_id": target})
+        assert resp.status_code == 404
+
+    def test_unknown_target_404(self, app_module, isolated_data_dir, client):
+        source = _seed_person(isolated_data_dir, "Cordi Duplicate")
+        resp = client.post(f"/api/persons/{source}/merge", json={"into_id": 9999})
+        assert resp.status_code == 404
+
+    def test_self_merge_rejected(self, app_module, isolated_data_dir, client):
+        person = _seed_person(isolated_data_dir, "Cordillia Tan")
+        resp = client.post(f"/api/persons/{person}/merge", json={"into_id": person})
+        assert resp.status_code == 400
+
+    def test_faces_table_untouched(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        _seed_face(sidecar, "/videos/a.mp4", 0.0, _emb_bytes(1.0))
+        target, source = self._two_enrolled(sidecar)
+        client.post(f"/api/persons/{source}/merge", json={"into_id": target})
+        assert len(sidecar.all_faces()) == 1
+
+
+class TestApiSearchFaceByFaceId:
+    def test_finds_clips_matching_the_stored_detection(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        _seed_face(sidecar, "/videos/query.mp4", 2.0, _emb_bytes(1.0))
+        _seed_face(sidecar, "/videos/same-person.mp4", 4.0, _emb_bytes(0.9, 0.435889894))
+        _seed_face(sidecar, "/videos/other.mp4", 0.0, _emb_bytes(0.0, 1.0))
+        query_id = sidecar.all_faces()[0]["id"]
+
+        resp = client.get(f"/api/search_face?face_id={query_id}")
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["source"] == "face"
+        files = [r["file"] for r in body["results"]]
+        assert files == ["/videos/query.mp4", "/videos/same-person.mp4"]
+
+    def test_no_reembedding_happens(self, app_module, isolated_data_dir, client, monkeypatch):
+        """Search by face_id reads the stored embedding; the photo/analyzer
+        path must never be touched."""
+        sidecar = isolated_data_dir
+
+        def _boom(*args, **kwargs):
+            raise AssertionError("analyzer must not be loaded for face_id search")
+
+        monkeypatch.setattr(app_module, "_face_analyzer", _boom)
+        monkeypatch.setattr(app_module, "_embed_photo_faces", _boom)
+        _seed_face(sidecar, "/videos/query.mp4", 2.0, _emb_bytes(1.0))
+        query_id = sidecar.all_faces()[0]["id"]
+
+        resp = client.get(f"/api/search_face?face_id={query_id}")
+
+        assert resp.status_code == 200
+
+    def test_unknown_face_id_404(self, app_module, isolated_data_dir, client):
+        resp = client.get("/api/search_face?face_id=9999")
+        assert resp.status_code == 404
+
+    def test_neither_param_422(self, app_module, isolated_data_dir, client):
+        resp = client.get("/api/search_face")
+        assert resp.status_code == 422
+
+    def test_both_params_422(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        person_id = _seed_person(sidecar)
+        _seed_face(sidecar, "/videos/a.mp4", 0.0, _emb_bytes(1.0))
+        face_id = sidecar.all_faces()[0]["id"]
+        resp = client.get(f"/api/search_face?person_id={person_id}&face_id={face_id}")
+        assert resp.status_code == 422
+
+    def test_folder_filter_applies(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/shoot-a/a.mp4", folder="shoot-a")
+        sidecar.upsert_file("/videos/shoot-b/b.mp4", folder="shoot-b")
+        _seed_face(sidecar, "/videos/shoot-a/a.mp4", 0.0, _emb_bytes(1.0))
+        _seed_face(sidecar, "/videos/shoot-b/b.mp4", 0.0, _emb_bytes(1.0))
+        query_id = sidecar.all_faces()[0]["id"]
+
+        resp = client.get(f"/api/search_face?face_id={query_id}&folder=shoot-a")
+
+        files = [r["file"] for r in resp.json()["results"]]
+        assert files == ["/videos/shoot-a/a.mp4"]
+
+
+class TestApiPersonsListFolderAware:
+    def test_folder_param_lists_global_plus_scoped(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        sidecar.create_person("Global Greta")
+        sidecar.create_person("Scoped Sam", folder="shoot-a")
+        sidecar.create_person("Other Olly", folder="shoot-b")
+
+        resp = client.get("/api/persons?folder=shoot-a")
+
+        names = {p["name"] for p in resp.json()["persons"]}
+        assert names == {"Global Greta", "Scoped Sam"}
+
+    def test_no_folder_lists_global_only(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        sidecar.create_person("Global Greta")
+        sidecar.create_person("Scoped Sam", folder="shoot-a")
+
+        resp = client.get("/api/persons")
+
+        names = [p["name"] for p in resp.json()["persons"]]
+        assert names == ["Global Greta"]
+
+    def test_rows_carry_folder(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        sidecar.create_person("Scoped Sam", folder="shoot-a")
+        resp = client.get("/api/persons?folder=shoot-a")
+        assert resp.json()["persons"][0]["folder"] == "shoot-a"
+
+
+class TestApiPersonsEnrollScopedNameRegression:
+    """Photo enrollment probes existing names; that probe must be
+    scope-blind now that /api/persons listing is folder-filtered. A name
+    held by a folder-scoped person means add-to-that-person: their crop is
+    kept, and a failed enrollment must never delete them."""
+
+    def test_photo_enroll_extends_folder_scoped_person(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        person_id = sidecar.create_person("Scoped Sam", folder="shoot-a")
+        sidecar.add_person_photo(person_id, _emb_bytes(1.0))
+        sidecar.set_person_reference(person_id, embedding=_emb_bytes(1.0), crop=b"old-crop")
+        _install_fake_face_engine(app_module, monkeypatch, {0: [_ref_face(axis=1)]})
+
+        resp = client.post(
+            "/api/persons", data={"name": "Scoped Sam"}, files=[_png_upload()],
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["person"]["id"] == person_id
+        stored = sidecar.get_person(person_id)
+        assert stored["photo_count"] == 2
+        assert stored["crop"] == b"old-crop"  # existing crop kept
+        assert stored["folder"] == "shoot-a"  # scope untouched
+
+    def test_failed_enroll_never_deletes_existing_scoped_person(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        person_id = sidecar.create_person("Scoped Sam", folder="shoot-a")
+        sidecar.add_person_photo(person_id, _emb_bytes(1.0))
+        _install_fake_face_engine(app_module, monkeypatch, {})  # no usable face
+
+        resp = client.post(
+            "/api/persons", data={"name": "Scoped Sam"}, files=[_png_upload()],
+        )
+
+        assert resp.status_code == 400
+        assert sidecar.get_person(person_id) is not None
+
+
+class TestM2ReviewFindings:
+    """Behaviors pinned by the M2 review: the crop seam never raises (a
+    wiped cache dir must degrade to a faceless enrollment, not roll back a
+    valid one), the reference cap is enforced server-side, and a cluster
+    below the match threshold stays unlabeled."""
+
+    def test_face_crop_seam_never_raises_when_cache_dir_missing(
+        self, app_module, isolated_data_dir, footage_root
+    ):
+        sidecar = isolated_data_dir
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"not really a video")
+        _seed_face_at(sidecar, str(clip), 2.0, _emb_bytes(1.0))
+        row = sidecar.all_faces()[0]
+        assert not app_module.FACE_CROP_DIR.exists()
+        # Must swallow every failure (here: ffmpeg cannot decode the fake
+        # clip) and recreate the missing cache dir rather than raising.
+        assert app_module._face_crop_jpeg_for_row(row) is None
+
+    def test_from_faces_caps_references_at_top_five_by_det_score(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        import numpy as np
+
+        sidecar = isolated_data_dir
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video")
+        # Seven detections; the two sharpest carry a distinct axis so the
+        # stored references are provably the det_score top five.
+        for i in range(7):
+            axis = 1 if i < 2 else 0
+            emb = np.zeros(512, dtype=np.float32)
+            emb[axis] = 1.0
+            _seed_face_at(sidecar, str(clip), float(i * 2), emb.tobytes(), det=0.95 - i * 0.05)
+        ids = [f["id"] for f in sidecar.all_faces()]
+        monkeypatch.setattr(app_module, "_face_crop_jpeg_for_row", lambda row: None)
+
+        resp = client.post("/api/persons/from_faces", json={"name": "C", "face_ids": ids})
+
+        assert resp.status_code == 200
+        assert resp.json()["person"]["photo_count"] == 5
+        assert resp.json()["references_added"] == 5
+        stored = sidecar.person_photo_embeddings(resp.json()["person"]["id"])
+        on_axis_1 = sum(
+            1 for raw in stored if np.frombuffer(raw, dtype=np.float32)[1] == 1.0
+        )
+        assert on_axis_1 == 2  # the sharpest two made the cut
+
+    def test_cluster_below_match_threshold_stays_unlabeled(
+        self, app_module, isolated_data_dir, client
+    ):
+        import math
+
+        sidecar = isolated_data_dir
+        _seed_person(sidecar, "Cordillia Tan", _emb_bytes(1.0))
+        # Cosine 0.3 to the reference: below FACE_MATCH_THRESHOLD (0.4).
+        _seed_face_at(sidecar, "/videos/a.mp4", 0.0, _emb_bytes(0.3, math.sqrt(1 - 0.09)))
+
+        resp = client.get("/api/faces_overview")
+
+        assert resp.json()["clusters"][0]["person"] is None

@@ -1524,3 +1524,67 @@ class TestMergePersonsContractDetails:
         ids = [face_id] + [9000 + i for i in range(sidecar._IN_CLAUSE_CHUNK)] + [face_id]
         rows = sidecar.faces_by_ids(ids)
         assert [r["id"] for r in rows] == [face_id]
+
+
+class TestGetPersonByName:
+    """The scope-blind existence probe enrollment endpoints need: names are
+    globally UNIQUE, so probing by name must see folder-scoped persons that
+    a scope-filtered listing hides (else same-name enrollment would
+    misclassify an existing scoped person as brand new)."""
+
+    def test_finds_person_regardless_of_scope(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        person_id = sidecar.create_person("Scoped Sam", folder="shoot-a")
+        sidecar.set_person_reference(person_id, embedding=b"mean", crop=b"crop")
+        found = sidecar.get_person_by_name("Scoped Sam")
+        assert found is not None
+        assert found["id"] == person_id
+        assert found["folder"] == "shoot-a"
+        assert found["crop"] == b"crop"
+
+    def test_unknown_name_returns_none(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        assert sidecar.get_person_by_name("Nobody") is None
+
+
+class TestAllPersonReferences:
+    """Cluster labeling matches against every enrolled person regardless of
+    scope (matching is scope-blind, design D6), one row per reference
+    embedding, falling back to the stored mean for a person with no photo
+    rows, exactly like person search does."""
+
+    def test_one_row_per_photo_reference(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        person_id = sidecar.create_person("Cordillia Tan")
+        sidecar.add_person_photo(person_id, b"ref-1")
+        sidecar.add_person_photo(person_id, b"ref-2")
+        rows = sidecar.all_person_references()
+        assert len(rows) == 2
+        assert {r["embedding"] for r in rows} == {b"ref-1", b"ref-2"}
+        assert all(r["person_id"] == person_id for r in rows)
+        assert all(r["name"] == "Cordillia Tan" for r in rows)
+
+    def test_includes_scoped_persons(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        person_id = sidecar.create_person("Scoped Sam", folder="shoot-a")
+        sidecar.add_person_photo(person_id, b"ref-1")
+        assert len(sidecar.all_person_references()) == 1
+
+    def test_photoless_person_falls_back_to_stored_mean(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        person_id = sidecar.create_person("Mean Only")
+        sidecar.set_person_reference(person_id, embedding=b"stored-mean")
+        rows = sidecar.all_person_references()
+        assert len(rows) == 1
+        assert rows[0]["embedding"] == b"stored-mean"
+
+    def test_person_with_neither_is_omitted(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.create_person("Empty Shell")
+        assert sidecar.all_person_references() == []

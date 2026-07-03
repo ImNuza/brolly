@@ -30,6 +30,7 @@ from sentrysearch.local_embedder import LocalEmbedder
 from sentrysearch.store import SentryStore
 
 from webui import indexer_extra, sidecar
+from webui.faces import CLUSTER_THRESHOLDS, cluster_faces
 
 
 # --- Configuration -------------------------------------------------------
@@ -50,6 +51,10 @@ CACHE_DIR = Path(
 )
 THUMB_DIR = CACHE_DIR / "thumbs"
 PREVIEW_DIR = CACHE_DIR / "previews"
+# On-demand face-crop chips for the faces page (design D9): disposable like
+# thumbs and previews, keyed by the stable faces.id, so wiping the cache
+# only costs re-extraction and nothing per-detection ever persists.
+FACE_CROP_DIR = CACHE_DIR / "face_crops"
 WEB_DIR = Path(__file__).parent / "static"
 FONTS_DIR = WEB_DIR / "fonts"
 
@@ -90,6 +95,12 @@ FACE_MATCH_THRESHOLD = 0.4
 # 2.0s sampling interval, so an unbroken on-screen stretch is one clickable
 # range while separate visits stay separate.
 FACE_SPAN_MERGE_GAP_SEC = 3.0
+
+# How many of a cluster's detections become reference embeddings when the
+# user names it (design D5): the top few by det_score make enrollment
+# multi-angle by construction while bounding contamination from an
+# over-merged cluster to a handful of references.
+FACE_ENROLL_REFERENCES = 5
 
 
 def _ffmpeg_bin() -> str:
@@ -144,6 +155,7 @@ state = _State()
 async def lifespan(app: FastAPI):
     THUMB_DIR.mkdir(parents=True, exist_ok=True)
     PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    FACE_CROP_DIR.mkdir(parents=True, exist_ok=True)
     # Durable data dir for the sidecar DB, kept separate from the disposable
     # thumb/preview cache above so clearing the cache never loses it.
     sidecar.data_dir().mkdir(parents=True, exist_ok=True)
@@ -873,7 +885,8 @@ def _face_search_results(
 
 @app.get("/api/search_face")
 def search_face(
-    person_id: int,
+    person_id: int | None = None,
+    face_id: int | None = None,
     n: int = 24,
     min_sim: float = FACE_MATCH_THRESHOLD,
     folder: str | None = None,
@@ -883,32 +896,48 @@ def search_face(
     before: str | None = None,
     min_res: int | None = None,
 ) -> dict:
-    """Find the clips an enrolled person appears in, each pointing at the
-    moments they are on screen. Same response envelope as /api/search_text
-    ({query, source, results}) with source "face", so the frontend renders
-    face results through the existing card path.
+    """Find the clips a face appears in, each pointing at the moments they
+    are on screen: either an enrolled person (person_id) or a single stored
+    detection (face_id, the faces page's and highlighter's find-clips
+    action, which reuses the stored embedding so nothing is re-detected or
+    re-embedded). Same response envelope as /api/search_text ({query,
+    source, results}) with source "face", so the frontend renders face
+    results through the existing card path.
     """
-    person = sidecar.get_person(person_id)
-    if person is None:
-        raise HTTPException(status_code=404, detail="Person not found")
+    if (person_id is None) == (face_id is None):
+        raise HTTPException(
+            status_code=422, detail="Provide exactly one of person_id or face_id"
+        )
 
-    # Match against every reference photo (max wins; see design D5). The
-    # stored mean is only a fallback for a person row that somehow has no
-    # per-photo embeddings.
-    references = [
-        np.frombuffer(raw, dtype=np.float32)
-        for raw in sidecar.person_photo_embeddings(person_id)
-    ]
-    if not references and person["embedding"]:
-        references = [np.frombuffer(person["embedding"], dtype=np.float32)]
-    if not references:
-        raise HTTPException(status_code=404, detail="Person has no reference embedding")
+    if face_id is not None:
+        rows = sidecar.faces_by_ids([face_id])
+        if not rows:
+            raise HTTPException(status_code=404, detail="Face not found")
+        references = [np.frombuffer(rows[0]["embedding"], dtype=np.float32)]
+        query_label = f"face {face_id}"
+    else:
+        person = sidecar.get_person(person_id)
+        if person is None:
+            raise HTTPException(status_code=404, detail="Person not found")
+
+        # Match against every reference photo (max wins; see design D5). The
+        # stored mean is only a fallback for a person row that somehow has no
+        # per-photo embeddings.
+        references = [
+            np.frombuffer(raw, dtype=np.float32)
+            for raw in sidecar.person_photo_embeddings(person_id)
+        ]
+        if not references and person["embedding"]:
+            references = [np.frombuffer(person["embedding"], dtype=np.float32)]
+        if not references:
+            raise HTTPException(status_code=404, detail="Person has no reference embedding")
+        query_label = person["name"]
 
     results = _face_search_results(
         references, n=n, min_sim=min_sim, folder=folder, min_dur=min_dur,
         max_dur=max_dur, after=after, before=before, min_res=min_res,
     )
-    return {"query": person["name"], "source": "face", "results": results}
+    return {"query": query_label, "source": "face", "results": results}
 
 
 @app.post("/api/search_face_photo")
@@ -1276,13 +1305,14 @@ def _recompute_person_reference(person_id: int, crop: bytes | None) -> None:
 
 
 def _person_payload(person_id: int) -> dict:
-    """The JSON-safe person shape ({id, name, created_at, photo_count}),
-    blobs excluded; the crop is served by its own route."""
+    """The JSON-safe person shape ({id, name, created_at, folder,
+    photo_count}), blobs excluded; the crop is served by its own route."""
     person = sidecar.get_person(person_id)
     return {
         "id": person["id"],
         "name": person["name"],
         "created_at": person["created_at"],
+        "folder": person["folder"],
         "photo_count": person["photo_count"],
     }
 
@@ -1325,8 +1355,13 @@ def _enroll_photos_into(person_id: int, photos, *, keep_existing_crop: bool) -> 
 
 
 @app.get("/api/persons")
-def list_persons() -> dict:
-    return {"persons": sidecar.list_persons()}
+def list_persons(folder: str | None = None) -> dict:
+    """List the persons visible under the active *folder* scope: every
+    global person, plus those scoped to that folder (or nested beneath it).
+    No folder means global persons only; a folder-scoped person is listed
+    when their folder is active and not elsewhere (design D6)."""
+    folder = (folder or "").strip() or None
+    return {"persons": sidecar.list_persons(folder=folder)}
 
 
 @app.post("/api/persons")
@@ -1345,12 +1380,13 @@ def create_person(name: str = Form(...), files: list[UploadFile] = File(...)) ->
     if not name:
         raise HTTPException(status_code=400, detail="Person name is required")
     photos = _read_uploads(files)
-    existing = next((p for p in sidecar.list_persons() if p["name"] == name), None)
+    # Scope-blind existence probe: names are globally UNIQUE, and the
+    # listing is folder-filtered now, so probing via list_persons() would
+    # misclassify an existing folder-scoped person as brand new (and then
+    # wrongly overwrite their crop, or delete them on a failed enrollment).
+    existing = sidecar.get_person_by_name(name)
     person_id = sidecar.create_person(name)
-    had_crop = (
-        existing is not None
-        and (sidecar.get_person(person_id) or {}).get("crop") is not None
-    )
+    had_crop = existing is not None and existing["crop"] is not None
     try:
         return _enroll_photos_into(person_id, photos, keep_existing_crop=had_crop)
     except BaseException:
@@ -1396,6 +1432,280 @@ def person_crop(person_id: int) -> Response:
     if person is None or not person["crop"]:
         raise HTTPException(status_code=404, detail="No face image stored for this person")
     return Response(content=person["crop"], media_type="image/jpeg")
+
+
+class PersonPatchBody(BaseModel):
+    name: str | None = None
+    folder: str | None = None
+
+
+@app.patch("/api/persons/{person_id}")
+def update_person(person_id: int, body: PersonPatchBody) -> dict:
+    """Rename a person and/or change their scope (folder null promotes to
+    global). Renaming onto a name a DIFFERENT person holds is a 409 whose
+    detail carries both ids, so the UI can offer merging as the follow-up
+    instead of ever silently fusing two people (design D7).
+
+    Absent fields are left untouched (model_fields_set distinguishes "not
+    sent" from an explicit null, which for folder means promote-to-global).
+    """
+    if sidecar.get_person(person_id) is None:
+        raise HTTPException(status_code=404, detail="Person not found")
+    fields = body.model_fields_set
+    if not fields:
+        raise HTTPException(
+            status_code=400, detail="Nothing to update: provide name and/or folder"
+        )
+    if "name" in fields:
+        name = (body.name or "").strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="Person name is required")
+        try:
+            sidecar.rename_person(person_id, name)
+        except sidecar.PersonNameConflictError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "name_conflict",
+                    "person_id": person_id,
+                    "existing_id": exc.existing_id,
+                    "name": name,
+                },
+            )
+    if "folder" in fields:
+        folder = (body.folder or "").strip() or None
+        sidecar.set_person_folder(person_id, folder)
+    return {"person": _person_payload(person_id)}
+
+
+class PersonMergeBody(BaseModel):
+    into_id: int
+
+
+@app.post("/api/persons/{person_id}/merge")
+def merge_person(person_id: int, body: PersonMergeBody) -> dict:
+    """Merge person {person_id} into into_id: references move, matching
+    strength combines (the target's mean is recomputed over the union), the
+    target keeps its name and crop (backfilled from the source only if the
+    target has none), and the source ceases to exist. The footage face
+    index is never touched (design D7).
+    """
+    if person_id == body.into_id:
+        raise HTTPException(status_code=400, detail="Cannot merge a person into themselves")
+    if sidecar.get_person(person_id) is None or sidecar.get_person(body.into_id) is None:
+        raise HTTPException(status_code=404, detail="Person not found")
+    sidecar.merge_persons(person_id, into_id=body.into_id)
+    # Recompute the combined mean at this layer (embeddings are opaque in
+    # the sidecar). Skipped when neither person had photo references: there
+    # is nothing to average, and the target's stored mean stays valid.
+    if sidecar.person_photo_embeddings(body.into_id):
+        _recompute_person_reference(body.into_id, crop=None)
+    return {"person": _person_payload(body.into_id)}
+
+
+# --- Face browser (faces overview, crops, enroll-from-faces) -----------------
+#
+# The cast-list surface over the unlabeled faces index: detections cluster
+# on demand (webui.faces.cluster_faces, design D1) and the clusters exist
+# only in the response (D2). Everything a client does with a cluster
+# references stable faces.id values, so re-clustering never breaks an
+# action. Crops are cut on demand into the disposable cache (D9); nothing
+# persists until the user names a cluster, which enrolls the person from
+# the cluster's own best detections (D5).
+
+
+def _face_crop_jpeg_for_row(row: dict) -> bytes | None:
+    """Cut the standard padded portrait JPEG for one stored detection: seek
+    the frame at (file, t), map the fractional bbox to pixels, and reuse the
+    person-chip crop (same padding and chip height as enrollment crops).
+
+    Returns None on ANY failure, never raises: a missing or moved source
+    file, or a wiped cache dir (recreated here on demand, since the cache
+    is disposable by design), should degrade to "no image", not break the
+    caller (enrollment proceeds faceless, the crop route 500s). Everything
+    including the temp-file setup sits inside the try for that reason. This
+    thin wrapper is also the seam tests monkeypatch, mirroring
+    _embed_photo_faces.
+    """
+    import cv2
+
+    frame_path = None
+    try:
+        FACE_CROP_DIR.mkdir(parents=True, exist_ok=True)
+        fd, frame_path_str = tempfile.mkstemp(suffix=".jpg", dir=str(FACE_CROP_DIR))
+        os.close(fd)
+        frame_path = Path(frame_path_str)
+        if not indexer_extra._extract_frame_at(
+            Path(row["file"]), frame_path, float(row["t"]),
+            width=indexer_extra._FACE_FRAME_WIDTH,
+        ):
+            return None
+        img = cv2.imread(str(frame_path))
+        if img is None:
+            return None
+        height, width = img.shape[:2]
+        x1 = float(row["x"]) * width
+        y1 = float(row["y"]) * height
+        bbox = (x1, y1, x1 + float(row["w"]) * width, y1 + float(row["h"]) * height)
+        return _person_crop_jpeg(img, bbox)
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        if frame_path is not None:
+            frame_path.unlink(missing_ok=True)
+
+
+@app.get("/api/faces_overview")
+def faces_overview(folder: str | None = None, strictness: str = "normal") -> dict:
+    """Browse the indexed faces as frequency-sorted clusters, scoped to a
+    folder (or the whole library without one). Clusters are computed per
+    request and never persisted; each carries its stable detection ids, its
+    best detection (the det_score seed, whose crop represents the cluster),
+    and the enrolled person it matches above FACE_MATCH_THRESHOLD, labeled
+    rather than hidden so recognition coverage stays visible (design D3).
+    """
+    if strictness not in CLUSTER_THRESHOLDS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"strictness must be one of {sorted(CLUSTER_THRESHOLDS)}",
+        )
+    folder = (folder or "").strip() or None
+    if folder is None:
+        rows = sidecar.all_faces()
+    else:
+        rows = sidecar.faces_for_files(sidecar.files_in_folder(folder))
+
+    clusters = cluster_faces(rows, threshold=CLUSTER_THRESHOLDS[strictness])
+
+    references = sidecar.all_person_references()
+    ref_matrix = None
+    if references:
+        ref_matrix = np.stack(
+            [np.frombuffer(r["embedding"], dtype=np.float32) for r in references]
+        )
+
+    payload = []
+    for cluster in clusters:
+        members = [rows[i] for i in cluster["indexes"]]
+        files = sorted({m["file"] for m in members})
+        # Join order within a cluster is det_score-descending (the walk
+        # order), so the first member is the seed and best detection.
+        best = members[0]
+        person = None
+        if ref_matrix is not None:
+            sims = ref_matrix @ cluster["centroid"]
+            top = int(np.argmax(sims))
+            if float(sims[top]) >= FACE_MATCH_THRESHOLD:
+                person = {
+                    "id": references[top]["person_id"],
+                    "name": references[top]["name"],
+                }
+        payload.append(
+            {
+                "count": len(files),
+                "detections": len(members),
+                "files": files,
+                "best": {
+                    "face_id": best["id"],
+                    "file": best["file"],
+                    "t": best["t"],
+                    "bbox": {"x": best["x"], "y": best["y"], "w": best["w"], "h": best["h"]},
+                    "det_score": best["det_score"],
+                },
+                "sample_face_ids": [m["id"] for m in members[:FACE_ENROLL_REFERENCES]],
+                "person": person,
+            }
+        )
+
+    # Most frequently appearing first (clip count, then detection count);
+    # the sort is stable, so ties keep founding order and the response is
+    # deterministic for a given index state.
+    payload.sort(key=lambda c: (-c["count"], -c["detections"]))
+    for index, cluster in enumerate(payload):
+        cluster["cluster_index"] = index
+    return {"clusters": payload, "strictness": strictness}
+
+
+@app.get("/api/face_crop")
+def face_crop(face_id: int):
+    """Serve the small portrait JPEG for one stored detection, cut on
+    demand and cached in the disposable cache keyed by the stable face id
+    (design D9). 404 for an unknown id; the detection's file passes the
+    same footage-root guard as every file-taking endpoint."""
+    rows = sidecar.faces_by_ids([face_id])
+    if not rows:
+        raise HTTPException(status_code=404, detail="Face not found")
+    row = rows[0]
+    _safe_media_path(row["file"])
+    FACE_CROP_DIR.mkdir(parents=True, exist_ok=True)
+    out = FACE_CROP_DIR / f"{_cache_key('face_crop', face_id)}.jpg"
+    if not out.exists():
+        data = _face_crop_jpeg_for_row(row)
+        if data is None:
+            raise HTTPException(status_code=500, detail="Face crop generation failed")
+        out.write_bytes(data)
+    return FileResponse(out, media_type="image/jpeg")
+
+
+class PersonFromFacesBody(BaseModel):
+    name: str
+    face_ids: list[int]
+    folder: str | None = None
+
+
+@app.post("/api/persons/from_faces")
+def create_person_from_faces(body: PersonFromFacesBody) -> dict:
+    """Enroll a person directly from stored detections (naming a cluster):
+    the detections' embeddings become the person's reference embeddings, no
+    external photos needed, and the display crop is cut from the best
+    detection's frame (design D5). *folder* scopes the person to that
+    folder; omitted means global (design D6).
+
+    An existing name means add-to-that-person, mirroring photo enrollment:
+    references extend the person, and their crop and scope stay untouched.
+    Unknown face ids are rejected before anything is written.
+    """
+    name = (body.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Person name is required")
+    if not body.face_ids:
+        raise HTTPException(status_code=400, detail="face_ids is required")
+
+    rows = sidecar.faces_by_ids(body.face_ids)
+    found = {r["id"] for r in rows}
+    missing = sorted(set(body.face_ids) - found)
+    if missing:
+        raise HTTPException(status_code=400, detail=f"Unknown face ids: {missing}")
+
+    # Cap references at the top FACE_ENROLL_REFERENCES by det_score even if
+    # the client sends more: the design's over-merge mitigation counts on
+    # this bound (a contaminated cluster pollutes at most a handful of
+    # references), so it is enforced here rather than trusted client-side.
+    rows = sorted(rows, key=lambda r: -float(r["det_score"]))[:FACE_ENROLL_REFERENCES]
+
+    folder = (body.folder or "").strip() or None
+    existing = sidecar.get_person_by_name(name)
+    person_id = sidecar.create_person(name, folder=folder)
+    try:
+        for row in rows:
+            sidecar.add_person_photo(person_id, row["embedding"])
+        crop = None
+        if existing is None or existing["crop"] is None:
+            # The cluster's sharpest face becomes the chip; an uncuttable
+            # frame (moved file, decode failure) degrades to a faceless
+            # person rather than failing the enrollment, since the
+            # references are already safely in the sidecar.
+            best = max(rows, key=lambda r: r["det_score"])
+            crop = _face_crop_jpeg_for_row(best)
+        _recompute_person_reference(person_id, crop)
+    except BaseException:
+        # A failure mid-enroll must not leave a brand-new person behind in
+        # a half-written state; an existing person is never deleted (same
+        # cleanup contract as photo enrollment).
+        if existing is None:
+            sidecar.delete_person(person_id)
+        raise
+    return {"person": _person_payload(person_id), "references_added": len(rows)}
 
 
 # --- Export to editor -------------------------------------------------------
