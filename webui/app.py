@@ -1550,7 +1550,16 @@ def _run_reindex() -> None:
             running=True, stage="vectors", done=0, total=0, message="starting"
         )
         try:
-            cmd = ["sentrysearch", "index", str(FOOTAGE_ROOT), "--model", MODEL]
+            # --retry-failed: chunks that errored in a previous run are parked
+            # in the DLQ and silently skipped by default. A user pressing
+            # Re-index means "make my library right", so previously failed
+            # chunks must be re-attempted — otherwise a fixed bug (or a
+            # transient failure like an unplugged drive) leaves those clips
+            # permanently missing from scene search with no visible cause.
+            cmd = [
+                "sentrysearch", "index", str(FOOTAGE_ROOT),
+                "--model", MODEL, "--retry-failed",
+            ]
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
             )
