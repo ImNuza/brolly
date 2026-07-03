@@ -972,7 +972,13 @@ def thumb(file: str, t: float = 1.0):
             tmp.unlink(missing_ok=True)
     if not out.exists():
         raise HTTPException(status_code=500, detail="Thumbnail generation failed")
-    return FileResponse(out, media_type="image/jpeg")
+    # Cacheable for a day: the cache key bakes in the file path and time, and
+    # source clips don't change in place, so the browser can reuse thumbs
+    # across searches and page loads instead of refetching every render.
+    return FileResponse(
+        out, media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @app.get("/api/preview")
@@ -1005,7 +1011,14 @@ def preview(file: str):
             tmp.unlink(missing_ok=True)
     if not out.exists():
         raise HTTPException(status_code=500, detail="Preview generation failed")
-    return FileResponse(out, media_type="video/mp4")
+    # Cacheable for a day (same reasoning as /api/thumb): this is what lets
+    # the front-end's render-time prefetch make the FIRST hover scrub
+    # instantly — the video element replays the prefetched bytes from the
+    # browser cache instead of re-downloading them.
+    return FileResponse(
+        out, media_type="video/mp4",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @app.get("/api/file")

@@ -1420,10 +1420,12 @@
     thumb.addEventListener("pointerenter", (e) => {
       if (e.pointerType !== "mouse" || scrubFailed.has(res.file)) return;
       const f = frac(e);
-      // 120ms of dwell before any network work: sweeping the grid crosses a
-      // card in ~50-80ms, so pass-overs never trigger a preview transcode.
+      // Short dwell so grid sweeps (crossing a card takes ~50-80ms) don't
+      // churn video elements. It can be this tight because render-time
+      // prefetch means an accidental arm costs only a cached fetch — never
+      // a transcode.
       clearTimeout(hoverTimer);
-      hoverTimer = setTimeout(() => armScrub(card, res, f), 120);
+      hoverTimer = setTimeout(() => armScrub(card, res, f), 80);
     });
     thumb.addEventListener("pointermove", (e) => {
       if (e.pointerType !== "mouse") return;
@@ -1469,6 +1471,40 @@
       // still swallowed, but the NEXT real click works.
       setTimeout(() => { suppressClick = false; }, 0);
     });
+  }
+
+  // Warm the previews for the results on screen so the FIRST hover scrubs
+  // instantly. A clip whose 480p preview isn't transcoded yet costs 1-3
+  // seconds on first request — paid invisibly here in the background
+  // instead of under the user's cursor. Two at a time keeps ffmpeg from
+  // saturating the machine; fully reading each response is what actually
+  // lands it in the browser's HTTP cache (the server marks previews
+  // cacheable). A new render aborts whatever the previous one still had
+  // in flight, and per-page bookkeeping skips URLs already warmed.
+  const prefetchedPreviews = new Set();
+  let prefetchAbort = null;
+  function prefetchPreviews(results) {
+    if (!CAN_SCRUB) return;
+    if (prefetchAbort) prefetchAbort.abort();
+    const urls = [];
+    results.forEach((res) => {
+      const url = res.preview || (res.file && "/api/preview?file=" + encodeURIComponent(res.file));
+      if (url && !prefetchedPreviews.has(url) && !urls.includes(url)) urls.push(url);
+    });
+    if (!urls.length) return;
+    const ctrl = new AbortController();
+    prefetchAbort = ctrl;
+    let next = 0;
+    const worker = async () => {
+      while (next < urls.length && !ctrl.signal.aborted) {
+        const url = urls[next++];
+        try {
+          const r = await fetch(url, { signal: ctrl.signal, priority: "low" });
+          if (r.ok) { await r.blob(); prefetchedPreviews.add(url); }
+        } catch (e) { /* aborted or offline: the hover path handles itself */ }
+      }
+    };
+    worker(); worker();
   }
 
   // collectionContext is {id} when these results are an opened collection's
@@ -1643,6 +1679,7 @@
       stage.appendChild(tip);
     }
     stage.appendChild(grid);
+    prefetchPreviews(results);
   }
 
   // Secondary matched ranges (everything past the best/primary range) as
