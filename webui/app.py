@@ -9,6 +9,8 @@ authentication by design.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
+import math
 import mimetypes
 import os
 import re
@@ -20,10 +22,10 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from shutil import which
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel
 
@@ -159,6 +161,11 @@ async def lifespan(app: FastAPI):
     except Exception as exc:  # noqa: BLE001
         print(f"[webui] model warmup failed: {exc}")
     yield
+    # Shutdown: don't leave a hand-off chip orphaned on screen when the server
+    # stops (Stop Brolly, Ctrl-C, reload). Its parent is gone; terminate it.
+    with _shelf_lock:
+        if _shelf_proc is not None and _shelf_proc.poll() is None:
+            _shelf_proc.terminate()
 
 
 app = FastAPI(title="Brolly", lifespan=lifespan)
@@ -1081,11 +1088,40 @@ class ShelfBody(BaseModel):
     y: float
 
 
+def _clamp_screen_coord(v: float) -> float:
+    """Neutralize NaN/Infinity and pin to a generous screen range before the
+    value reaches synthetic mouse events / window geometry in the helper. The
+    real frontend can never send a non-finite value (JSON.stringify can't emit
+    NaN), so this only guards a hand-crafted local request on a mouse-moving
+    path. Checked here (not in a pydantic validator) so the rejection can be a
+    plain-string HTTPException — a validator error would echo the raw `inf`
+    back in the response body, which then fails to JSON-encode."""
+    return max(-100_000.0, min(100_000.0, v))
+
+
 _shelf_proc: subprocess.Popen | None = None
+_shelf_lock = threading.Lock()
+
+
+def _reject_cross_origin(request: Request) -> None:
+    """Refuse a state-changing request that carries a foreign Origin.
+
+    /api/shelf can move the real mouse and drop a file on the desktop (with
+    Accessibility granted), so it gets an explicit same-origin guard on top
+    of the implicit protection FastAPI already provides (its JSON body forces
+    a CORS preflight that a cross-site page can't pass). A same-origin fetch
+    from the Brolly page sends this host's Origin (or none for a direct
+    client); anything else is refused. Belt-and-suspenders that also documents
+    intent, so a future CORS change can't silently open this up."""
+    origin = request.headers.get("origin")
+    if origin is None:
+        return
+    if urlparse(origin).hostname not in ("127.0.0.1", "localhost"):
+        raise HTTPException(status_code=403, detail="Cross-origin request refused")
 
 
 @app.post("/api/shelf")
-def shelf(body: ShelfBody) -> dict:
+def shelf(body: ShelfBody, request: Request) -> dict:
     """Finish a drag-out natively: spawn the hand-off chip (webui/shelf.py)
     at the screen point where the user released a card drag outside the
     browser window.
@@ -1101,25 +1137,45 @@ def shelf(body: ShelfBody) -> dict:
     chips never pile up on screen.
     """
     global _shelf_proc
+    _reject_cross_origin(request)
+    if not (math.isfinite(body.x) and math.isfinite(body.y)):
+        raise HTTPException(status_code=400, detail="Coordinates must be finite")
     p = _safe_media_path(body.file)
-    if _shelf_proc is not None and _shelf_proc.poll() is None:
-        _shelf_proc.terminate()
+    # The helper is useless without PyObjC; surface a clear error the browser
+    # can show instead of spawning a process that dies on `import AppKit` and
+    # leaves the user's drag doing nothing with only a traceback in the log.
+    if importlib.util.find_spec("AppKit") is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Drag hand-off needs the macOS PyObjC packages (run: uv sync).",
+        )
     log_path = sidecar.data_dir() / "shelf.log"
     env = dict(
         os.environ,
         SHELF_FILE=str(p),
-        SHELF_X=str(body.x),
-        SHELF_Y=str(body.y),
+        SHELF_X=str(_clamp_screen_coord(body.x)),
+        SHELF_Y=str(_clamp_screen_coord(body.y)),
         SHELF_LABEL=p.name,
     )
-    with open(log_path, "ab") as log_f:
-        _shelf_proc = subprocess.Popen(
-            [sys.executable, str(Path(__file__).with_name("shelf.py"))],
-            env=env,
-            stdout=log_f,
-            stderr=subprocess.STDOUT,
-        )
-    return {"ok": True, "pid": _shelf_proc.pid}
+    # Serialize the read-terminate-reap-spawn-store sequence: this sync
+    # endpoint runs on Starlette's threadpool, so two overlapping drags could
+    # otherwise both see the old proc, both spawn, and leak the one that loses
+    # the assignment — a chip nothing later terminates.
+    with _shelf_lock:
+        if _shelf_proc is not None and _shelf_proc.poll() is None:
+            _shelf_proc.terminate()
+            try:
+                _shelf_proc.wait(timeout=2)  # reap so it can't linger as a zombie
+            except subprocess.TimeoutExpired:
+                _shelf_proc.kill()
+        with open(log_path, "ab") as log_f:
+            _shelf_proc = subprocess.Popen(
+                [sys.executable, str(Path(__file__).with_name("shelf.py"))],
+                env=env,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+            )
+    return {"ok": True}
 
 
 # --- Collections and favorites ---------------------------------------------

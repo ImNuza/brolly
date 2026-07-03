@@ -1480,19 +1480,38 @@
       // file:// URLs on the drag pasteboard and never fulfils its
       // DownloadURL promise on current Chrome/macOS, so the drop above
       // landed nothing — into CapCut, Finder, anywhere. When the drag
-      // ends outside this window (and wasn't Esc-cancelled), hand the
-      // release point to the server: a tiny native chip finishes the
+      // ends outside this browser window (and wasn't Esc-cancelled), hand
+      // the release point to the server: a tiny native card finishes the
       // drop with a real file URL, automatically when Brolly has
       // event-posting permission, otherwise with one short manual drag.
+      //
+      // "Outside" is tested against the browser WINDOW frame, not the page
+      // viewport: releasing on the tab strip or title bar is outside the
+      // viewport but still on Chrome, and must NOT summon the hand-off (the
+      // robot would otherwise drop the clip back onto Chrome). screenX/Y and
+      // window.screen* are the same CSS-pixel space.
       const outside =
-        e.clientX < 0 || e.clientY < 0 ||
-        e.clientX >= window.innerWidth || e.clientY >= window.innerHeight;
+        e.screenX < window.screenX ||
+        e.screenY < window.screenY ||
+        e.screenX > window.screenX + window.outerWidth ||
+        e.screenY > window.screenY + window.outerHeight;
       if (outside && !dragEscaped) {
         fetch("/api/shelf", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ file: res.file, x: e.screenX, y: e.screenY }),
-        }).catch(() => {});
+        })
+          .then((r) => {
+            // Every other action toasts on failure; this one must too, or a
+            // drag onto CapCut with the footage drive asleep (404) does
+            // nothing, silently, forever.
+            if (!r.ok) {
+              toast(r.status === 404 || r.status === 403
+                ? "Couldn't send the clip — is the footage drive connected?"
+                : "Couldn't start the hand-off");
+            }
+          })
+          .catch(() => toast("Couldn't start the hand-off"));
       }
       // Deferred so a click event already queued by a cancelled drag is
       // still swallowed, but the NEXT real click works.
@@ -1694,13 +1713,16 @@
       grid.appendChild(card);
     });
     stage.innerHTML = "";
-    if (CAN_SCRUB && !localStorage.getItem("brollyDragTipSeen")) {
+    // New storage key ("…v2") so returning users who dismissed the old,
+    // now-inaccurate tip see the corrected one that names CapCut (the point
+    // of the feature) and matches what actually happens.
+    if (CAN_SCRUB && !localStorage.getItem("brollyDragTipSeenV2")) {
       const tip = document.createElement("div");
       tip.className = "drag-tip";
-      tip.innerHTML = '<span>Tip: drag any thumbnail to your desktop to copy the clip</span>' +
+      tip.innerHTML = '<span>Tip: drag any clip straight into CapCut (or Finder) — Brolly finishes the drop</span>' +
         '<button title="Dismiss">✕</button>';
       tip.querySelector("button").addEventListener("click", () => {
-        localStorage.setItem("brollyDragTipSeen", "1");
+        localStorage.setItem("brollyDragTipSeenV2", "1");
         tip.remove();
       });
       stage.appendChild(tip);

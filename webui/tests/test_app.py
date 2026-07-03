@@ -2040,11 +2040,19 @@ class _FakeShelfProc:
     def __init__(self):
         self.pid = 4242
         self.terminated = False
+        self.waited = False
 
     def poll(self):
         return 0 if self.terminated else None
 
     def terminate(self):
+        self.terminated = True
+
+    def wait(self, timeout=None):
+        self.waited = True
+        return 0
+
+    def kill(self):
         self.terminated = True
 
 
@@ -2117,6 +2125,93 @@ class TestApiShelf:
             "/api/shelf", json={"file": str(missing), "x": 0.0, "y": 0.0}
         )
         assert resp.status_code == 404
+        assert spawned == []
+
+    def test_replaced_proc_is_reaped_not_left_zombie(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """Replacing a live card must terminate AND wait() on the old proc so
+        it can't linger as a zombie."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+
+        client.post("/api/shelf", json={"file": str(clip), "x": 1.0, "y": 2.0})
+        client.post("/api/shelf", json={"file": str(clip), "x": 3.0, "y": 4.0})
+
+        assert spawned[0]["proc"].terminated is True
+        assert spawned[0]["proc"].waited is True
+
+    def test_cross_origin_request_is_refused(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """A foreign Origin on this mouse-moving endpoint is rejected before
+        any process spawns — defence-in-depth over FastAPI's implicit
+        preflight protection."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        resp = client.post(
+            "/api/shelf",
+            json={"file": str(clip), "x": 1.0, "y": 2.0},
+            headers={"Origin": "https://evil.example"},
+        )
+        assert resp.status_code == 403
+        assert spawned == []
+
+    def test_same_origin_request_is_allowed(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        resp = client.post(
+            "/api/shelf",
+            json={"file": str(clip), "x": 1.0, "y": 2.0},
+            headers={"Origin": "http://127.0.0.1:8756"},
+        )
+        assert resp.status_code == 200
+        assert len(spawned) == 1
+
+    def test_nonfinite_coordinates_are_rejected(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """NaN/Infinity must not reach the synthetic-mouse layer."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        # The bare `Infinity` token is accepted by the server's json.loads and
+        # kept by pydantic as float('inf'); the endpoint's finiteness check
+        # rejects it with a plain-string 400 (before any spawn).
+        body = '{"file": "%s", "x": Infinity, "y": 0.0}' % str(clip)
+        resp = client.post(
+            "/api/shelf",
+            content=body,
+            headers={"Content-Type": "application/json"},
+        )
+        assert resp.status_code == 400
+        assert spawned == []
+
+    def test_non_json_content_type_is_rejected(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """Locks the cross-origin invariant: only application/json reaches the
+        handler, and that content type forces a CORS preflight a foreign page
+        can't pass. A future permissive-CORS change would fail this test."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        resp = client.post(
+            "/api/shelf",
+            content='{"file": "%s", "x": 1.0, "y": 2.0}' % str(clip),
+            headers={"Content-Type": "text/plain"},
+        )
+        assert resp.status_code == 422
         assert spawned == []
 
 

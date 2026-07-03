@@ -128,28 +128,30 @@ from the sidebar to see its clips with the same preview and reveal actions.
 ## Sending clips to CapCut
 
 **Drag a single clip straight in.** Drag any result thumbnail out of the
-browser and let go over CapCut's media panel (or a Finder window, or the
-Desktop). A small green marker appears where you let go and the clip drops
-itself in within about a second. If Brolly does not have permission to finish
-the drop for you, a little card appears at that spot instead — drag that card
-the last inch into CapCut and you are done. The card also shows up whenever
-the app under your cursor refuses the clip, so the drag is never lost.
+browser and let go over CapCut's media panel. A small orange dot appears where
+you let go and the clip drops itself in within about a second. If Brolly does
+not have permission to finish the drop for you, a small card appears at that
+spot instead — drag that card the last inch into CapCut and you are done. The
+card also shows up whenever the app under your cursor can't take the clip
+automatically (including Finder and the Desktop), so the drag is never lost.
 
 Why the extra step exists: web browsers are not allowed to hand a real file
 to another app when you drag out of a page — the drop lands empty no matter
-what the page does. The little card is a native macOS hand-off that carries
-the actual file, exactly like dragging from Finder.
+what the page does. The card is a native macOS hand-off that carries the
+actual file, exactly like dragging from Finder.
 
 If CapCut is in full-screen mode (on its own desktop), you cannot drop onto
-it directly — let go anywhere, swipe over to CapCut, and the little card will
-be waiting there; drag it into the media panel. For the smoothest experience
-keep CapCut as a regular window next to your browser.
+it directly — let go anywhere, swipe over to CapCut, and the card will be
+waiting there (it stays for a few minutes); drag it into the media panel. For
+the smoothest experience keep CapCut as a regular window next to your browser.
 
-To let Brolly finish the drop automatically (no little card, it just lands):
-open **System Settings → Privacy & Security → Accessibility** and switch on
-**Brolly**. macOS asks for this the first time a hand-off card appears; the
-permission lets Brolly move the mouse for that one final drop and nothing
-else.
+To let Brolly finish the drop automatically (no card, it just lands): open
+**System Settings → Privacy & Security → Accessibility** and switch on the
+Brolly entry. macOS asks for this the first time a card appears. Note the
+entry may be listed as **Brolly**, **python**, or **Terminal** depending on
+how you launched the app — it is whichever one is asking. This is a broad
+permission to control the mouse and keyboard while Brolly is running; Brolly
+only ever uses it to finish a drop, and you can switch it back off anytime.
 
 **Send several clips at once.** Select several results, turn on **Select**,
 and export them: the app gathers the selected clips into a folder. Import
