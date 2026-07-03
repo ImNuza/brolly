@@ -73,6 +73,20 @@ MAX_CANDIDATES = 200
 # near-identical frames.
 DUP_HAMMING_THRESHOLD = 10
 
+# Minimum cosine similarity between a person's reference embedding and a
+# stored face detection to count as that person. ArcFace cosine: unrelated
+# people land near 0, the same person across settings typically 0.4-0.8
+# (measured on the real library during milestone 0; calibrated in milestone
+# 5). Overridable per query via min_sim, and the UI exposes a strictness
+# control.
+FACE_MATCH_THRESHOLD = 0.4
+
+# Consecutive matched detections in the same clip merge into one presence
+# span when their gap is at or below this. Slightly over the faces pass's
+# 2.0s sampling interval, so an unbroken on-screen stretch is one clickable
+# range while separate visits stay separate.
+FACE_SPAN_MERGE_GAP_SEC = 3.0
+
 
 def _ffmpeg_bin() -> str:
     """Prefer a system ffmpeg, fall back to the bundled imageio-ffmpeg."""
@@ -769,6 +783,152 @@ def search_text(
 
     results = _group_segments_by_file(passing_segments)[:n]
     return {"query": q, "source": source, "results": results}
+
+
+def _merge_face_spans(detections: list[tuple[float, float]]) -> list[dict]:
+    """Merge per-detection (t, similarity) pairs for ONE file into presence
+    spans: consecutive detections whose gap is at or below
+    FACE_SPAN_MERGE_GAP_SEC become one {start, end, score} range carrying
+    the span's best similarity. Ten unbroken seconds on screen is one
+    clickable range, not five chips; a reappearance later in the clip stays
+    its own span. Returned best score first, matching _group_hits_by_file's
+    ranges convention (the first range becomes the card's primary seek).
+    """
+    detections = sorted(detections)
+    spans: list[dict] = []
+    for t, sim in detections:
+        if spans and t - spans[-1]["end"] <= FACE_SPAN_MERGE_GAP_SEC:
+            spans[-1]["end"] = t
+            spans[-1]["score"] = max(spans[-1]["score"], round(float(sim), 3))
+        else:
+            spans.append(_range_dict(t, t, sim))
+    spans.sort(key=lambda s: s["score"], reverse=True)
+    return spans
+
+
+def _face_search_results(
+    query_embedding,
+    *,
+    n: int,
+    min_sim: float,
+    folder: str | None,
+    min_dur: float | None,
+    max_dur: float | None,
+    after: str | None,
+    before: str | None,
+    min_res: int | None,
+) -> list[dict]:
+    """Shared matching pipeline for person search and photo search: cosine
+    similarity (a plain dot product, both sides L2-normalized) between the
+    query embedding and every stored face detection, thresholded, filtered,
+    grouped into per-file presence spans, ranked by best span.
+
+    Brute force over the whole faces table by design: at this library's
+    scale (thousands of detections, ~2KB each) one full read plus one numpy
+    matmul per query is milliseconds; see the change design before reaching
+    for an ANN index.
+    """
+    rows = sidecar.all_faces()
+    if not rows:
+        return []
+
+    query = np.asarray(query_embedding, dtype=np.float32)
+    matrix = np.stack([np.frombuffer(r["embedding"], dtype=np.float32) for r in rows])
+    sims = matrix @ query
+
+    folder = (folder or "").strip() or None
+    filters_active = bool(
+        folder or min_dur is not None or max_dur is not None
+        or after or before or min_res is not None
+    )
+
+    by_file: dict[str, list[tuple[float, float]]] = {}
+    for row, sim in zip(rows, sims):
+        if sim < min_sim:
+            continue
+        by_file.setdefault(row["file"], []).append((float(row["t"]), float(sim)))
+
+    results = []
+    for file, detections in by_file.items():
+        if filters_active and not _hit_passes_filters(
+            file, folder=folder, min_dur=min_dur, max_dur=max_dur,
+            after=after, before=before, min_res=min_res,
+        ):
+            continue
+        result = _build_result(file, _merge_face_spans(detections))
+        result["source"] = "face"
+        results.append(result)
+
+    results.sort(key=lambda r: r["score"], reverse=True)
+    return results[:n]
+
+
+@app.get("/api/search_face")
+def search_face(
+    person_id: int,
+    n: int = 24,
+    min_sim: float = FACE_MATCH_THRESHOLD,
+    folder: str | None = None,
+    min_dur: float | None = None,
+    max_dur: float | None = None,
+    after: str | None = None,
+    before: str | None = None,
+    min_res: int | None = None,
+) -> dict:
+    """Find the clips an enrolled person appears in, each pointing at the
+    moments they are on screen. Same response envelope as /api/search_text
+    ({query, source, results}) with source "face", so the frontend renders
+    face results through the existing card path.
+    """
+    person = sidecar.get_person(person_id)
+    if person is None:
+        raise HTTPException(status_code=404, detail="Person not found")
+    if not person["embedding"]:
+        raise HTTPException(status_code=404, detail="Person has no reference embedding")
+
+    query = np.frombuffer(person["embedding"], dtype=np.float32)
+    results = _face_search_results(
+        query, n=n, min_sim=min_sim, folder=folder, min_dur=min_dur,
+        max_dur=max_dur, after=after, before=before, min_res=min_res,
+    )
+    return {"query": person["name"], "source": "face", "results": results}
+
+
+@app.post("/api/search_face_photo")
+def search_face_photo(
+    file: UploadFile,
+    n: int = Form(24),
+    min_sim: float = Form(FACE_MATCH_THRESHOLD),
+    folder: str | None = Form(None),
+    min_dur: float | None = Form(None),
+    max_dur: float | None = Form(None),
+    after: str | None = Form(None),
+    before: str | None = Form(None),
+    min_res: int | None = Form(None),
+) -> dict:
+    """Find clips of the person in an uploaded photo without enrolling them:
+    embed the photo's most prominent face on-device and run the same
+    matching as enrolled-person search. Sync handler for the same
+    threadpool reason as create_person (first-touch model load must not
+    block the event loop).
+    """
+    if not _is_supported_image_upload(file.content_type, file.filename):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported image type. Use jpg, jpeg, png, webp, gif, bmp, heic, tif, or tiff.",
+        )
+    faces = _embed_photo_faces(file.file.read())
+    if not faces or faces[0]["det_score"] < indexer_extra.FACE_MIN_DET_SCORE:
+        raise HTTPException(
+            status_code=400,
+            detail="No detectable face in the photo. Use a clear, well-lit photo with one visible face.",
+        )
+
+    results = _face_search_results(
+        faces[0]["embedding"], n=n, min_sim=min_sim, folder=folder, min_dur=min_dur,
+        max_dur=max_dur, after=after, before=before, min_res=min_res,
+    )
+    return {"query": file.filename or "photo", "source": "face", "results": results}
 
 
 @app.get("/api/thumb")

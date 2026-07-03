@@ -29,11 +29,11 @@ Each milestone ends with an independent spec-and-quality review, verification on
 
 ## 4. Face search API (M3)
 
-- [ ] 4.1 Tests first: `GET /api/search_face` over seeded faces rows covering grouping by file with per-file matched timestamps, ranking by best score, `min_sim` narrowing, empty result when nothing clears the threshold, and standard filters combining; `POST /api/search_face_photo` covering the no-detectable-face 400 and the match path
-- [ ] 4.2 Implement matching and endpoints: numpy cosine (dot product over pre-normalized embeddings) across the faces table, grouped into the `_build_result` card shape with `source: "face"` and `matched` timestamp chips, filters via `_hit_passes_filters`
-- [ ] 4.3 Independent spec-and-quality review of milestone 3; fix findings
-- [ ] 4.4 Smoke test on real footage: search the enrolled Cordillia Tan, confirm her clips return with sensible timestamps, and note false positives/negatives for calibration
-- [ ] 4.5 Commit milestone 3
+- [x] 4.1 Tests first: `GET /api/search_face` over seeded faces rows covering grouping by file with per-file matched timestamps, ranking by best score, `min_sim` narrowing, empty result when nothing clears the threshold, and standard filters combining; `POST /api/search_face_photo` covering the no-detectable-face 400 and the match path (11 tests, red first; 2 guard tests added post-review)
+- [x] 4.2 Implement matching and endpoints: numpy cosine (dot product over pre-normalized embeddings) across the faces table, grouped into the `_build_result` card shape with `source: "face"` and presence spans as `ranges` chips (per amended design D5), filters via `_hit_passes_filters`
+- [x] 4.3 Independent spec-and-quality review of milestone 3; fix findings. Verdict was SHIP with no code defects; landed its commit-worthy findings anyway: swept the stale `matched` wording from task 4.2 and design D6 to match amended D5, pinned the empty-faces-table and NULL-reference-embedding guards with tests, made the span-merge test seed out of chronological order, asserted face results carry no `matched` key, and exercised a non-folder filter. Suite: 362 passed
+- [x] 4.4 Smoke test on real footage: search the enrolled Cordillia Tan, confirm her clips return with sensible timestamps, and note false positives/negatives for calibration. 48 clips at min_sim 0.5 (scores 0.50-0.80) with clean presence spans; photo search agrees with person search; visual spot-checks both true positives, including the top hit (her presenting in front of a slide bearing her name, 0.801) and the weakest hit (her TikTok profile shown on a TV in frame, 0.473, a screen-within-screen catch); zero false positives observed down to min_sim 0.3
+- [x] 4.5 Commit milestone 3
 
 ## 5. People UI mode (M4)
 

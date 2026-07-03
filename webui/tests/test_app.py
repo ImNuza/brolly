@@ -3271,3 +3271,239 @@ class TestEmbedPhotoFaces:
         )
 
         assert app_module._embed_photo_faces(b"definitely not an image") == []
+
+
+# ---------------------------------------------------------------------------
+# Face search (/api/search_face, /api/search_face_photo)
+# ---------------------------------------------------------------------------
+#
+# Matching is pure numpy over sidecar-seeded rows, so these tests seed the
+# faces table and the person library directly (embeddings are unit vectors,
+# making expected cosine similarities exact) and never touch real models.
+# Real-footage recognition quality is verified separately, per the change
+# tasks.
+
+
+def _emb_bytes(*components) -> bytes:
+    """A 512-float32 embedding as bytes with the given leading components
+    (must already be unit-norm, e.g. (1.0,) or (0.8, 0.6))."""
+    import numpy as np
+
+    v = np.zeros(512, dtype=np.float32)
+    v[: len(components)] = components
+    return v.tobytes()
+
+
+def _seed_face(sidecar, file: str, t: float, emb: bytes, det: float = 0.9) -> None:
+    sidecar.add_face(file, t=t, x=0.1, y=0.1, w=0.2, h=0.3, det_score=det, embedding=emb)
+
+
+def _seed_person(sidecar, name: str = "Cordillia Tan", emb: bytes | None = None) -> int:
+    person_id = sidecar.create_person(name)
+    reference = emb if emb is not None else _emb_bytes(1.0)
+    sidecar.add_person_photo(person_id, reference)
+    sidecar.set_person_reference(person_id, embedding=reference, crop=b"crop")
+    return person_id
+
+
+class TestApiSearchFaceByPerson:
+    def test_returns_matching_clips_ranked_with_timestamps(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        person_id = _seed_person(sidecar)  # reference along axis 0
+        _seed_face(sidecar, "/videos/strong.mp4", 4.0, _emb_bytes(1.0))
+        _seed_face(sidecar, "/videos/weaker.mp4", 6.0, _emb_bytes(0.8, 0.6))
+        _seed_face(sidecar, "/videos/other-person.mp4", 2.0, _emb_bytes(0.0, 1.0))
+
+        resp = client.get(f"/api/search_face?person_id={person_id}")
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["query"] == "Cordillia Tan"
+        assert body["source"] == "face"
+        files = [r["file"] for r in body["results"]]
+        assert files == ["/videos/strong.mp4", "/videos/weaker.mp4"]
+        strong = body["results"][0]
+        assert strong["start"] == 4.0
+        assert strong["score"] == pytest.approx(1.0)
+        assert strong["source"] == "face"
+        assert "thumb" in strong and "preview" in strong
+        weaker = body["results"][1]
+        assert weaker["score"] == pytest.approx(0.8)
+
+    def test_min_sim_narrows_results(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        person_id = _seed_person(sidecar)
+        _seed_face(sidecar, "/videos/strong.mp4", 0.0, _emb_bytes(1.0))
+        _seed_face(sidecar, "/videos/weaker.mp4", 0.0, _emb_bytes(0.8, 0.6))
+
+        resp = client.get(f"/api/search_face?person_id={person_id}&min_sim=0.9")
+
+        files = [r["file"] for r in resp.json()["results"]]
+        assert files == ["/videos/strong.mp4"]
+
+    def test_empty_when_nothing_clears_threshold(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        person_id = _seed_person(sidecar)
+        _seed_face(sidecar, "/videos/other.mp4", 0.0, _emb_bytes(0.0, 1.0))
+
+        resp = client.get(f"/api/search_face?person_id={person_id}")
+
+        assert resp.status_code == 200
+        assert resp.json()["results"] == []
+
+    def test_consecutive_detections_merge_into_presence_spans(
+        self, app_module, isolated_data_dir, client
+    ):
+        """Detections 2s apart are one continuous appearance; a detection
+        half a minute later is its own visit. The merged span carries its
+        best detection's score and spans first-to-last timestamp."""
+        sidecar = isolated_data_dir
+        person_id = _seed_person(sidecar)
+        # Seeded deliberately out of chronological order: span merging must
+        # sort by time itself, not rely on insertion/id order.
+        _seed_face(sidecar, "/videos/a.mp4", 30.0, _emb_bytes(0.8, 0.6))
+        _seed_face(sidecar, "/videos/a.mp4", 2.0, _emb_bytes(1.0))
+        _seed_face(sidecar, "/videos/a.mp4", 0.0, _emb_bytes(0.9, 0.4358899))
+        _seed_face(sidecar, "/videos/a.mp4", 4.0, _emb_bytes(0.9, 0.4358899))
+
+        resp = client.get(f"/api/search_face?person_id={person_id}")
+
+        results = resp.json()["results"]
+        assert len(results) == 1
+        ranges = results[0]["ranges"]
+        assert len(ranges) == 2
+        assert ranges[0]["start"] == 0.0
+        assert ranges[0]["end"] == 4.0
+        assert ranges[0]["score"] == pytest.approx(1.0)
+        assert ranges[1]["start"] == 30.0
+        assert ranges[1]["end"] == 30.0
+        # The primary start/end come from the best-scoring span.
+        assert results[0]["start"] == 0.0
+        assert results[0]["end"] == 4.0
+        # Face results carry spans as ranges, never the text-search matched
+        # array (whose renderer expects text snippets): the exact renderer
+        # distinction the amended design D5 establishes.
+        assert "matched" not in results[0]
+
+    def test_unknown_person_returns_404(self, app_module, isolated_data_dir, client):
+        resp = client.get("/api/search_face?person_id=9999")
+
+        assert resp.status_code == 404
+
+    def test_standard_filters_apply(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        person_id = _seed_person(sidecar)
+        sidecar.upsert_file("/videos/shoot-a/a.mp4", folder="shoot-a", duration=10.0)
+        sidecar.upsert_file("/videos/shoot-b/b.mp4", folder="shoot-b", duration=22.0)
+        _seed_face(sidecar, "/videos/shoot-a/a.mp4", 0.0, _emb_bytes(1.0))
+        _seed_face(sidecar, "/videos/shoot-b/b.mp4", 0.0, _emb_bytes(1.0))
+
+        by_folder = client.get(f"/api/search_face?person_id={person_id}&folder=shoot-a")
+        by_duration = client.get(f"/api/search_face?person_id={person_id}&min_dur=15")
+
+        assert [r["file"] for r in by_folder.json()["results"]] == ["/videos/shoot-a/a.mp4"]
+        assert [r["file"] for r in by_duration.json()["results"]] == ["/videos/shoot-b/b.mp4"]
+
+    def test_empty_faces_table_returns_empty_results(
+        self, app_module, isolated_data_dir, client
+    ):
+        """No detections indexed at all (fresh library): the matcher must
+        return empty rather than np.stack-ing an empty list."""
+        sidecar = isolated_data_dir
+        person_id = _seed_person(sidecar)
+
+        resp = client.get(f"/api/search_face?person_id={person_id}")
+
+        assert resp.status_code == 200
+        assert resp.json()["results"] == []
+
+    def test_person_without_reference_embedding_returns_404(
+        self, app_module, isolated_data_dir, client
+    ):
+        """create_person commits before photos embed, so a crash mid-enroll
+        can leave a person with a NULL reference; searching them must 404,
+        not np.frombuffer(None) into a 500."""
+        sidecar = isolated_data_dir
+        person_id = sidecar.create_person("Half Enrolled")
+
+        resp = client.get(f"/api/search_face?person_id={person_id}")
+
+        assert resp.status_code == 404
+
+    def test_n_trims_to_n_files(self, app_module, isolated_data_dir, client):
+        sidecar = isolated_data_dir
+        person_id = _seed_person(sidecar)
+        for i in range(5):
+            _seed_face(sidecar, f"/videos/clip{i}.mp4", 0.0, _emb_bytes(1.0))
+
+        resp = client.get(f"/api/search_face?person_id={person_id}&n=3")
+
+        assert len(resp.json()["results"]) == 3
+
+
+class TestApiSearchFacePhoto:
+    def test_photo_search_matches_like_person_search(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        _seed_face(sidecar, "/videos/strong.mp4", 4.0, _emb_bytes(1.0))
+        _seed_face(sidecar, "/videos/other.mp4", 2.0, _emb_bytes(0.0, 1.0))
+        _install_fake_face_engine(app_module, monkeypatch, {0: [_ref_face(axis=0)]})
+
+        resp = client.post("/api/search_face_photo", files=[
+            ("file", ("cordi.png", _tiny_png_bytes(), "image/png")),
+        ])
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["query"] == "cordi.png"
+        assert body["source"] == "face"
+        assert [r["file"] for r in body["results"]] == ["/videos/strong.mp4"]
+
+    def test_photo_without_face_returns_400(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        _install_fake_face_engine(app_module, monkeypatch, {})
+
+        resp = client.post("/api/search_face_photo", files=[
+            ("file", ("empty.png", _tiny_png_bytes(), "image/png")),
+        ])
+
+        assert resp.status_code == 400
+
+    def test_unsupported_upload_type_returns_400(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        _install_fake_face_engine(app_module, monkeypatch, {0: [_ref_face()]})
+
+        resp = client.post("/api/search_face_photo", files=[
+            ("file", ("notes.txt", b"not an image", "text/plain")),
+        ])
+
+        assert resp.status_code == 400
+
+    def test_min_sim_form_param_applies(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        _seed_face(sidecar, "/videos/weaker.mp4", 0.0, _emb_bytes(0.8, 0.6))
+        _install_fake_face_engine(
+            app_module, monkeypatch,
+            {0: [_ref_face(axis=0)], 1: [_ref_face(axis=0)]},  # one per POST
+        )
+
+        loose = client.post(
+            "/api/search_face_photo", data={"min_sim": "0.5"},
+            files=[("file", ("c.png", _tiny_png_bytes(), "image/png"))],
+        )
+        strict = client.post(
+            "/api/search_face_photo", data={"min_sim": "0.9"},
+            files=[("file", ("c.png", _tiny_png_bytes(), "image/png"))],
+        )
+
+        assert len(loose.json()["results"]) == 1
+        assert strict.json()["results"] == []
