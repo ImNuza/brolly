@@ -1,0 +1,54 @@
+# Tasks: add-face-recognition
+
+Each milestone ends with an independent spec-and-quality review, verification on the real 401-clip library where applicable, and its own commit.
+
+## 1. Dependencies and model spike (M0)
+
+- [x] 1.1 Add `insightface>=1.0.1` and `onnxruntime` to the `webui` extra in pyproject.toml, run `uv lock` + `uv sync --extra webui`, and resolve the `protobuf<7` vs onnx constraint (pin onnx if needed, documenting the pin). Resolved with no pin: onnx 1.22.0 accepted protobuf 6.33.6 under the repo's `<7` cap
+- [x] 1.2 Trigger the one-time buffalo_l download (326MB to `~/.insightface/models/`) via `FaceAnalysis(allowed_modules=["detection", "recognition"])` and confirm a second load works with the network off. Downloaded (325MB on disk); cached reload takes 0.3s
+- [x] 1.3 Spike sanity check: embed two Cordillia Tan reference photos from `docs/face/Cordillia Tan/` plus one unrelated face, confirm same-person cosine similarity is clearly above different-person similarity, and note the observed values for threshold calibration. Went further: all five references pairwise 0.598-0.709; other people in footage below 0.18; her actual footage appearance 0.794, visually confirmed; values recorded in design.md
+- [ ] 1.4 Commit milestone 0
+
+## 2. Sidecar schema and face index pass (M1)
+
+- [ ] 2.1 Tests first (sidecar): `faces` table insert/read helpers, `persons`/`person_photos` CRUD with delete cascade, `faces_done` mark/check, and the migration adding tables and column idempotently to an existing database
+- [ ] 2.2 Tests first (pass): `run_faces` with a monkeypatched `_detect_faces` fake covering incremental skip, per-file failure isolation (one raising clip leaves it unmarked and continues), clip with no faces still marked done, bare-row insert never clobbering metadata, `progress_cb(stage="faces")`, and the det-score/min-size floors dropping weak detections
+- [ ] 2.3 Implement sidecar additions: `faces` table with file index, `persons` and `person_photos` tables, `faces_done` via `_PER_PASS_TRACKING_COLUMNS`, and the new helpers
+- [ ] 2.4 Implement `run_faces` in indexer_extra.py: 2.0s frame sampling at 1280px extraction width, `_detect_faces` seam wrapping FaceAnalysis (lazy, loaded at most once per call), normalized bbox + L2-normalized embedding storage, appended to `main()` after speech
+- [ ] 2.5 Independent spec-and-quality review of milestone 1; fix findings
+- [ ] 2.6 Verify on the real library: run the faces pass over BRolls (401 clips), record runtime and detection counts, confirm a re-run skips everything
+- [ ] 2.7 Commit milestone 1
+
+## 3. Person library API (M2)
+
+- [ ] 3.1 Tests first: `POST /api/persons` multipart with a fake face engine covering successful enrollment, per-photo skip reporting, zero-usable-photos 400, same-name enrollment merging into the existing person, and RGBA/grayscale photo conversion; `GET /api/persons` listing; `POST /api/persons/{id}/photos` extending and recomputing the mean; `DELETE /api/persons/{id}` cascading
+- [ ] 3.2 Implement the person endpoints in app.py: in-memory photo decode, largest-face selection, per-photo embeddings plus normalized mean, small JPEG crop stored for display, lazy resident FaceAnalysis shared by all face endpoints
+- [ ] 3.3 Independent spec-and-quality review of milestone 2; fix findings
+- [ ] 3.4 Verify with the real model: enroll Cordillia Tan through the API from `docs/face/Cordillia Tan/` and confirm all five photos embed (any skips visible in the response)
+- [ ] 3.5 Commit milestone 2
+
+## 4. Face search API (M3)
+
+- [ ] 4.1 Tests first: `GET /api/search_face` over seeded faces rows covering grouping by file with per-file matched timestamps, ranking by best score, `min_sim` narrowing, empty result when nothing clears the threshold, and standard filters combining; `POST /api/search_face_photo` covering the no-detectable-face 400 and the match path
+- [ ] 4.2 Implement matching and endpoints: numpy cosine (dot product over pre-normalized embeddings) across the faces table, grouped into the `_build_result` card shape with `source: "face"` and `matched` timestamp chips, filters via `_hit_passes_filters`
+- [ ] 4.3 Independent spec-and-quality review of milestone 3; fix findings
+- [ ] 4.4 Smoke test on real footage: search the enrolled Cordillia Tan, confirm her clips return with sensible timestamps, and note false positives/negatives for calibration
+- [ ] 4.5 Commit milestone 3
+
+## 5. People UI mode (M4)
+
+- [ ] 5.1 Tests first: any response-shape contracts the UI depends on that are not yet covered (person list fields, search_face result fields)
+- [ ] 5.2 Implement the People mode in index.html: fourth mode button, persons rail with face crops and names, enroll modal (name + multi-file picker), add-photos and delete actions, find-from-photo upload, strictness select (strict/normal/loose mapped to `min_sim`), person-click search rendering standard cards with timestamp chips; `escapeHtml` on all user text; no console.log, no emojis
+- [ ] 5.3 Verify in the browser against the real library: enroll flow, browse Cordillia Tan's clips, photo search, strictness change, delete person
+- [ ] 5.4 Independent spec-and-quality review of milestone 4; fix findings
+- [ ] 5.5 Commit milestone 4
+
+## 6. Packaging, docs, calibration, and final verification (M5)
+
+- [ ] 6.1 brolly.sh: confirm `index` runs the faces stage via indexer_extra and that `setup` installs the new deps; adjust output text if a stage list is printed
+- [ ] 6.2 HOWTO.md: add the People feature section covering what it does, the one-time 326MB model download, the non-commercial research license note for the face model weights, and a troubleshooting row (model download failed / person gets no matches)
+- [ ] 6.3 Calibrate `FACE_MATCH_THRESHOLD` and the detection floors against the real library using the Cordillia Tan enrollment; record the chosen defaults and observed similarity ranges in design.md
+- [ ] 6.4 Full end-to-end verification on the 401-clip library: incremental reindex including faces, enroll, search by person, search by photo, filters combined, delete person, full test suite green
+- [ ] 6.5 Independent final review across the whole change; fix findings
+- [ ] 6.6 Commit milestone 5
+- [ ] 6.7 Archive the change (sync specs to main) once verified
