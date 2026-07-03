@@ -20,8 +20,9 @@ from pathlib import Path
 from shutil import which
 from urllib.parse import quote
 
-from fastapi import FastAPI, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+import numpy as np
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel
 
 from sentrysearch.highlights import SCORING_METHODS, rank_highlights
@@ -96,6 +97,12 @@ class _State:
     embedder: LocalEmbedder | None = None
     store: SentryStore | None = None
     reindex_lock = threading.Lock()
+    # Resident InsightFace analyzer for the person-library endpoints, loaded
+    # lazily on the first face endpoint use (never at startup: a user who
+    # never touches People pays nothing). Guarded by its own lock so two
+    # concurrent enrollments from FastAPI's threadpool cannot double-load.
+    face_analyzer = None
+    face_analyzer_lock = threading.Lock()
     # stage cycles through "vectors" (sentrysearch index), then "metadata"
     # (webui.indexer_extra.run, ffprobe/phash only, no Qwen model), then
     # "ocr" (webui.indexer_extra.run_ocr, ffmpeg + on-device Apple Vision,
@@ -944,6 +951,274 @@ def remove_favorite(body: FavoriteBody) -> dict:
     _safe_media_path(body.file)
     sidecar.remove_favorite(body.file)
     return {"ok": True}
+
+
+# --- Person library (face recognition) --------------------------------------
+#
+# Enroll a named person from reference photos, then find their clips (the
+# search side lives with the other search endpoints). Photos are processed
+# transiently and never sent anywhere off-device or persisted: only the
+# derived embeddings and one small display crop are stored in the sidecar
+# (multipart parsing may spool a large upload to a temp file that dies with
+# the request, same as /api/search_image), and deleting a person removes
+# all of it. Uses the same on-device InsightFace models as the faces index
+# pass, resident in app state after first use.
+
+
+# Enrollment crops are downscaled to this height for the People rail; a face
+# chip does not need more pixels, and persons.crop stays a few KB.
+_PERSON_CROP_HEIGHT = 160
+
+# Padding around the detected face box (as a fraction of the box size) when
+# cutting the display crop, so the chip reads as a small portrait rather
+# than a tightly masked face.
+_PERSON_CROP_PAD_FRAC = 0.25
+
+
+def _face_analyzer():
+    """Return the resident face analyzer, loading it on first use.
+
+    Load-checked under a dedicated lock: the person endpoints are sync
+    handlers served from FastAPI's threadpool, and two first-touch
+    enrollments must not both pay the model load (or, on the very first
+    ever run, the one-time model download). The unlocked reads elsewhere
+    are safe because the analyzer is only ever set once, never reset.
+    """
+    with state.face_analyzer_lock:
+        if state.face_analyzer is None:
+            state.face_analyzer = indexer_extra.load_face_analyzer()
+    return state.face_analyzer
+
+
+def _person_crop_jpeg(img, bbox) -> bytes | None:
+    """Cut a small padded JPEG portrait around *bbox* from *img* (BGR), for
+    the People rail. Returns None when the padded box collapses or encoding
+    fails; a person without a crop is fully functional, just faceless in
+    the list."""
+    import cv2
+
+    height, width = img.shape[:2]
+    x1, y1, x2, y2 = bbox
+    pad_x = (x2 - x1) * _PERSON_CROP_PAD_FRAC
+    pad_y = (y2 - y1) * _PERSON_CROP_PAD_FRAC
+    cx1 = int(max(0.0, x1 - pad_x))
+    cy1 = int(max(0.0, y1 - pad_y))
+    cx2 = int(min(float(width), x2 + pad_x))
+    cy2 = int(min(float(height), y2 + pad_y))
+    if cx2 <= cx1 or cy2 <= cy1:
+        return None
+    face_img = img[cy1:cy2, cx1:cx2]
+    crop_h = face_img.shape[0]
+    if crop_h > _PERSON_CROP_HEIGHT:
+        scale = _PERSON_CROP_HEIGHT / crop_h
+        face_img = cv2.resize(
+            face_img, (max(1, int(face_img.shape[1] * scale)), _PERSON_CROP_HEIGHT)
+        )
+    ok, encoded = cv2.imencode(".jpg", face_img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    return encoded.tobytes() if ok else None
+
+
+def _embed_photo_faces(data: bytes) -> list[dict]:
+    """Decode one uploaded reference photo and return one dict per detected
+    face, most prominent (largest box) first: detector confidence, the
+    L2-normalized float32 identity embedding, and a small JPEG display crop.
+
+    Fully on-device; cv2.imdecode with IMREAD_COLOR also collapses RGBA and
+    grayscale inputs to BGR (reference screenshots are often RGBA PNGs). An
+    empty or undecodable upload simply has no faces (imdecode returns None
+    for garbage bytes but RAISES on an empty buffer, so the empty case is
+    guarded explicitly). This thin wrapper is the seam tests monkeypatch,
+    mirroring indexer_extra._detect_faces.
+    """
+    import cv2
+
+    if not data:
+        return []
+    buf = np.frombuffer(data, dtype=np.uint8)
+    img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    if img is None:
+        return []
+    faces = _face_analyzer().get(img)
+    faces = sorted(
+        faces,
+        key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]),
+        reverse=True,
+    )
+    results = []
+    for face in faces:
+        results.append(
+            {
+                "det_score": float(face.det_score),
+                "embedding": np.asarray(face.normed_embedding, dtype=np.float32),
+                "crop": _person_crop_jpeg(img, tuple(float(v) for v in face.bbox)),
+            }
+        )
+    return results
+
+
+def _usable_reference_faces(
+    photos: list[tuple[str, str | None, bytes]],
+) -> tuple[list[dict], list[str]]:
+    """Embed the most prominent face of each uploaded reference photo.
+
+    *photos* is (filename, content_type, bytes) per upload. Returns
+    (usable, skipped_filenames): a photo is skipped, never fatal, when its
+    type is unsupported, it fails to decode, no face is found, or the best
+    face is below the same detection floor the index pass uses, so weak
+    references never silently poison a person's mean embedding.
+    """
+    usable: list[dict] = []
+    skipped: list[str] = []
+    for filename, content_type, data in photos:
+        if not _is_supported_image_upload(content_type, filename):
+            skipped.append(filename)
+            continue
+        faces = _embed_photo_faces(data)
+        if not faces or faces[0]["det_score"] < indexer_extra.FACE_MIN_DET_SCORE:
+            skipped.append(filename)
+            continue
+        usable.append(faces[0])
+    return usable, skipped
+
+
+def _recompute_person_reference(person_id: int, crop: bytes | None) -> None:
+    """Recompute and store *person_id*'s reference embedding as the
+    L2-normalized mean of every stored per-photo embedding. *crop* is stored
+    only when given (None preserves the existing display crop)."""
+    embeddings = [
+        np.frombuffer(raw, dtype=np.float32)
+        for raw in sidecar.person_photo_embeddings(person_id)
+    ]
+    mean = np.mean(np.stack(embeddings), axis=0)
+    norm = float(np.linalg.norm(mean))
+    if norm > 0:
+        mean = mean / norm
+    sidecar.set_person_reference(
+        person_id, embedding=mean.astype(np.float32).tobytes(), crop=crop
+    )
+
+
+def _person_payload(person_id: int) -> dict:
+    """The JSON-safe person shape ({id, name, created_at, photo_count}),
+    blobs excluded; the crop is served by its own route."""
+    person = sidecar.get_person(person_id)
+    return {
+        "id": person["id"],
+        "name": person["name"],
+        "created_at": person["created_at"],
+        "photo_count": person["photo_count"],
+    }
+
+
+def _read_uploads(files: list[UploadFile]) -> list[tuple[str, str | None, bytes]]:
+    """Materialize multipart uploads into (filename, content_type, bytes)
+    tuples via the underlying spooled file, keeping the person endpoints
+    fully synchronous (see create_person's docstring for why)."""
+    return [
+        (f.filename or "photo", f.content_type, f.file.read()) for f in files
+    ]
+
+
+def _enroll_photos_into(person_id: int, photos, *, keep_existing_crop: bool) -> dict:
+    """Shared core of POST /api/persons and POST /api/persons/{id}/photos:
+    embed the uploads, append the usable per-photo embeddings, recompute the
+    mean reference, and store a display crop unless one is kept.
+
+    Raises 400 when nothing usable was uploaded; the caller decides whether
+    the person existed beforehand (and thus whether a crop is kept).
+    """
+    usable, skipped = _usable_reference_faces(photos)
+    if not usable:
+        raise HTTPException(
+            status_code=400,
+            detail="No usable face found in the uploaded photos. Use clear, "
+            "well-lit photos with one visible face.",
+        )
+    for face in usable:
+        sidecar.add_person_photo(person_id, face["embedding"].tobytes())
+    crop = None
+    if not keep_existing_crop:
+        crop = next((f["crop"] for f in usable if f["crop"]), None)
+    _recompute_person_reference(person_id, crop)
+    return {
+        "person": _person_payload(person_id),
+        "photos_used": len(usable),
+        "photos_skipped": skipped,
+    }
+
+
+@app.get("/api/persons")
+def list_persons() -> dict:
+    return {"persons": sidecar.list_persons()}
+
+
+@app.post("/api/persons")
+def create_person(name: str = Form(...), files: list[UploadFile] = File(...)) -> dict:
+    """Enroll a person from reference photos, or add photos to an existing
+    person when the (trimmed) name is already enrolled: re-enrolling a name
+    means "add to that person", mirroring create_collection.
+
+    Deliberately a sync handler (unlike async search_image): FastAPI runs it
+    in the threadpool, so the heavy work inside (the first-touch analyzer
+    load, or on the very first run the one-time model download, plus
+    per-photo inference) never blocks the event loop that is also serving
+    status polls, thumbs, and previews.
+    """
+    name = (name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Person name is required")
+    photos = _read_uploads(files)
+    existing = next((p for p in sidecar.list_persons() if p["name"] == name), None)
+    person_id = sidecar.create_person(name)
+    had_crop = (
+        existing is not None
+        and (sidecar.get_person(person_id) or {}).get("crop") is not None
+    )
+    try:
+        return _enroll_photos_into(person_id, photos, keep_existing_crop=had_crop)
+    except BaseException:
+        # Any failure mid-enroll (a 400 for unusable photos, but also an
+        # unexpected decode or inference error) must not leave a brand-new,
+        # photo-less person behind; an existing person is never deleted.
+        if existing is None:
+            sidecar.delete_person(person_id)
+        raise
+
+
+@app.post("/api/persons/{person_id}/photos")
+def add_person_photos(person_id: int, files: list[UploadFile] = File(...)) -> dict:
+    """Add reference photos to an already-enrolled person, improving their
+    mean embedding. Sync handler for the same threadpool reason as
+    create_person. An existing display crop is kept; a person who somehow
+    has none yet (enrollment crop encoding failed) gains one from these
+    photos instead of staying faceless forever."""
+    person = sidecar.get_person(person_id)
+    if person is None:
+        raise HTTPException(status_code=404, detail="Person not found")
+    photos = _read_uploads(files)
+    return _enroll_photos_into(
+        person_id, photos, keep_existing_crop=person["crop"] is not None
+    )
+
+
+@app.delete("/api/persons/{person_id}")
+def delete_person(person_id: int) -> dict:
+    """Remove a person and every artifact derived from their photos.
+
+    Deleting an unknown id is success, not an error, mirroring DELETE
+    /api/collections/{id}. Footage face detections are unlabeled and belong
+    to the index, not the person, so they are untouched.
+    """
+    sidecar.delete_person(person_id)
+    return {"ok": True}
+
+
+@app.get("/api/persons/{person_id}/crop")
+def person_crop(person_id: int) -> Response:
+    person = sidecar.get_person(person_id)
+    if person is None or not person["crop"]:
+        raise HTTPException(status_code=404, detail="No face image stored for this person")
+    return Response(content=person["crop"], media_type="image/jpeg")
 
 
 # --- Export to editor -------------------------------------------------------

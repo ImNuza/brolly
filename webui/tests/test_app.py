@@ -2803,3 +2803,471 @@ class TestApiExportOutsideFootageRoot:
         )
 
         assert resp.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Person library (/api/persons): enroll from photos, list, extend, delete
+# ---------------------------------------------------------------------------
+#
+# The photo-embedding seam (_embed_photo_faces) is always monkeypatched here:
+# these tests exercise enrollment semantics (largest-face selection, per-photo
+# skip reporting, mean recomputation, same-name merging, cascade delete),
+# never real InsightFace output, so the suite needs no model download. Real
+# enrollment quality is verified on the actual reference photos, per the
+# change tasks.
+
+
+def _ref_face(det_score: float = 0.9, axis: int = 0, crop: bytes | None = b"jpeg-crop"):
+    """One fake per-face dict in _embed_photo_faces' return shape. The
+    embedding is a unit vector along *axis*, so tests can compute expected
+    normalized means exactly."""
+    import numpy as np
+
+    embedding = np.zeros(512, dtype=np.float32)
+    embedding[axis] = 1.0
+    return {"det_score": det_score, "embedding": embedding, "crop": crop}
+
+
+def _install_fake_face_engine(app_module, monkeypatch, faces_by_call: dict[int, list]):
+    """Replace the app's photo-embedding seam. *faces_by_call* maps a 0-based
+    call index (one call per accepted upload, in request order) to the face
+    dicts that photo should yield, largest face first; any other call yields
+    no faces."""
+    calls = {"n": 0}
+
+    def _fake(data: bytes) -> list[dict]:
+        faces = faces_by_call.get(calls["n"], [])
+        calls["n"] += 1
+        return faces
+
+    monkeypatch.setattr(app_module, "_embed_photo_faces", _fake)
+
+
+def _png_upload(name: str = "photo.png") -> tuple:
+    return ("files", (name, _tiny_png_bytes(), "image/png"))
+
+
+class TestApiPersonsEnroll:
+    def test_enroll_creates_person_with_normalized_mean_and_crop(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        import numpy as np
+
+        sidecar = isolated_data_dir
+        _install_fake_face_engine(
+            app_module, monkeypatch,
+            {0: [_ref_face(axis=0, crop=b"first-crop")], 1: [_ref_face(axis=1)]},
+        )
+
+        resp = client.post(
+            "/api/persons",
+            data={"name": "Cordillia Tan"},
+            files=[_png_upload("a.png"), _png_upload("b.png")],
+        )
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["person"]["name"] == "Cordillia Tan"
+        assert body["person"]["photo_count"] == 2
+        assert body["photos_used"] == 2
+        assert body["photos_skipped"] == []
+
+        person = sidecar.get_person(body["person"]["id"])
+        stored = np.frombuffer(person["embedding"], dtype=np.float32)
+        expected = np.zeros(512, dtype=np.float32)
+        expected[0] = expected[1] = 1.0 / np.sqrt(2.0)  # normalized mean of two axes
+        assert np.allclose(stored, expected, atol=1e-6)
+        assert person["crop"] == b"first-crop"
+
+    def test_enroll_reports_skipped_photos_and_still_succeeds(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        _install_fake_face_engine(
+            app_module, monkeypatch, {0: [_ref_face()]},  # call 1 yields no face
+        )
+
+        resp = client.post(
+            "/api/persons",
+            data={"name": "Cordillia Tan"},
+            files=[_png_upload("good.png"), _png_upload("empty.png")],
+        )
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["photos_used"] == 1
+        assert body["photos_skipped"] == ["empty.png"]
+        assert body["person"]["photo_count"] == 1
+
+    def test_enroll_rejects_when_no_photo_has_a_usable_face(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        _install_fake_face_engine(app_module, monkeypatch, {})
+
+        resp = client.post(
+            "/api/persons",
+            data={"name": "Cordillia Tan"},
+            files=[_png_upload("a.png")],
+        )
+
+        assert resp.status_code == 400
+        assert sidecar.list_persons() == []  # no half-created person
+
+    def test_enroll_rejects_blank_name(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        _install_fake_face_engine(app_module, monkeypatch, {0: [_ref_face()]})
+
+        resp = client.post(
+            "/api/persons", data={"name": "   "}, files=[_png_upload()],
+        )
+
+        assert resp.status_code == 400
+
+    def test_enroll_same_name_adds_photos_to_existing_person(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        import numpy as np
+
+        sidecar = isolated_data_dir
+        _install_fake_face_engine(
+            app_module, monkeypatch,
+            {0: [_ref_face(axis=0)], 1: [_ref_face(axis=1)]},
+        )
+
+        first = client.post(
+            "/api/persons", data={"name": "Cordillia Tan"}, files=[_png_upload("a.png")],
+        )
+        second = client.post(
+            "/api/persons", data={"name": "Cordillia Tan"}, files=[_png_upload("b.png")],
+        )
+
+        assert first.status_code == second.status_code == 200
+        assert second.json()["person"]["id"] == first.json()["person"]["id"]
+        persons = sidecar.list_persons()
+        assert len(persons) == 1
+        assert persons[0]["photo_count"] == 2
+        person = sidecar.get_person(persons[0]["id"])
+        stored = np.frombuffer(person["embedding"], dtype=np.float32)
+        assert stored[0] == pytest.approx(stored[1])  # mean covers both photos
+
+    def test_enroll_drops_faces_below_detection_floor(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        weak = _ref_face(det_score=0.2)
+        _install_fake_face_engine(app_module, monkeypatch, {0: [weak]})
+
+        resp = client.post(
+            "/api/persons", data={"name": "Cordillia Tan"}, files=[_png_upload("blurry.png")],
+        )
+
+        assert resp.status_code == 400  # the only photo had no usable face
+
+    def test_enroll_skips_unsupported_upload_types_without_failing(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        # The seam is only consulted for accepted image uploads, so call 0 is
+        # the png; the txt upload must be skipped before embedding.
+        _install_fake_face_engine(app_module, monkeypatch, {0: [_ref_face()]})
+
+        resp = client.post(
+            "/api/persons",
+            data={"name": "Cordillia Tan"},
+            files=[
+                ("files", ("notes.txt", b"not an image", "text/plain")),
+                _png_upload("real.png"),
+            ],
+        )
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["photos_used"] == 1
+        assert body["photos_skipped"] == ["notes.txt"]
+
+    def test_enroll_uses_the_most_prominent_face_per_photo(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        import numpy as np
+
+        sidecar = isolated_data_dir
+        # The seam contract returns faces largest-first; enrollment must use
+        # exactly the first and ignore the background face.
+        _install_fake_face_engine(
+            app_module, monkeypatch,
+            {0: [_ref_face(axis=3), _ref_face(axis=7)]},
+        )
+
+        resp = client.post(
+            "/api/persons", data={"name": "Cordillia Tan"}, files=[_png_upload()],
+        )
+
+        assert resp.status_code == 200
+        person = sidecar.get_person(resp.json()["person"]["id"])
+        stored = np.frombuffer(person["embedding"], dtype=np.float32)
+        assert stored[3] == pytest.approx(1.0)
+        assert stored[7] == pytest.approx(0.0)
+
+
+class TestApiPersonsList:
+    def test_list_empty_initially(self, app_module, isolated_data_dir, client):
+        resp = client.get("/api/persons")
+
+        assert resp.status_code == 200
+        assert resp.json() == {"persons": []}
+
+    def test_list_returns_enrolled_persons_with_photo_counts(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        _install_fake_face_engine(app_module, monkeypatch, {0: [_ref_face()]})
+        client.post(
+            "/api/persons", data={"name": "Cordillia Tan"}, files=[_png_upload()],
+        )
+
+        resp = client.get("/api/persons")
+
+        assert resp.status_code == 200
+        persons = resp.json()["persons"]
+        assert len(persons) == 1
+        assert persons[0]["name"] == "Cordillia Tan"
+        assert persons[0]["photo_count"] == 1
+        assert "embedding" not in persons[0]
+        assert "crop" not in persons[0]
+
+
+class TestApiPersonAddPhotos:
+    def test_add_photos_extends_person_and_recomputes_mean(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        import numpy as np
+
+        sidecar = isolated_data_dir
+        _install_fake_face_engine(
+            app_module, monkeypatch,
+            {0: [_ref_face(axis=0)], 1: [_ref_face(axis=1)]},
+        )
+        person_id = client.post(
+            "/api/persons", data={"name": "Cordillia Tan"}, files=[_png_upload("a.png")],
+        ).json()["person"]["id"]
+
+        resp = client.post(
+            f"/api/persons/{person_id}/photos", files=[_png_upload("b.png")],
+        )
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["person"]["photo_count"] == 2
+        assert body["photos_used"] == 1
+        person = sidecar.get_person(person_id)
+        stored = np.frombuffer(person["embedding"], dtype=np.float32)
+        assert stored[0] == pytest.approx(stored[1])
+
+    def test_add_photos_unknown_person_returns_404(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        _install_fake_face_engine(app_module, monkeypatch, {0: [_ref_face()]})
+
+        resp = client.post("/api/persons/9999/photos", files=[_png_upload()])
+
+        assert resp.status_code == 404
+
+
+class TestApiPersonDelete:
+    def test_delete_removes_person_photos_and_crop(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        _install_fake_face_engine(app_module, monkeypatch, {0: [_ref_face()]})
+        person_id = client.post(
+            "/api/persons", data={"name": "Cordillia Tan"}, files=[_png_upload()],
+        ).json()["person"]["id"]
+
+        resp = client.delete(f"/api/persons/{person_id}")
+
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True}
+        assert sidecar.list_persons() == []
+        assert sidecar.person_photo_embeddings(person_id) == []
+        assert client.get(f"/api/persons/{person_id}/crop").status_code == 404
+
+    def test_delete_unknown_person_is_ok(self, app_module, isolated_data_dir, client):
+        # Mirrors DELETE /api/collections/{id}: deleting something already
+        # gone is success, not an error the client must special-case.
+        resp = client.delete("/api/persons/9999")
+
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True}
+
+
+class TestApiPersonCrop:
+    def test_crop_serves_stored_jpeg_bytes(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        _install_fake_face_engine(
+            app_module, monkeypatch, {0: [_ref_face(crop=b"jpeg-crop-bytes")]},
+        )
+        person_id = client.post(
+            "/api/persons", data={"name": "Cordillia Tan"}, files=[_png_upload()],
+        ).json()["person"]["id"]
+
+        resp = client.get(f"/api/persons/{person_id}/crop")
+
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == "image/jpeg"
+        assert resp.content == b"jpeg-crop-bytes"
+
+    def test_crop_404_for_unknown_person(self, app_module, isolated_data_dir, client):
+        resp = client.get("/api/persons/9999/crop")
+
+        assert resp.status_code == 404
+
+    def test_crop_404_when_person_has_no_stored_crop(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        _install_fake_face_engine(
+            app_module, monkeypatch, {0: [_ref_face(crop=None)]},
+        )
+        person_id = client.post(
+            "/api/persons", data={"name": "Cordillia Tan"}, files=[_png_upload()],
+        ).json()["person"]["id"]
+
+        resp = client.get(f"/api/persons/{person_id}/crop")
+
+        assert resp.status_code == 404
+
+
+class TestApiPersonsEnrollGuards:
+    """The failure-path guards around existing persons: a failed re-enroll or
+    add-photos must never delete or degrade a person the user already has."""
+
+    def test_failed_same_name_reenroll_preserves_existing_person(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        _install_fake_face_engine(app_module, monkeypatch, {0: [_ref_face()]})
+        first = client.post(
+            "/api/persons", data={"name": "Cordillia Tan"}, files=[_png_upload()],
+        )
+        assert first.status_code == 200
+
+        # Second enrollment under the same name: every photo unusable (the
+        # fake engine yields nothing for call 1), so it fails with 400...
+        second = client.post(
+            "/api/persons", data={"name": "Cordillia Tan"}, files=[_png_upload()],
+        )
+
+        assert second.status_code == 400
+        # ...and the existing person, photos, and reference all survive.
+        persons = sidecar.list_persons()
+        assert len(persons) == 1
+        assert persons[0]["photo_count"] == 1
+        assert sidecar.get_person(persons[0]["id"])["embedding"] is not None
+
+    def test_failed_add_photos_leaves_person_untouched(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        _install_fake_face_engine(app_module, monkeypatch, {0: [_ref_face()]})
+        person_id = client.post(
+            "/api/persons", data={"name": "Cordillia Tan"}, files=[_png_upload()],
+        ).json()["person"]["id"]
+        before = sidecar.get_person(person_id)
+
+        resp = client.post(
+            f"/api/persons/{person_id}/photos", files=[_png_upload("unusable.png")],
+        )
+
+        assert resp.status_code == 400
+        after = sidecar.get_person(person_id)
+        assert after["photo_count"] == before["photo_count"] == 1
+        assert after["embedding"] == before["embedding"]
+
+    def test_enroll_trims_name_and_merges_with_existing(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        _install_fake_face_engine(
+            app_module, monkeypatch, {0: [_ref_face(axis=0)], 1: [_ref_face(axis=1)]},
+        )
+        first = client.post(
+            "/api/persons", data={"name": "Cordillia Tan"}, files=[_png_upload("a.png")],
+        )
+        second = client.post(
+            "/api/persons", data={"name": "  Cordillia Tan  "}, files=[_png_upload("b.png")],
+        )
+
+        assert second.json()["person"]["id"] == first.json()["person"]["id"]
+        persons = sidecar.list_persons()
+        assert len(persons) == 1
+        assert persons[0]["photo_count"] == 2
+
+
+class TestEmbedPhotoFaces:
+    """Direct coverage for the real photo-embedding seam (the M1 review's
+    _detect_faces lesson applied here): everything monkeypatched away in the
+    endpoint tests (decode, largest-first ordering, crop production, the
+    empty-buffer guard) runs for real against a stub analyzer, so the suite
+    never needs models but the only nontrivial math is still pinned."""
+
+    class _StubFace:
+        def __init__(self, bbox, det_score=0.9):
+            import numpy as np
+
+            self.bbox = bbox
+            self.det_score = det_score
+            self.normed_embedding = np.full(512, 0.1, dtype=np.float32)
+
+    def _stub_analyzer(self, app_module, monkeypatch, faces):
+        class _Stub:
+            def get(self, img):
+                return list(faces)
+
+        monkeypatch.setattr(app_module, "_face_analyzer", lambda: _Stub())
+
+    def _rgba_png_bytes(self) -> bytes:
+        """A real 160x90 RGBA PNG (the provided reference photos' shape),
+        encoded with cv2 so imdecode exercises its real 4-channel path."""
+        import cv2
+        import numpy as np
+
+        img = np.zeros((90, 160, 4), dtype=np.uint8)
+        img[:, :, 3] = 255
+        ok, encoded = cv2.imencode(".png", img)
+        assert ok
+        return encoded.tobytes()
+
+    def test_decodes_rgba_and_orders_faces_largest_first(
+        self, app_module, isolated_data_dir, monkeypatch
+    ):
+        small = self._StubFace(bbox=(0.0, 0.0, 20.0, 20.0), det_score=0.95)
+        large = self._StubFace(bbox=(40.0, 10.0, 120.0, 80.0), det_score=0.7)
+        self._stub_analyzer(app_module, monkeypatch, [small, large])
+
+        faces = app_module._embed_photo_faces(self._rgba_png_bytes())
+
+        assert len(faces) == 2
+        assert faces[0]["det_score"] == 0.7  # the larger face leads
+        assert faces[1]["det_score"] == 0.95
+        assert faces[0]["embedding"].dtype.name == "float32"
+        assert faces[0]["crop"]  # a real JPEG crop was produced
+        assert faces[0]["crop"][:2] == b"\xff\xd8"  # JPEG magic
+
+    def test_empty_upload_bytes_yield_no_faces(
+        self, app_module, isolated_data_dir, monkeypatch
+    ):
+        # Regression: cv2.imdecode RAISES on an empty buffer (it does not
+        # return None), which used to 500 the enrollment endpoint and leave
+        # a half-created person behind.
+        self._stub_analyzer(
+            app_module, monkeypatch, [self._StubFace(bbox=(0.0, 0.0, 10.0, 10.0))]
+        )
+
+        assert app_module._embed_photo_faces(b"") == []
+
+    def test_undecodable_bytes_yield_no_faces(
+        self, app_module, isolated_data_dir, monkeypatch
+    ):
+        self._stub_analyzer(
+            app_module, monkeypatch, [self._StubFace(bbox=(0.0, 0.0, 10.0, 10.0))]
+        )
+
+        assert app_module._embed_photo_faces(b"definitely not an image") == []

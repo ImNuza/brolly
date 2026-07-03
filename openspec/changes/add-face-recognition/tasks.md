@@ -21,11 +21,11 @@ Each milestone ends with an independent spec-and-quality review, verification on
 
 ## 3. Person library API (M2)
 
-- [ ] 3.1 Tests first: `POST /api/persons` multipart with a fake face engine covering successful enrollment, per-photo skip reporting, zero-usable-photos 400, same-name enrollment merging into the existing person, and RGBA/grayscale photo conversion; `GET /api/persons` listing; `POST /api/persons/{id}/photos` extending and recomputing the mean; `DELETE /api/persons/{id}` cascading
-- [ ] 3.2 Implement the person endpoints in app.py: in-memory photo decode, largest-face selection, per-photo embeddings plus normalized mean, small JPEG crop stored for display, lazy resident FaceAnalysis shared by all face endpoints
-- [ ] 3.3 Independent spec-and-quality review of milestone 2; fix findings
-- [ ] 3.4 Verify with the real model: enroll Cordillia Tan through the API from `docs/face/Cordillia Tan/` and confirm all five photos embed (any skips visible in the response)
-- [ ] 3.5 Commit milestone 2
+- [x] 3.1 Tests first: `POST /api/persons` multipart with a fake face engine covering successful enrollment, per-photo skip reporting, zero-usable-photos 400, same-name enrollment merging into the existing person, and RGBA/grayscale photo conversion; `GET /api/persons` listing; `POST /api/persons/{id}/photos` extending and recomputing the mean; `DELETE /api/persons/{id}` cascading (17 tests, red first)
+- [x] 3.2 Implement the person endpoints in app.py: in-memory photo decode, largest-face selection, per-photo embeddings plus normalized mean, small JPEG crop stored for display, lazy resident FaceAnalysis shared by all face endpoints
+- [x] 3.3 Independent spec-and-quality review of milestone 2; fix findings. Verdict was FIX-FIRST with one blocker and four should-fixes, all addressed: empty-byte uploads are guarded (cv2.imdecode raises on an empty buffer; previously a 500 that orphaned a half-created person), the enrollment endpoints became sync handlers so first-touch model loads run in the threadpool instead of blocking the event loop, cleanup of a failed new enrollment now catches any exception, add-photos backfills a missing display crop, and new tests pin the failed-re-enroll and failed-add-photos guards, name trimming, plus the real _embed_photo_faces seam (RGBA decode, largest-first, crop bytes, empty-buffer regression). Suite: 349 passed
+- [x] 3.4 Verify with the real model: enroll Cordillia Tan through the API from `docs/face/Cordillia Tan/` and confirm all five photos embed (any skips visible in the response). All 5 used, 0 skipped, 5 per-photo embeddings plus a 2,048-byte mean stored, and the served crop visually confirmed as her portrait
+- [x] 3.5 Commit milestone 2
 
 ## 4. Face search API (M3)
 
