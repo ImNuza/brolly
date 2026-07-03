@@ -249,19 +249,23 @@ class LocalEmbedder(BaseEmbedder):
             else:
                 load_kwargs["torch_dtype"] = dtype
 
-            self._model = _Qwen3VLForEmbedding.from_pretrained(
+            model = _Qwen3VLForEmbedding.from_pretrained(
                 self._model_name, **load_kwargs,
             )
             if quantization_config is None:
-                self._model = self._model.to(device)
-            self._model.eval()
-            self._patch_rope_index(torch)
+                model = model.to(device)
+            model.eval()
+            self._patch_rope_index(model, torch)
+            # Assign last: if any step above fails, self._model stays None so
+            # the next call retries a full load instead of reusing a model
+            # that is on the wrong device or missing the rope-index patch.
+            self._model = model
             print(f"Model loaded on {device}", file=sys.stderr)
 
         except Exception as e:
             raise LocalModelError(f"Failed to load {self._model_name}: {e}") from e
 
-    def _patch_rope_index(self, torch):
+    def _patch_rope_index(self, model, torch):
         """Work around a transformers 5.3.0 bug in Qwen3VLModel.get_rope_index.
 
         The Qwen3-VL processor interleaves timestamp text between each frame
@@ -281,7 +285,7 @@ class LocalEmbedder(BaseEmbedder):
         activates only on a run/row mismatch, and leaves the call untouched
         (original failure mode) if the expansion would not line up either.
         """
-        inner = self._model.model
+        inner = model.model
         orig_get_rope_index = inner.get_rope_index
 
         def patched_get_rope_index(
@@ -314,6 +318,17 @@ class LocalEmbedder(BaseEmbedder):
                             expanded,
                             dtype=video_grid_thw.dtype,
                             device=video_grid_thw.device,
+                        )
+                    else:
+                        # A layout the expansion cannot explain: leave the
+                        # call untouched (the original error will fire) but
+                        # say why, so the failure is self-explaining.
+                        print(
+                            "Warning: rope-index workaround declined: "
+                            f"{video_runs} video token runs vs "
+                            f"{video_grid_thw.shape[0]} grid rows "
+                            f"({len(expanded)} after frame expansion)",
+                            file=sys.stderr,
                         )
             return orig_get_rope_index(
                 input_ids,
