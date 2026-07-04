@@ -812,6 +812,64 @@
   }
   .take-row .take-score { font-family: var(--mono); font-size: 11px; color: var(--faint); flex: none; }
 
+  /* CapCut bin: reuses the .sidebar drawer chassis, .take-row rows, and the
+     .enroll-overlay/.enroll-card modal for the confirm step. */
+  .icon-btn.in-bin { color: var(--accent-2); border-color: var(--accent-2); background: var(--accent-soft); }
+  .collections-btn.drift { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+  /* The bin drawer is non-modal: a transparent, click-through backdrop so the
+     results grid stays visible and a card can be dragged from it into the
+     drawer. Closed via the X or Escape, not a backdrop click. */
+  #capcutOverlay { background: transparent; backdrop-filter: none; pointer-events: none; }
+  #capcutOverlay .sidebar { pointer-events: auto; }
+  .capcut-hint { font-size: 12px; color: var(--faint); line-height: 1.5; margin-bottom: 16px; }
+  .capcut-lbl { font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--faint); margin-bottom: 7px; }
+  .capcut-picker { display: flex; gap: 8px; margin-bottom: 14px; }
+  .capcut-picker select {
+    flex: 1; font-family: var(--sans); font-size: 13px; color: var(--text);
+    background: var(--bg-3); border: 1px solid var(--line-2); border-radius: 8px;
+    padding: 9px 10px; outline: none;
+  }
+  .capcut-picker select:focus { border-color: var(--accent); }
+  .capcut-picker select:disabled { opacity: 0.6; }
+  .capcut-refresh {
+    font-family: var(--mono); font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase;
+    color: var(--muted); background: var(--bg-3); border: 1px solid var(--line-2);
+    border-radius: 8px; padding: 0 12px; cursor: pointer;
+  }
+  .capcut-refresh:hover { color: var(--text); border-color: var(--accent); }
+  .capcut-status { display: flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 11.5px; color: var(--muted); margin-bottom: 16px; min-height: 16px; }
+  .capcut-status .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); flex: none; }
+  .capcut-status.good .dot { background: var(--accent-2); }
+  .capcut-status.drift .dot, .capcut-status.open .dot { background: var(--accent); }
+  .capcut-bin-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 16px; }
+  .cbin-row .cbin-x {
+    flex: none; width: 24px; height: 24px; border-radius: 6px; display: grid; place-items: center;
+    color: var(--faint); background: transparent; border: none; cursor: pointer; transition: all 0.16s ease;
+  }
+  .cbin-row .cbin-x:hover { color: var(--accent); background: rgba(255,106,43,0.15); }
+  .cbin-row.gone { opacity: 0.5; }
+  .cbin-badge {
+    font-family: var(--mono); font-size: 9px; letter-spacing: 0.05em; text-transform: uppercase;
+    color: var(--accent-2); border: 1px solid var(--accent-2); border-radius: 5px; padding: 1px 5px; flex: none;
+  }
+  .capcut-sync-btn { width: 100%; }
+  .capcut-undo {
+    display: block; width: 100%; text-align: center; margin-top: 10px;
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+    background: none; border: none; cursor: pointer; text-decoration: underline;
+  }
+  .capcut-undo:hover { color: var(--accent); }
+  .capcut-empty { font-size: 13px; color: var(--muted); line-height: 1.55; padding: 8px 2px 16px; }
+  .sidebar.drop-active { outline: 2px dashed var(--accent); outline-offset: -8px; background: var(--accent-soft); }
+  /* Confirm modal: above the (non-modal) drawer, wider than the enroll card. */
+  #capcutConfirmOverlay { z-index: 60; }
+  .capcut-confirm-card { max-width: 460px; width: min(460px, 92vw); text-align: left; }
+  .capcut-confirm-card .cc-warn { color: var(--accent-2); font-weight: 500; }
+  .cc-lists { max-height: 40vh; overflow-y: auto; display: none; flex-direction: column; gap: 12px; margin: 8px 0 4px; }
+  .cc-lists.open { display: flex; }
+  .cc-group-lbl { font-family: var(--mono); font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--faint); margin-bottom: 5px; }
+  .cc-group { display: flex; flex-direction: column; gap: 5px; }
+
   /* States */
   .state { text-align: center; padding: 80px 20px; color: var(--faint); }
   .state .big { font-family: var(--serif); font-style: italic; font-size: 30px; color: var(--muted); margin-bottom: 10px; }
@@ -893,6 +951,7 @@
         <div style="display:flex; gap:8px;">
           <button class="select-btn" id="selectModeBtn" type="button" title="Select clips to export to an editor">Select</button>
           <button class="collections-btn" id="collectionsBtn" type="button">Collections</button>
+          <button class="collections-btn" id="capcutBinBtn" type="button" title="Stage clips, then mirror them into a CapCut project's import list">CapCut bin</button>
           <button class="reindex-btn" id="settingsBtn" type="button" title="Choose which folder Brolly indexes">Folder</button>
           <button class="reindex-btn" id="reindex">Re-index</button>
         </div>
@@ -1016,6 +1075,38 @@
     </div>
   </div>
 
+  <div class="sidebar-overlay" id="capcutOverlay">
+    <div class="sidebar" id="capcutSidebar">
+      <div class="sidebar-head">
+        <h2>CapCut bin</h2>
+        <button class="sidebar-close" id="capcutClose"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      </div>
+      <div class="capcut-hint">Add clips here, pick a project, then Sync makes CapCut's import list match this bin exactly. Your timeline is never touched.</div>
+      <div class="capcut-lbl">Project</div>
+      <div class="capcut-picker">
+        <select id="capcutProject"></select>
+        <button class="capcut-refresh" id="capcutRefresh" type="button" title="Re-check CapCut (e.g. after closing a project)">Refresh</button>
+      </div>
+      <div class="capcut-status" id="capcutStatus"><span class="dot"></span><span id="capcutStatusText">Checking CapCut…</span></div>
+      <div class="capcut-bin-list" id="capcutBinList"></div>
+      <button class="btn primary capcut-sync-btn" id="capcutSyncBtn" type="button" disabled>In sync</button>
+      <button class="capcut-undo" id="capcutUndoBtn" type="button" style="display:none;">Undo last sync</button>
+    </div>
+  </div>
+
+  <div class="enroll-overlay" id="capcutConfirmOverlay">
+    <div class="enroll-card capcut-confirm-card">
+      <h3 id="ccTitle">Review this sync</h3>
+      <p id="ccSummary"></p>
+      <button class="btn" id="ccShow" type="button" style="margin-bottom:4px;">Show them</button>
+      <div class="cc-lists" id="ccLists"></div>
+      <div class="enroll-acts">
+        <button class="btn" id="ccCancel" type="button">Cancel</button>
+        <button class="btn primary" id="ccConfirm" type="button">Sync</button>
+      </div>
+    </div>
+  </div>
+
   <div class="add-popover" id="addPopover">
     <div class="apop-list" id="apopList"></div>
     <div class="apop-new">
@@ -1129,6 +1220,18 @@
   // favorited on later searches (including a card re-render triggered by a
   // fresh search after the toggle).
   let favoritedFiles = new Set();
+
+  // CapCut bin membership, mirrored like favoritedFiles so a card shows its
+  // in-bin state without a per-card round trip. capcutBinResults keeps the
+  // full rows for the drawer; capcutProjects/capcutTarget drive the picker
+  // (target remembered in localStorage so a returning user lands on the same
+  // project). capcutLastPreview is the most recent dry-run diff, reused by the
+  // Sync button so a click doesn't recompute before opening the confirm step.
+  let capcutBinFiles = new Set();
+  let capcutBinResults = [];
+  let capcutProjects = [];
+  let capcutTarget = localStorage.getItem("capcutTarget") || null;
+  let capcutLastPreview = null;
 
   // Export selection: whether select mode is on (checkboxes visible on
   // cards) and which clips are currently picked, keyed by file path so
@@ -1900,6 +2003,7 @@
           '<span class="acts">' +
             '<button class="icon-btn' + (favoritedFiles.has(res.file) ? ' favorited' : '') + '" title="Favorite" data-act="favorite"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.29 1.51 4.04 3 5.5l7 7Z"/></svg></button>' +
             '<button class="icon-btn" title="Add to collection" data-act="add-to-collection"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button>' +
+            '<button class="icon-btn' + (capcutBinFiles.has(res.file) ? ' in-bin' : '') + '" title="Add to CapCut bin" data-act="add-to-bin"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M12 8v8M8 12h8"/></svg></button>' +
             // The button stays in the DOM either way (so the unconditional
             // querySelector(...).addEventListener(...) below never hits a
             // null element) but is hidden and inert when hideFindSimilar is
@@ -1950,6 +2054,10 @@
       card.querySelector('[data-act="add-to-collection"]').addEventListener("click", (e) => {
         e.stopPropagation();
         openAddPopover(res, e.currentTarget);
+      });
+      card.querySelector('[data-act="add-to-bin"]').addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleBin(res.file, e.currentTarget);
       });
       // Only present in the DOM when collectionContext is set (see the
       // conditional markup above), so this is guarded the same way the
@@ -2147,6 +2255,262 @@
       btn.classList.toggle("favorited", !wasFavorited);
     } catch (e) { toast("Could not update favorite"); }
   }
+
+  // ---------------------------------------------------------------------
+  // CapCut bin: stage clips from search, then mirror them into one CapCut
+  // project's media panel. The destructive sync is preview-first (a confirm
+  // dialog shows exactly what will be added/removed, flagging clips the user
+  // added inside CapCut) and reversible (Undo restores the pre-sync state).
+  // ---------------------------------------------------------------------
+
+  function ccEsc(s) { const d = document.createElement("div"); d.textContent = s == null ? "" : String(s); return d.innerHTML; }
+
+  async function loadCapcutBin() {
+    try {
+      const r = await fetch("/api/capcut/bin");
+      const data = await r.json();
+      capcutBinResults = data.results || [];
+      capcutBinFiles = new Set(capcutBinResults.map((res) => res.file));
+    } catch (e) { /* bin is a nice-to-have; leave it empty */ }
+    updateCapcutBinBtn();
+  }
+
+  function updateCapcutBinBtn() {
+    const n = capcutBinFiles.size;
+    $("capcutBinBtn").textContent = n ? ("CapCut bin · " + n) : "CapCut bin";
+  }
+
+  function updateDriftGlow(drifted) {
+    $("capcutBinBtn").classList.toggle("drift", !!drifted);
+  }
+
+  async function toggleBin(file, btn) {
+    const inBin = capcutBinFiles.has(file);
+    try {
+      const r = await fetch("/api/capcut/bin/" + (inBin ? "remove" : "add"), {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ file }),
+      });
+      if (!r.ok) {
+        const d = await r.json().catch(() => ({}));
+        toast(d.detail || "Couldn't update the CapCut bin");
+        return;
+      }
+      if (inBin) { capcutBinFiles.delete(file); toast("Removed from CapCut bin"); }
+      else { capcutBinFiles.add(file); toast("Added to CapCut bin"); }
+      if (btn) btn.classList.toggle("in-bin", !inBin);
+      updateCapcutBinBtn();
+      if ($("capcutOverlay").classList.contains("open")) {
+        await loadCapcutBin(); renderCapcutBin(); refreshCapcutStatus();
+      }
+    } catch (e) { toast("Couldn't update the CapCut bin"); }
+  }
+
+  function renderCapcutBin() {
+    const list = $("capcutBinList");
+    if (!capcutBinResults.length) {
+      list.innerHTML = '<div class="capcut-empty">Nothing in the bin yet. Search your footage, then tap the + on a clip (or drag it here).</div>';
+      return;
+    }
+    list.innerHTML = "";
+    capcutBinResults.forEach((res) => {
+      const row = document.createElement("div");
+      row.className = "take-row cbin-row" + (res.exists === false ? " gone" : "");
+      row.innerHTML =
+        '<img loading="lazy" src="' + res.thumb + '" alt="" />' +
+        '<span class="take-name">' + res.filename + '</span>' +
+        (res.exists === false ? '<span class="take-score">offline</span>' : '') +
+        '<button class="cbin-x" title="Remove from bin"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>';
+      row.querySelector(".cbin-x").addEventListener("click", async () => {
+        try {
+          await fetch("/api/capcut/bin/remove", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ file: res.file }),
+          });
+        } catch (e) { /* fall through to a reload, which reflects reality */ }
+        capcutBinFiles.delete(res.file);
+        updateCapcutBinBtn();
+        await loadCapcutBin(); renderCapcutBin(); refreshCapcutStatus();
+      });
+      list.appendChild(row);
+    });
+  }
+
+  async function loadCapcutProjects() {
+    const sel = $("capcutProject");
+    try {
+      const r = await fetch("/api/capcut/projects");
+      const data = await r.json();
+      capcutProjects = data.projects || [];
+      if (!capcutProjects.length) {
+        sel.innerHTML = "";
+        const o = document.createElement("option");
+        o.value = ""; o.textContent = data.error ? "No CapCut projects found" : "No CapCut projects found";
+        sel.appendChild(o);
+        sel.disabled = true;
+        capcutTarget = null;
+        return;
+      }
+      sel.disabled = false;
+      sel.innerHTML = "";
+      capcutProjects.forEach((p) => {
+        const o = document.createElement("option");
+        o.value = p.name;
+        o.textContent = p.name + (p.open ? "  ● open" : "");
+        sel.appendChild(o);
+      });
+      // Keep the remembered target if it still exists, else the most-recent
+      // CLOSED project (sync only works on a closed one), else the newest.
+      const names = capcutProjects.map((p) => p.name);
+      if (!capcutTarget || !names.includes(capcutTarget)) {
+        const closed = capcutProjects.find((p) => !p.open);
+        capcutTarget = (closed || capcutProjects[0]).name;
+      }
+      sel.value = capcutTarget;
+    } catch (e) {
+      sel.innerHTML = "";
+      const o = document.createElement("option");
+      o.value = ""; o.textContent = "Couldn't reach CapCut";
+      sel.appendChild(o);
+      sel.disabled = true;
+    }
+  }
+
+  async function refreshCapcutStatus() {
+    const statusEl = $("capcutStatus"), textEl = $("capcutStatusText"), syncBtn = $("capcutSyncBtn");
+    const setStatus = (cls, text) => { statusEl.className = "capcut-status " + cls; textEl.textContent = text; };
+    capcutLastPreview = null;
+    if (!capcutTarget) { setStatus("", "Pick a CapCut project"); syncBtn.disabled = true; syncBtn.textContent = "Sync to CapCut"; return; }
+    setStatus("", "Checking CapCut…"); syncBtn.disabled = true; syncBtn.textContent = "Checking…";
+    try {
+      const r = await fetch("/api/capcut/preview", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ draft: capcutTarget }),
+      });
+      const preview = await r.json().catch(() => ({}));
+      if (!r.ok) { setStatus("", preview.detail || "Couldn't check this project"); syncBtn.disabled = true; syncBtn.textContent = "Sync to CapCut"; return; }
+      if (preview.open) {
+        setStatus("open", capcutTarget + " is open in CapCut");
+        syncBtn.disabled = true; syncBtn.textContent = "Close it in CapCut to sync";
+        updateDriftGlow(true);
+        return;
+      }
+      capcutLastPreview = preview;
+      const add = preview.counts.add, remove = preview.counts.remove;
+      if (add === 0 && remove === 0) {
+        setStatus("good", "In sync with " + capcutTarget);
+        syncBtn.disabled = true; syncBtn.textContent = "In sync";
+        updateDriftGlow(false);
+      } else {
+        const parts = [];
+        if (add) parts.push(add + " to add");
+        if (remove) parts.push(remove + " to remove");
+        setStatus("drift", parts.join(", "));
+        syncBtn.disabled = false;
+        syncBtn.textContent = "Sync — " + (add ? "add " + add : "") + (add && remove ? ", " : "") + (remove ? "remove " + remove : "");
+        updateDriftGlow(true);
+      }
+    } catch (e) { setStatus("", "Couldn't reach CapCut"); syncBtn.disabled = true; syncBtn.textContent = "Sync to CapCut"; }
+  }
+
+  function onCapcutSyncClick() {
+    const preview = capcutLastPreview;
+    if (!preview || (preview.counts.add === 0 && preview.counts.remove === 0)) return;
+    // Only additions? Nothing can be lost, so skip the confirm and sync.
+    if (preview.counts.remove > 0) openSyncConfirm(preview);
+    else doCapcutSync(preview);
+  }
+
+  function ccDiffGroup(label, items) {
+    const wrap = document.createElement("div");
+    wrap.className = "cc-group";
+    const lbl = document.createElement("div"); lbl.className = "cc-group-lbl"; lbl.textContent = label;
+    wrap.appendChild(lbl);
+    items.forEach((res) => {
+      const row = document.createElement("div");
+      row.className = "take-row cbin-row";
+      row.innerHTML =
+        '<img loading="lazy" src="' + res.thumb + '" alt="" />' +
+        '<span class="take-name">' + res.filename + '</span>' +
+        (res.origin === "capcut" ? '<span class="cbin-badge">from CapCut</span>' : '');
+      wrap.appendChild(row);
+    });
+    return wrap;
+  }
+
+  function openSyncConfirm(preview) {
+    const add = preview.counts.add, remove = preview.counts.remove, fromCC = preview.counts.remove_from_capcut;
+    const emptyBin = preview.bin_count === 0;
+    const listsEl = $("ccLists");
+    listsEl.classList.remove("open"); listsEl.innerHTML = ""; $("ccShow").textContent = "Show them";
+    if (emptyBin) {
+      $("ccTitle").textContent = "Empty CapCut's import list?";
+      $("ccSummary").innerHTML =
+        '<span class="cc-warn">The bin is empty, so syncing removes all ' + remove + ' clip' + (remove === 1 ? "" : "s") +
+        ' from ' + ccEsc(capcutTarget) + (fromCC ? ", including " + fromCC + " you added inside CapCut" : "") + '.</span> ' +
+        "Your CapCut timeline is not touched — only the list of source clips.";
+      $("ccConfirm").textContent = "Yes, empty it";
+    } else {
+      $("ccTitle").textContent = "Review this sync";
+      $("ccSummary").innerHTML =
+        "Sync will add " + add + " clip" + (add === 1 ? "" : "s") + " and remove " + remove + " from " + ccEsc(capcutTarget) + "." +
+        (fromCC ? ' <span class="cc-warn">' + fromCC + " of those " + (fromCC === 1 ? "is a clip" : "are clips") + " you added inside CapCut.</span>" : "");
+      $("ccConfirm").textContent = "Sync";
+    }
+    listsEl.appendChild(ccDiffGroup("Adding (" + add + ")", preview.to_add));
+    listsEl.appendChild(ccDiffGroup("Removing (" + remove + ")", preview.to_remove));
+    $("ccConfirm").onclick = () => { closeSyncConfirm(); doCapcutSync(preview); };
+    $("capcutConfirmOverlay").classList.add("open");
+    $("ccCancel").focus();  // default to the safe action, never Sync
+  }
+
+  function closeSyncConfirm() { $("capcutConfirmOverlay").classList.remove("open"); }
+
+  function ccSummary(added, removed) {
+    const parts = [];
+    if (added) parts.push("added " + added);
+    if (removed) parts.push("removed " + removed);
+    return parts.length ? parts.join(", ") : "no changes";
+  }
+
+  async function doCapcutSync(preview) {
+    const syncBtn = $("capcutSyncBtn");
+    syncBtn.disabled = true; syncBtn.textContent = "Syncing…";
+    const removeIds = (preview.to_remove || []).map((r) => r.id);
+    try {
+      const r = await fetch("/api/capcut/sync", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ draft: capcutTarget, token: preview.token, remove_ids: removeIds }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) { toast(d.detail || "Sync failed"); refreshCapcutStatus(); return; }
+      toast("CapCut updated — " + ccSummary(d.added, d.removed));
+      $("capcutUndoBtn").style.display = "block";
+      refreshCapcutStatus();
+    } catch (e) { toast("Sync failed"); refreshCapcutStatus(); }
+  }
+
+  async function capcutUndo() {
+    try {
+      const r = await fetch("/api/capcut/undo", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ draft: capcutTarget }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) { toast(d.detail || "Couldn't undo"); return; }
+      toast("Reverted — " + capcutTarget + " is back to how it was");
+      $("capcutUndoBtn").style.display = "none";
+      refreshCapcutStatus();
+    } catch (e) { toast("Couldn't undo"); }
+  }
+
+  function openCapcutDrawer() {
+    $("capcutOverlay").classList.add("open");
+    $("capcutUndoBtn").style.display = "none";
+    loadCapcutBin().then(renderCapcutBin);
+    loadCapcutProjects().then(refreshCapcutStatus);
+  }
+  function closeCapcutDrawer() { $("capcutOverlay").classList.remove("open"); }
 
   // ---------------------------------------------------------------------
   // Export to editor: multi-select clips across one or more searches, then
@@ -3281,6 +3645,53 @@
   $("newCollectionBtn").onclick = createCollectionFromSidebar;
   $("newCollectionName").addEventListener("keydown", (e) => { if (e.key === "Enter") createCollectionFromSidebar(); });
 
+  // CapCut bin drawer + confirm dialog.
+  $("capcutBinBtn").onclick = openCapcutDrawer;
+  $("capcutClose").onclick = closeCapcutDrawer;
+  $("capcutRefresh").onclick = () => loadCapcutProjects().then(refreshCapcutStatus);
+  $("capcutProject").addEventListener("change", (e) => {
+    capcutTarget = e.target.value || null;
+    if (capcutTarget) localStorage.setItem("capcutTarget", capcutTarget);
+    refreshCapcutStatus();
+  });
+  $("capcutSyncBtn").onclick = onCapcutSyncClick;
+  $("capcutUndoBtn").onclick = capcutUndo;
+  $("ccShow").onclick = () => {
+    const l = $("ccLists");
+    l.classList.toggle("open");
+    $("ccShow").textContent = l.classList.contains("open") ? "Hide" : "Show them";
+  };
+  $("ccCancel").onclick = closeSyncConfirm;
+  $("capcutConfirmOverlay").addEventListener("click", (e) => { if (e.target === $("capcutConfirmOverlay")) closeSyncConfirm(); });
+  // Drag a result card onto the open drawer to add it. A drop INSIDE the page
+  // fires no final dragleave, so the drag-out hand-off (which only acts on
+  // dragDepth === 0) stays suppressed — the two gestures never collide.
+  const capcutSidebarEl = $("capcutSidebar");
+  capcutSidebarEl.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    capcutSidebarEl.classList.add("drop-active");
+  });
+  capcutSidebarEl.addEventListener("dragleave", (e) => {
+    if (!capcutSidebarEl.contains(e.relatedTarget)) capcutSidebarEl.classList.remove("drop-active");
+  });
+  capcutSidebarEl.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    capcutSidebarEl.classList.remove("drop-active");
+    const file = e.dataTransfer.getData("text/plain");
+    if (!file) return;
+    if (capcutBinFiles.has(file)) { toast("Already in the bin"); return; }
+    try {
+      const r = await fetch("/api/capcut/bin/add", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ file }),
+      });
+      if (!r.ok) { const d = await r.json().catch(() => ({})); toast(d.detail || "Couldn't add to the bin"); return; }
+      capcutBinFiles.add(file); toast("Added to CapCut bin"); updateCapcutBinBtn();
+      await loadCapcutBin(); renderCapcutBin(); refreshCapcutStatus();
+    } catch (err) { toast("Couldn't add to the bin"); }
+  });
+
   $("enrollBtn").onclick = openEnrollModal;
   $("enrollCancel").onclick = closeEnrollModal;
   $("enrollSubmit").onclick = submitEnroll;
@@ -3311,7 +3722,7 @@
     if (popover.contains(e.target) || e.target.closest('[data-act="add-to-collection"]')) return;
     closeAddPopover();
   });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeAddPopover(); closeSidebar(); closeEnrollModal(); closeNameFaceDialog(); closeSettings(); } });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeAddPopover(); closeSidebar(); closeEnrollModal(); closeNameFaceDialog(); closeSettings(); closeCapcutDrawer(); closeSyncConfirm(); } });
   $("settingsOverlay").addEventListener("click", (e) => { if (e.target === $("settingsOverlay")) closeSettings(); });
 
   // If an index is already running when the page loads (e.g. it was kicked
@@ -3319,6 +3730,7 @@
   refreshStatus().then((running) => { if (running) startReindexPoll(); });
   loadFolders();
   loadFavorites();
+  loadCapcutBin();  // so a card's in-bin state is right on the first search
   $("q").focus();
 </script>
 </body>
