@@ -211,6 +211,33 @@ Before exporting, choose how the folder should hold the clips:
 
 Exports go to `~/broll-exports` by default (change it with `BROLL_EXPORT_DIR`).
 
+**Mirror a CapCut project's import list with a bin.** Brolly's search is more
+powerful than CapCut's, so you can curate clips here and have them show up in
+CapCut. Click **CapCut bin** in the header to open the bin, then add clips to
+it — either with the small **+** on any result, or by dragging a result onto
+the open bin. Pick the CapCut project you want at the top of the bin, then
+click **Sync to CapCut**: CapCut's import list (its media panel) is made to
+match the bin exactly — new clips are added, and clips no longer in the bin are
+removed.
+
+It is built to be safe:
+
+- **You see everything before it happens.** Whenever a sync would remove
+  anything, Brolly shows you the exact list first and waits for you to confirm.
+  Clips you imported inside CapCut yourself are flagged clearly.
+- **Your edit is never touched.** Only the import list changes. Clips already
+  on your timeline stay there, and are never removed even if they are not in
+  the bin.
+- **Undo.** After a sync, an **Undo last sync** link puts the project back
+  exactly as it was.
+- **The project must be closed in CapCut** for a sync to take (CapCut
+  overwrites an open project from memory). Brolly tells you if it is open;
+  close it, click **Refresh**, and sync. Your footage drive also has to be
+  awake — Brolly refuses rather than sync a half-available bin.
+
+The bin only ever manages video clips from your footage folder; music, images,
+and anything you added from elsewhere in CapCut are left alone.
+
 ## Good to know
 
 - Everything runs locally. Your footage never leaves the Mac, and the app makes
