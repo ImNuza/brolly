@@ -211,8 +211,20 @@ app = FastAPI(title="Brolly", lifespan=lifespan)
 # --- Helpers --------------------------------------------------------------
 
 
+def _reject_null_byte(value: str) -> None:
+    """Reject a client-supplied string with an embedded null byte before it
+    reaches any Path() construction. Path.resolve()/lstat raise ValueError
+    ("embedded null character in path") on a null byte, which would otherwise
+    surface as an unhandled 500 rather than a clean 4xx. Not reachable through
+    a real browser form field, but closed here for defense in depth so no
+    stack trace leaks to the client."""
+    if "\x00" in value:
+        raise HTTPException(status_code=400, detail="Invalid path: contains a null byte")
+
+
 def _safe_media_path(file: str) -> Path:
     """Resolve *file* and confirm it lives under FOOTAGE_ROOT (path-traversal guard)."""
+    _reject_null_byte(file)
     p = Path(file).resolve()
     try:
         p.relative_to(FOOTAGE_ROOT)
@@ -244,6 +256,7 @@ def _safe_export_name(name: str | None) -> str:
     candidate = (name or "").strip()
     if not candidate:
         return DEFAULT_EXPORT_NAME
+    _reject_null_byte(candidate)
     segment = Path(candidate).name
     if not segment or segment in (".", ".."):
         return DEFAULT_EXPORT_NAME
@@ -1223,6 +1236,7 @@ def _safe_reveal_path(file: str) -> Path:
     somewhere valid to point). Neither guard is loosened: a path outside both
     roots is still rejected exactly like before.
     """
+    _reject_null_byte(file)
     p = Path(file).resolve()
     for root in (FOOTAGE_ROOT, EXPORT_ROOT):
         try:

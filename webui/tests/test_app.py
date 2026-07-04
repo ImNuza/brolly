@@ -4831,3 +4831,38 @@ class TestM4ReviewFindings:
         assert resp.status_code == 200
         assert resp.json()["person"]["photo_count"] == 2  # reference set widened
         assert cropped == [clicked]  # chip from the clicked face only
+
+
+class TestNullByteRejection:
+    """A client-supplied path/name with an embedded null byte must be
+    rejected with a clean 4xx by the shared guards, never crash
+    Path.resolve() (which raises ValueError on a null byte) into an
+    unhandled 500. Ported from the pre-rename broll-search line of work;
+    main had no such guard. Covers the three guard seams: _safe_media_path
+    (favorites/collections/thumb/preview/similar), _safe_reveal_path
+    (reveal), and _safe_export_name (export name)."""
+
+    def test_media_path_null_byte_returns_400_not_500(
+        self, app_module, isolated_data_dir, client
+    ):
+        resp = client.post("/api/favorites", json={"file": "a\x00b"})
+        assert resp.status_code == 400
+
+    def test_reveal_path_null_byte_returns_400_not_500(self, app_module, client):
+        resp = client.post("/api/reveal", json={"file": "a\x00b"})
+        assert resp.status_code == 400
+
+    def test_export_name_null_byte_returns_400_not_500(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 0.0}], "name": "a\x00b"},
+        )
+        assert resp.status_code == 400
+
+    def test_helper_accepts_clean_string(self, app_module):
+        # A string without a null byte passes through untouched (no raise).
+        app_module._reject_null_byte("perfectly/ordinary/name.mp4")
