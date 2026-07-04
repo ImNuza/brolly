@@ -7,8 +7,8 @@ fulfilled on current Chrome/macOS — a drop into CapCut, or even Finder,
 lands nothing. Verified empirically with a native drop-target inspector;
 see the PR discussion for the pasteboard dumps.
 
-So the page calls ``POST /api/shelf`` when a card drag ends outside the
-browser window, and the server spawns this script. It puts a real
+So the page calls ``POST /api/shelf`` when a card drag ends off the Brolly
+page, and the server spawns this script. It puts a real
 ``file://`` URL on a real ``NSDraggingSession`` — byte-for-byte what a drag
 from Finder looks like, which CapCut (and everything else) accepts.
 
@@ -28,7 +28,10 @@ Two modes, decided at runtime:
 
 Environment contract (set by /api/shelf):
   SHELF_FILE   absolute path to the clip (already validated by the server)
-  SHELF_X/Y    screen point, top-left origin, where the user released
+  SHELF_X/Y    screen point, top-left origin, where the user released (the
+               server reads the OS cursor, so this is right even when the
+               browser's own coordinates are not — e.g. across two displays
+               with different pixel densities)
   SHELF_LABEL  text shown on the card (defaults to the file name)
   SHELF_AUTO   "0" to never attempt the automatic finish (default: attempt
                when the process is trusted to post events)
@@ -175,9 +178,42 @@ def _clamp_topleft(x, top, w, h):
     return x, top
 
 
+def _display_bounds():
+    """Top-left-origin (x, y, w, h) of every attached display."""
+    try:
+        err, ids, cnt = Quartz.CGGetActiveDisplayList(16, None, None)
+        if err:
+            return []
+        bounds = []
+        for did in list(ids)[:cnt]:
+            r = Quartz.CGDisplayBounds(did)
+            bounds.append((r.origin.x, r.origin.y, r.size.width, r.size.height))
+        return bounds
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _covers_whole_display(b: dict) -> bool:
+    """True when a window's bounds exactly fill one display — the signature
+    of a full-screen Space. A merely maximized window sits BELOW the menu
+    bar, so it never matches. This matters because synthetic mouse events in
+    a full-screen Space are routed to the Space's owning app, never to our
+    overlay dot — the robot's press can't grab the dot there, so auto mode
+    is doomed and must not be attempted (it would cost the user a confusing
+    ~2s pause before the card appears anyway)."""
+    return any(
+        abs(b.get("X", 1e9) - dx) <= 1
+        and abs(b.get("Y", 1e9) - dy) <= 1
+        and abs(b.get("Width", 0) - dw) <= 1
+        and abs(b.get("Height", 0) - dh) <= 1
+        for (dx, dy, dw, dh) in _display_bounds()
+    )
+
+
 def _owner_under_release_point():
     """Activate and name the app whose frontmost normal window sits under the
-    release point; return its owner name (str) or None if there is none.
+    release point; return (owner_name, is_fullscreen), both falsy if there is
+    no normal window under the point.
 
     Two facts drive this (both verified against CapCut):
 
@@ -220,8 +256,8 @@ def _owner_under_release_point():
             if target is not None and not target.isActive():
                 target.activateWithOptions_(0)
                 log(event="activated-target", pid=pid, name=name)
-        return name
-    return None
+        return name, _covers_whole_display(b)
+    return None, False
 
 
 def _is_editor(owner: str | None) -> bool:
@@ -415,10 +451,17 @@ class Controller(NSObject):
 
     def start(self):
         trusted = bool(Quartz.CGPreflightPostEventAccess())
-        owner = _owner_under_release_point()
+        owner, fullscreen = _owner_under_release_point()
         editor = _is_editor(owner)
-        log(event="start", auto_env=AUTO_OK, trusted=trusted, target=owner, editor=editor)
-        if AUTO_OK and trusted and editor:
+        log(
+            event="start",
+            auto_env=AUTO_OK,
+            trusted=trusted,
+            target=owner,
+            editor=editor,
+            fullscreen=fullscreen,
+        )
+        if AUTO_OK and trusted and editor and not fullscreen:
             self.auto_tried = True
             self.showDot()
             threading.Thread(target=self._robotFinish, daemon=True).start()

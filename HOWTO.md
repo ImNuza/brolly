@@ -134,6 +134,9 @@ not have permission to finish the drop for you, a small card appears at that
 spot instead — drag that card the last inch into CapCut and you are done. The
 card also shows up whenever the app under your cursor can't take the clip
 automatically (including Finder and the Desktop), so the drag is never lost.
+This works across monitors too: if CapCut lives on your other screen, drag
+the clip over to it and let go — Brolly checks where your mouse really is,
+so a second display never confuses it.
 
 Why the extra step exists: web browsers are not allowed to hand a real file
 to another app when you drag out of a page — the drop lands empty no matter

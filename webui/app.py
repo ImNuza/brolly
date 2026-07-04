@@ -1102,6 +1102,68 @@ def _clamp_screen_coord(v: float) -> float:
 _shelf_proc: subprocess.Popen | None = None
 _shelf_lock = threading.Lock()
 
+# A release on any of these means the drag ended back on a web page (almost
+# always Brolly's own), not on an app that should receive the file — matched
+# case-insensitively against the window owner's name.
+_BROWSER_APPS = (
+    "chrome",
+    "safari",
+    "firefox",
+    "arc",
+    "edge",
+    "brave",
+    "opera",
+    "vivaldi",
+    "orion",
+)
+
+
+def _pointer_location() -> tuple[float, float] | None:
+    """The mouse's true position in global screen points (top-left origin),
+    or None when the lookup is unavailable (non-mac / headless test runs).
+
+    Preferred over the browser-reported release point: with two displays of
+    different pixel densities Chrome reports dragend screen coordinates in
+    the wrong space (observed live: releases on a second display above the
+    laptop never counted as outside the window), while the OS cursor is
+    always right — and at the instant the page POSTs, the cursor still sits
+    where the user let go."""
+    try:
+        import Quartz  # noqa: PLC0415 — macOS-only, optional like AppKit
+
+        loc = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+        return float(loc.x), float(loc.y)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _owner_under_point(x: float, y: float) -> str | None:
+    """Name of the app owning the frontmost normal window under (x, y), or
+    None (empty desktop, or lookup unavailable). Duplicates the helper's
+    CGWindowList walk on purpose: the browser filter must run BEFORE a helper
+    process spawns, because spawning replaces (kills) a live chip from a
+    previous real hand-off."""
+    try:
+        import Quartz  # noqa: PLC0415
+
+        wins = Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionOnScreenOnly
+            | Quartz.kCGWindowListExcludeDesktopElements,
+            Quartz.kCGNullWindowID,
+        )
+        for w in wins or []:
+            if w.get("kCGWindowLayer", 1) != 0:
+                continue
+            b = w.get("kCGWindowBounds") or {}
+            if (
+                b.get("X", 1e9) <= x <= b.get("X", 0) + b.get("Width", 0)
+                and b.get("Y", 1e9) <= y <= b.get("Y", 0) + b.get("Height", 0)
+            ):
+                return w.get("kCGWindowOwnerName")
+        return None
+    except Exception:  # noqa: BLE001
+        return None
+
 
 def _reject_cross_origin(request: Request) -> None:
     """Refuse a state-changing request that carries a foreign Origin.
@@ -1123,8 +1185,9 @@ def _reject_cross_origin(request: Request) -> None:
 @app.post("/api/shelf")
 def shelf(body: ShelfBody, request: Request) -> dict:
     """Finish a drag-out natively: spawn the hand-off chip (webui/shelf.py)
-    at the screen point where the user released a card drag outside the
-    browser window.
+    at the screen point where the user released a card drag off the Brolly
+    page. The body's x/y are the browser's idea of that point, used only as
+    a fallback — the OS cursor position is authoritative.
 
     A web-page drag cannot deliver a real file to another macOS app — Chrome
     blocks file:// URLs on the drag pasteboard and never fulfils its
@@ -1149,12 +1212,24 @@ def shelf(body: ShelfBody, request: Request) -> dict:
             status_code=503,
             detail="Drag hand-off needs the macOS PyObjC packages (run: uv sync).",
         )
+    # Where did the user actually let go? Trust the OS cursor over the
+    # browser's numbers — Chrome's dragend coordinates go wrong across
+    # displays with different pixel densities — and refuse a release that
+    # landed on a browser window: the page reports every off-page release
+    # (it cannot always tell what's under the cursor), so releases back onto
+    # a web page end up here too, and acting on one would both pop a chip
+    # nobody asked for and kill a live chip from a previous real hand-off.
+    point = _pointer_location()
+    x, y = point if point is not None else (body.x, body.y)
+    owner = _owner_under_point(x, y)
+    if owner is not None and any(b in owner.lower() for b in _BROWSER_APPS):
+        return {"ok": True, "ignored": "browser"}
     log_path = sidecar.data_dir() / "shelf.log"
     env = dict(
         os.environ,
         SHELF_FILE=str(p),
-        SHELF_X=str(_clamp_screen_coord(body.x)),
-        SHELF_Y=str(_clamp_screen_coord(body.y)),
+        SHELF_X=str(_clamp_screen_coord(x)),
+        SHELF_Y=str(_clamp_screen_coord(y)),
         SHELF_LABEL=p.name,
     )
     # Serialize the read-terminate-reap-spawn-store sequence: this sync

@@ -2057,6 +2057,15 @@ class _FakeShelfProc:
 
 
 class TestApiShelf:
+    @pytest.fixture(autouse=True)
+    def _no_native_lookups(self, app_module, monkeypatch):
+        """The endpoint consults the host Mac (real cursor position, real
+        window under it); neutralize both so results don't depend on where
+        the developer's mouse happens to hover during a test run. Individual
+        tests re-patch these to exercise the real behaviors."""
+        monkeypatch.setattr(app_module, "_pointer_location", lambda: None)
+        monkeypatch.setattr(app_module, "_owner_under_point", lambda x, y: None)
+
     def _capture_popen(self, app_module, monkeypatch, spawned):
         def fake_popen(cmd, **kwargs):
             proc = _FakeShelfProc()
@@ -2195,6 +2204,51 @@ class TestApiShelf:
         )
         assert resp.status_code == 400
         assert spawned == []
+
+    def test_release_on_a_browser_window_is_ignored(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """A release that lands on a browser window is a drag that ended back
+        on a web page (usually Brolly's own): no chip may spawn, and — just
+        as important — a live chip from a previous real hand-off must be left
+        alone, since spawning replaces (kills) it."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        monkeypatch.setattr(
+            app_module, "_owner_under_point", lambda x, y: "Google Chrome"
+        )
+        live = _FakeShelfProc()
+        monkeypatch.setattr(app_module, "_shelf_proc", live)
+
+        resp = client.post("/api/shelf", json={"file": str(clip), "x": 1.0, "y": 2.0})
+
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True, "ignored": "browser"}
+        assert spawned == []
+        assert live.terminated is False
+
+    def test_native_cursor_position_overrides_browser_release_point(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """Chrome's dragend coordinates go wrong across displays with
+        different pixel densities; when the OS cursor position is available
+        it wins — including negative coordinates, which are simply a display
+        arranged above/left of the primary one."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        monkeypatch.setattr(app_module, "_pointer_location", lambda: (996.0, -704.5))
+
+        resp = client.post(
+            "/api/shelf", json={"file": str(clip), "x": 812.5, "y": 431.0}
+        )
+
+        assert resp.status_code == 200
+        assert spawned[0]["env"]["SHELF_X"] == "996.0"
+        assert spawned[0]["env"]["SHELF_Y"] == "-704.5"
 
     def test_non_json_content_type_is_rejected(
         self, app_module, footage_root, client, monkeypatch

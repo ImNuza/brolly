@@ -1448,6 +1448,21 @@
     if (e.key === "Escape") dragEscaped = true;
   });
 
+  // Is the pointer over THIS page during a drag? Standard enter/leave depth
+  // count: enter fires for the new element before leave fires for the old
+  // one, so the depth never touches 0 while the cursor stays on the page,
+  // and drops to 0 the moment the drag leaves the window. This is the
+  // primary "released off the page" signal — comparing dragend screenX/Y
+  // against the window frame breaks as soon as a second display with a
+  // different pixel density is involved (Chrome reports the coordinates in
+  // the wrong space, observed live), while enter/leave never lies about
+  // presence. Reset on dragstart so a stale count from an aborted foreign
+  // drag (e.g. a file from Finder waved over the page) can't linger.
+  let dragDepth = 0;
+  document.addEventListener("dragenter", () => { dragDepth += 1; });
+  document.addEventListener("dragleave", () => { dragDepth = Math.max(0, dragDepth - 1); });
+  document.addEventListener("drop", () => { dragDepth = 0; });
+
   function wireDragOut(el, res) {
     el.draggable = true;
     el.addEventListener("dragstart", (e) => {
@@ -1456,6 +1471,7 @@
       deactivateScrub();
       suppressClick = true;
       dragEscaped = false;
+      dragDepth = 0; // dragenter for the source element fires right after this
       const url = location.origin + "/api/file?file=" + encodeURIComponent(res.file);
       const mime = res.filename.toLowerCase().endsWith(".mov") ? "video/quicktime" : "video/mp4";
       // Chrome splits DownloadURL on ':', so a colon in the name would
@@ -1479,23 +1495,25 @@
       // The browser cannot actually deliver the file: Chrome blocks
       // file:// URLs on the drag pasteboard and never fulfils its
       // DownloadURL promise on current Chrome/macOS, so the drop above
-      // landed nothing — into CapCut, Finder, anywhere. When the drag
-      // ends outside this browser window (and wasn't Esc-cancelled), hand
-      // the release point to the server: a tiny native card finishes the
-      // drop with a real file URL, automatically when Brolly has
-      // event-posting permission, otherwise with one short manual drag.
+      // landed nothing — into CapCut, Finder, anywhere. When the drag ends
+      // off this page (and wasn't Esc-cancelled), hand it to the server: a
+      // tiny native card finishes the drop with a real file URL,
+      // automatically when Brolly has event-posting permission, otherwise
+      // with one short manual drag.
       //
-      // "Outside" is tested against the browser WINDOW frame, not the page
-      // viewport: releasing on the tab strip or title bar is outside the
-      // viewport but still on Chrome, and must NOT summon the hand-off (the
-      // robot would otherwise drop the clip back onto Chrome). screenX/Y and
-      // window.screen* are the same CSS-pixel space.
+      // "Off the page" is primarily dragDepth === 0 (the pointer left the
+      // page — reliable across displays, Spaces, and overlapping windows);
+      // the window-frame geometry stays only as a backup for a missed
+      // dragleave, since it's trustworthy solely on the browser's own
+      // display. False positives are safe: the server checks with the OS
+      // what's really under the cursor and quietly ignores a release that
+      // landed on a browser window (tab strip, another tab, this page).
       const outside =
         e.screenX < window.screenX ||
         e.screenY < window.screenY ||
         e.screenX > window.screenX + window.outerWidth ||
         e.screenY > window.screenY + window.outerHeight;
-      if (outside && !dragEscaped) {
+      if ((dragDepth === 0 || outside) && !dragEscaped) {
         fetch("/api/shelf", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
