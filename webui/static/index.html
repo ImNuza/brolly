@@ -344,6 +344,10 @@
   }
   .face-menu {
     position: absolute; z-index: 5; min-width: 150px;
+    /* The overlay is pointer-events:none so it never blocks the video
+       controls; the box re-enables clicks, and the menu must too or its
+       buttons inherit none and every click falls through to the video. */
+    pointer-events: auto;
     background: var(--bg-3); border: 1px solid var(--line-2); border-radius: 10px;
     padding: 5px; display: flex; flex-direction: column; gap: 2px;
     box-shadow: 0 18px 50px -18px rgba(0, 0, 0, 0.85);
