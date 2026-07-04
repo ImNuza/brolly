@@ -4831,3 +4831,133 @@ class TestM4ReviewFindings:
         assert resp.status_code == 200
         assert resp.json()["person"]["photo_count"] == 2  # reference set widened
         assert cropped == [clicked]  # chip from the clicked face only
+
+
+# ---------------------------------------------------------------------------
+# CapCut bin: staging clips and mirroring them into a project's media panel.
+# The engine's diff/apply logic is unit-tested in test_capcut.py; here we cover
+# the API layer — path containment, the cross-origin guard on the destructive
+# endpoints, and a full preview -> sync -> undo round-trip against a fake draft.
+# ---------------------------------------------------------------------------
+
+
+def _make_capcut_draft(monkeypatch, tmp_path, name, panel, *, store_ids=None):
+    """Build a throwaway CapCut drafts root with one closed draft and point
+    capcut.DRAFTS_ROOT at it. Returns the draft folder."""
+    from webui import capcut
+
+    drafts_root = tmp_path / "capcut_drafts"
+    draft_dir = drafts_root / name
+    draft_dir.mkdir(parents=True)
+    (draft_dir / "draft_meta_info.json").write_text(
+        json.dumps({"draft_materials": [{"type": 0, "value": panel}]})
+    )
+    ids = store_ids if store_ids is not None else [p["id"] for p in panel]
+    (draft_dir / "draft_virtual_store.json").write_text(
+        json.dumps({"draft_virtual_store": [{"type": 1, "value": [{"child_id": i, "parent_id": ""} for i in ids]}]})
+    )
+    (drafts_root / "root_meta_info.json").write_text(
+        json.dumps({"all_draft_store": [{"draft_fold_path": str(draft_dir), "draft_name": name, "tm_draft_modified": 1}]})
+    )
+    monkeypatch.setattr(capcut, "DRAFTS_ROOT", drafts_root)
+    return draft_dir
+
+
+import json  # noqa: E402 - used by the CapCut helpers below
+
+
+class TestCapcutBin:
+    def test_add_list_remove(self, app_module, footage_root, client):
+        clip = footage_root / "shot.mp4"
+        clip.write_bytes(b"v")
+        assert client.post("/api/capcut/bin/add", json={"file": str(clip)}).json()["count"] == 1
+        listing = client.get("/api/capcut/bin").json()
+        assert [r["file"] for r in listing["results"]] == [str(clip)]
+        assert client.post("/api/capcut/bin/remove", json={"file": str(clip)}).json()["count"] == 0
+
+    def test_add_rejects_path_outside_footage(self, app_module, footage_root, client, tmp_path):
+        outside = tmp_path / "elsewhere" / "x.mp4"
+        outside.parent.mkdir()
+        outside.write_bytes(b"v")
+        assert client.post("/api/capcut/bin/add", json={"file": str(outside)}).status_code == 403
+
+    def test_add_rejects_non_video(self, app_module, footage_root, client):
+        doc = footage_root / "notes.txt"
+        doc.write_bytes(b"x")
+        assert client.post("/api/capcut/bin/add", json={"file": str(doc)}).status_code == 400
+
+    def test_bin_add_cross_origin_refused(self, app_module, footage_root, client):
+        clip = footage_root / "shot.mp4"
+        clip.write_bytes(b"v")
+        resp = client.post(
+            "/api/capcut/bin/add",
+            json={"file": str(clip)},
+            headers={"Origin": "https://evil.example"},
+        )
+        assert resp.status_code == 403
+        assert client.get("/api/capcut/bin").json()["count"] == 0  # nothing added
+
+    def test_sync_cross_origin_refused(self, app_module, footage_root, client):
+        """The destructive endpoint must reject a foreign Origin, same guard as
+        the drag hand-off. Locks the security must-have for the sync path."""
+        resp = client.post(
+            "/api/capcut/sync",
+            json={"draft": "whatever", "token": "x", "remove_ids": []},
+            headers={"Origin": "https://evil.example"},
+        )
+        assert resp.status_code == 403
+
+    def test_projects_lists_closed_draft(self, app_module, footage_root, client, monkeypatch, tmp_path):
+        _make_capcut_draft(monkeypatch, tmp_path, "reel", panel=[])
+        projects = client.get("/api/capcut/projects").json()["projects"]
+        assert [p["name"] for p in projects] == ["reel"]
+        assert projects[0]["open"] is False
+
+    def test_preview_sync_undo_round_trip(self, app_module, footage_root, client, monkeypatch, tmp_path):
+        from webui import capcut
+
+        # A closed draft whose panel already holds one footage clip; the bin
+        # will hold a different one, so sync should add one and remove one.
+        old = footage_root / "old.mp4"
+        old.write_bytes(b"v")
+        new = footage_root / "new.mp4"
+        new.write_bytes(b"v")
+        draft = _make_capcut_draft(
+            monkeypatch, tmp_path, "reel",
+            panel=[{"id": "old1", "file_Path": str(old), "metetype": "video", "type": 0}],
+        )
+        monkeypatch.setattr(capcut, "probe_clip", lambda _c: {"duration": 5_000_000, "width": 1920, "height": 1080})
+
+        client.post("/api/capcut/bin/add", json={"file": str(new)})
+
+        preview = client.post("/api/capcut/preview", json={"draft": "reel"}).json()
+        assert preview["open"] is False
+        assert preview["counts"]["add"] == 1
+        assert preview["counts"]["remove"] == 1
+        # The old clip wasn't put there by Brolly, so it's flagged as a CapCut import.
+        assert preview["counts"]["remove_from_capcut"] == 1
+
+        remove_ids = [r["id"] for r in preview["to_remove"]]
+        synced = client.post(
+            "/api/capcut/sync",
+            json={"draft": "reel", "token": preview["token"], "remove_ids": remove_ids},
+        ).json()
+        assert synced == {"ok": True, "added": 1, "removed": 1}
+
+        panel = json.loads((draft / "draft_meta_info.json").read_text())["draft_materials"][0]["value"]
+        assert {i["file_Path"] for i in panel} == {str(new)}  # mirrored the bin
+
+        assert client.post("/api/capcut/undo", json={"draft": "reel"}).json()["ok"] is True
+        panel = json.loads((draft / "draft_meta_info.json").read_text())["draft_materials"][0]["value"]
+        assert {i["file_Path"] for i in panel} == {str(old)}  # back to before
+
+    def test_sync_refuses_stale_token(self, app_module, footage_root, client, monkeypatch, tmp_path):
+        _make_capcut_draft(
+            monkeypatch, tmp_path, "reel",
+            panel=[{"id": "a", "file_Path": str(footage_root / "a.mp4"), "metetype": "video", "type": 0}],
+        )
+        resp = client.post(
+            "/api/capcut/sync",
+            json={"draft": "reel", "token": "not-the-real-token", "remove_ids": []},
+        )
+        assert resp.status_code == 409
