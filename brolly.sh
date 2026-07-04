@@ -71,7 +71,11 @@ case "${1:-help}" in
     if [ -n "${BROLL_FOOTAGE:-}" ]; then export BROLL_FOOTAGE; fi
     echo "Starting Brolly at http://localhost:$PORT (Ctrl+C to stop)..."
     ( until curl -sf "http://127.0.0.1:$PORT/api/status" >/dev/null 2>&1; do sleep 1; done; open "http://localhost:$PORT" ) &
-    exec "$UV" run --extra local --extra webui uvicorn webui.app:app --host 127.0.0.1 --port "$PORT"
+    # `python -m uvicorn` (not the bare `uvicorn` script): uv guarantees
+    # `python` is this project's venv interpreter, so a venv that is missing
+    # uvicorn fails loudly instead of silently falling back to a system
+    # uvicorn on PATH running the wrong Python (which then has no fastapi).
+    exec "$UV" run --extra local --extra webui python -m uvicorn webui.app:app --host 127.0.0.1 --port "$PORT"
     ;;
   *)
     echo "Brolly: semantic search over B-roll footage"
