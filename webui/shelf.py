@@ -200,7 +200,14 @@ def _covers_whole_display(b: dict) -> bool:
     a full-screen Space are routed to the Space's owning app, never to our
     overlay dot — the robot's press can't grab the dot there, so auto mode
     is doomed and must not be attempted (it would cost the user a confusing
-    ~2s pause before the card appears anyway)."""
+    ~2s pause before the card appears anyway).
+
+    Deliberately under-detects two cases rather than risk flagging a
+    maximized window (where the robot works): full-screen on a notched
+    built-in display (the window sits below the safe-area strip, which is
+    geometrically identical to maximized-below-the-menu-bar) and Split View
+    (each window is half the display). Both degrade safely: the robot tries,
+    gets no session, releases the button, and the card appears ~2s later."""
     return any(
         abs(b.get("X", 1e9) - dx) <= 1
         and abs(b.get("Y", 1e9) - dy) <= 1

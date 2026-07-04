@@ -1461,7 +1461,9 @@
   let dragDepth = 0;
   document.addEventListener("dragenter", () => { dragDepth += 1; });
   document.addEventListener("dragleave", () => { dragDepth = Math.max(0, dragDepth - 1); });
-  document.addEventListener("drop", () => { dragDepth = 0; });
+  // (No drop listener: a successful in-page drop fires no final dragleave,
+  // so depth stays >= 1 and correctly suppresses the hand-off; zeroing on
+  // drop would turn exactly that case into a spurious server call.)
 
   function wireDragOut(el, res) {
     el.draggable = true;

@@ -1134,7 +1134,12 @@ def _pointer_location() -> tuple[float, float] | None:
     try:
         import Quartz  # noqa: PLC0415 — macOS-only, optional like AppKit
 
-        loc = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+        ev = Quartz.CGEventCreate(None)
+        if ev is None:
+            # CGEventGetLocation(None) "succeeds" with (0, 0) — the primary
+            # display's corner, not an error — so bail out explicitly.
+            return None
+        loc = Quartz.CGEventGetLocation(ev)
         return float(loc.x), float(loc.y)
     except Exception:  # noqa: BLE001
         return None
@@ -1226,6 +1231,9 @@ def shelf(body: ShelfBody, request: Request) -> dict:
     x, y = point if point is not None else (body.x, body.y)
     owner = _owner_under_point(x, y)
     if owner is not None and _is_browser(owner):
+        # Leave a trace: a wrong ignore here would otherwise look exactly
+        # like the original "drag does nothing, zero evidence" bug.
+        print(f"[webui] shelf release on browser window ({owner}) at ({x:.0f}, {y:.0f}) — ignored")
         return {"ok": True, "ignored": "browser"}
     log_path = sidecar.data_dir() / "shelf.log"
     env = dict(

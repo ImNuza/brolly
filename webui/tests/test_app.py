@@ -2030,7 +2030,8 @@ class TestApiReveal:
 
 # ---------------------------------------------------------------------------
 # /api/shelf: spawn the native drag hand-off chip at the point where the
-# user released a card drag outside the browser window (webui/shelf.py).
+# user released a card drag off the Brolly page (webui/shelf.py). The OS
+# cursor position is authoritative; the body's x/y are only a fallback.
 # ---------------------------------------------------------------------------
 
 
@@ -2228,6 +2229,42 @@ class TestApiShelf:
         assert resp.json() == {"ok": True, "ignored": "browser"}
         assert spawned == []
         assert live.terminated is False
+
+    def test_release_on_an_editor_window_still_spawns(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """The negative space of the browser filter: a release on a real
+        target (CapCut) must spawn exactly as before."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        monkeypatch.setattr(app_module, "_owner_under_point", lambda x, y: "CapCut")
+
+        resp = client.post("/api/shelf", json={"file": str(clip), "x": 1.0, "y": 2.0})
+
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True}
+        assert len(spawned) == 1
+
+    def test_owner_check_receives_the_cursor_point_not_the_body_point(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """The browser filter must judge the point the chip would actually
+        use (the OS cursor), not the browser's unreliable numbers."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        monkeypatch.setattr(app_module, "_pointer_location", lambda: (996.0, -704.5))
+        seen = []
+        monkeypatch.setattr(
+            app_module, "_owner_under_point", lambda x, y: seen.append((x, y))
+        )
+
+        client.post("/api/shelf", json={"file": str(clip), "x": 1.0, "y": 2.0})
+
+        assert seen == [(996.0, -704.5)]
 
     def test_browser_name_matching_is_word_based(self, app_module):
         """"Arc" is a browser; "Archive Utility" merely starts with the same
