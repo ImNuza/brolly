@@ -2043,6 +2043,295 @@ class TestApiReveal:
 
 
 # ---------------------------------------------------------------------------
+# /api/shelf: spawn the native drag hand-off chip at the point where the
+# user released a card drag off the Brolly page (webui/shelf.py). The OS
+# cursor position is authoritative; the body's x/y are only a fallback.
+# ---------------------------------------------------------------------------
+
+
+class _FakeShelfProc:
+    """Stands in for the spawned shelf subprocess: alive until terminated."""
+
+    def __init__(self):
+        self.pid = 4242
+        self.terminated = False
+        self.waited = False
+
+    def poll(self):
+        return 0 if self.terminated else None
+
+    def terminate(self):
+        self.terminated = True
+
+    def wait(self, timeout=None):
+        self.waited = True
+        return 0
+
+    def kill(self):
+        self.terminated = True
+
+
+class TestApiShelf:
+    @pytest.fixture(autouse=True)
+    def _no_native_lookups(self, app_module, monkeypatch):
+        """The endpoint consults the host Mac (real cursor position, real
+        window under it); neutralize both so results don't depend on where
+        the developer's mouse happens to hover during a test run. Individual
+        tests re-patch these to exercise the real behaviors."""
+        monkeypatch.setattr(app_module, "_pointer_location", lambda: None)
+        monkeypatch.setattr(app_module, "_owner_under_point", lambda x, y: None)
+
+    def _capture_popen(self, app_module, monkeypatch, spawned):
+        def fake_popen(cmd, **kwargs):
+            proc = _FakeShelfProc()
+            spawned.append({"cmd": cmd, "env": kwargs.get("env", {}), "proc": proc})
+            return proc
+
+        monkeypatch.setattr(app_module.subprocess, "Popen", fake_popen)
+
+    def test_spawns_shelf_with_file_and_release_point(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+
+        resp = client.post(
+            "/api/shelf", json={"file": str(clip), "x": 812.5, "y": 431.0}
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["ok"] is True
+        assert len(spawned) == 1
+        cmd, env = spawned[0]["cmd"], spawned[0]["env"]
+        assert cmd[-1].endswith("shelf.py")
+        assert env["SHELF_FILE"] == str(clip.resolve())
+        assert env["SHELF_X"] == "812.5"
+        assert env["SHELF_Y"] == "431.0"
+        assert env["SHELF_LABEL"] == "clip.mp4"
+
+    def test_new_shelf_replaces_a_live_previous_one(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """One chip at a time: dragging a second card must terminate the
+        first card's still-running chip, not stack a second chip on it."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+
+        client.post("/api/shelf", json={"file": str(clip), "x": 1.0, "y": 2.0})
+        client.post("/api/shelf", json={"file": str(clip), "x": 3.0, "y": 4.0})
+
+        assert len(spawned) == 2
+        assert spawned[0]["proc"].terminated is True
+        assert spawned[1]["proc"].terminated is False
+
+    def test_path_outside_footage_root_returns_403_and_spawns_nothing(
+        self, app_module, client, monkeypatch
+    ):
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        resp = client.post(
+            "/api/shelf", json={"file": "/etc/passwd", "x": 0.0, "y": 0.0}
+        )
+        assert resp.status_code == 403
+        assert spawned == []
+
+    def test_missing_file_returns_404_and_spawns_nothing(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        missing = footage_root / "gone.mp4"
+        resp = client.post(
+            "/api/shelf", json={"file": str(missing), "x": 0.0, "y": 0.0}
+        )
+        assert resp.status_code == 404
+        assert spawned == []
+
+    def test_replaced_proc_is_reaped_not_left_zombie(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """Replacing a live card must terminate AND wait() on the old proc so
+        it can't linger as a zombie."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+
+        client.post("/api/shelf", json={"file": str(clip), "x": 1.0, "y": 2.0})
+        client.post("/api/shelf", json={"file": str(clip), "x": 3.0, "y": 4.0})
+
+        assert spawned[0]["proc"].terminated is True
+        assert spawned[0]["proc"].waited is True
+
+    def test_cross_origin_request_is_refused(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """A foreign Origin on this mouse-moving endpoint is rejected before
+        any process spawns, defence-in-depth over FastAPI's implicit
+        preflight protection."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        resp = client.post(
+            "/api/shelf",
+            json={"file": str(clip), "x": 1.0, "y": 2.0},
+            headers={"Origin": "https://evil.example"},
+        )
+        assert resp.status_code == 403
+        assert spawned == []
+
+    def test_same_origin_request_is_allowed(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        resp = client.post(
+            "/api/shelf",
+            json={"file": str(clip), "x": 1.0, "y": 2.0},
+            headers={"Origin": "http://127.0.0.1:8756"},
+        )
+        assert resp.status_code == 200
+        assert len(spawned) == 1
+
+    def test_nonfinite_coordinates_are_rejected(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """NaN/Infinity must not reach the synthetic-mouse layer."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        # The bare `Infinity` token is accepted by the server's json.loads and
+        # kept by pydantic as float('inf'); the endpoint's finiteness check
+        # rejects it with a plain-string 400 (before any spawn).
+        body = '{"file": "%s", "x": Infinity, "y": 0.0}' % str(clip)
+        resp = client.post(
+            "/api/shelf",
+            content=body,
+            headers={"Content-Type": "application/json"},
+        )
+        assert resp.status_code == 400
+        assert spawned == []
+
+    def test_release_on_a_browser_window_is_ignored(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """A release that lands on a browser window is a drag that ended back
+        on a web page (usually Brolly's own): no chip may spawn, and, just
+        as important, a live chip from a previous real hand-off must be left
+        alone, since spawning replaces (kills) it."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        monkeypatch.setattr(
+            app_module, "_owner_under_point", lambda x, y: "Google Chrome"
+        )
+        live = _FakeShelfProc()
+        monkeypatch.setattr(app_module, "_shelf_proc", live)
+
+        resp = client.post("/api/shelf", json={"file": str(clip), "x": 1.0, "y": 2.0})
+
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True, "ignored": "browser"}
+        assert spawned == []
+        assert live.terminated is False
+
+    def test_release_on_an_editor_window_still_spawns(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """The negative space of the browser filter: a release on a real
+        target (CapCut) must spawn exactly as before."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        monkeypatch.setattr(app_module, "_owner_under_point", lambda x, y: "CapCut")
+
+        resp = client.post("/api/shelf", json={"file": str(clip), "x": 1.0, "y": 2.0})
+
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True}
+        assert len(spawned) == 1
+
+    def test_owner_check_receives_the_cursor_point_not_the_body_point(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """The browser filter must judge the point the chip would actually
+        use (the OS cursor), not the browser's unreliable numbers."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        monkeypatch.setattr(app_module, "_pointer_location", lambda: (996.0, -704.5))
+        seen = []
+        monkeypatch.setattr(
+            app_module, "_owner_under_point", lambda x, y: seen.append((x, y))
+        )
+
+        client.post("/api/shelf", json={"file": str(clip), "x": 1.0, "y": 2.0})
+
+        assert seen == [(996.0, -704.5)]
+
+    def test_browser_name_matching_is_word_based(self, app_module):
+        """"Arc" is a browser; "Archive Utility" merely starts with the same
+        letters, a substring match would silently swallow a real hand-off."""
+        assert app_module._is_browser("Arc")
+        assert app_module._is_browser("Google Chrome")
+        assert app_module._is_browser("Safari Technology Preview")
+        assert app_module._is_browser("Microsoft Edge")
+        assert not app_module._is_browser("Archive Utility")
+        assert not app_module._is_browser("CapCut")
+        assert not app_module._is_browser("Final Cut Pro")
+
+    def test_native_cursor_position_overrides_browser_release_point(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """Chrome's dragend coordinates go wrong across displays with
+        different pixel densities; when the OS cursor position is available
+        it wins, including negative coordinates, which are simply a display
+        arranged above/left of the primary one."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        monkeypatch.setattr(app_module, "_pointer_location", lambda: (996.0, -704.5))
+
+        resp = client.post(
+            "/api/shelf", json={"file": str(clip), "x": 812.5, "y": 431.0}
+        )
+
+        assert resp.status_code == 200
+        assert spawned[0]["env"]["SHELF_X"] == "996.0"
+        assert spawned[0]["env"]["SHELF_Y"] == "-704.5"
+
+    def test_non_json_content_type_is_rejected(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """Locks the cross-origin invariant: only application/json reaches the
+        handler, and that content type forces a CORS preflight a foreign page
+        can't pass. A future permissive-CORS change would fail this test."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        resp = client.post(
+            "/api/shelf",
+            content='{"file": "%s", "x": 1.0, "y": 2.0}' % str(clip),
+            headers={"Content-Type": "text/plain"},
+        )
+        assert resp.status_code == 422
+        assert spawned == []
+
+
+# ---------------------------------------------------------------------------
 # /api/collections: create, list, delete (M4.1)
 # ---------------------------------------------------------------------------
 

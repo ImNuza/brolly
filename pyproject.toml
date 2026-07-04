@@ -53,6 +53,11 @@ webui = [
     # HOWTO.md and the add-face-recognition design before any productization.
     "insightface>=1.0.1",
     "onnxruntime>=1.20",
+    # Native drag hand-off chip (webui/shelf.py): a web-page drag cannot
+    # carry a real file to another macOS app, so the server spawns a tiny
+    # AppKit chip that finishes the drop with a real file URL.
+    "pyobjc-framework-Cocoa>=10; sys_platform == 'darwin'",
+    "pyobjc-framework-Quartz>=10; sys_platform == 'darwin'",
 ]
 
 [project.scripts]

@@ -9,19 +9,23 @@ authentication by design.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
+import math
+import mimetypes
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from shutil import which
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel
 
@@ -194,6 +198,11 @@ async def lifespan(app: FastAPI):
     except Exception as exc:  # noqa: BLE001
         print(f"[webui] model warmup failed: {exc}")
     yield
+    # Shutdown: don't leave a hand-off chip orphaned on screen when the server
+    # stops (Stop Brolly, Ctrl-C, reload). Its parent is gone; terminate it.
+    with _shelf_lock:
+        if _shelf_proc is not None and _shelf_proc.poll() is None:
+            _shelf_proc.terminate()
 
 
 app = FastAPI(title="Brolly", lifespan=lifespan)
@@ -579,7 +588,7 @@ def set_footage(body: FootageBody) -> dict:
     """
     global FOOTAGE_ROOT
     if state.reindex_status["running"]:
-        raise HTTPException(status_code=409, detail="Indexing is running — wait for it to finish before switching folders.")
+        raise HTTPException(status_code=409, detail="Indexing is running; wait for it to finish before switching folders.")
 
     raw = (body.path or "").strip()
     if not raw:
@@ -598,7 +607,7 @@ def set_footage(body: FootageBody) -> dict:
     if state.store is not None:
         try:
             state.store.reset()
-        except Exception:  # noqa: BLE001 — a reset failure must not block the switch
+        except Exception:  # noqa: BLE001 - a reset failure must not block the switch
             pass
 
     FOOTAGE_ROOT = candidate
@@ -1115,31 +1124,89 @@ def thumb(file: str, t: float = 1.0):
     p = _safe_media_path(file)
     out = THUMB_DIR / f"{_cache_key(p, round(t, 2))}.jpg"
     if not out.exists():
-        subprocess.run(
+        # Render to a REQUEST-UNIQUE temp name and publish atomically, only
+        # on ffmpeg success. A shared temp name would let two simultaneous
+        # requests for the same uncached frame truncate each other's
+        # half-written output and cache a corrupt jpeg forever; the
+        # returncode gate keeps a failed or killed encode from publishing a
+        # truncated file as if it succeeded.
+        tmp = out.with_name(f"{out.name}.{os.urandom(4).hex()}.part.jpg")
+        proc = subprocess.run(
             [FFMPEG, "-y", "-ss", str(max(0.0, t)), "-i", str(p),
-             "-frames:v", "1", "-vf", "scale=480:-1", str(out)],
+             "-frames:v", "1", "-vf", "scale=480:-1", str(tmp)],
             capture_output=True,
         )
+        if proc.returncode == 0 and tmp.exists():
+            os.replace(tmp, out)
+        else:
+            tmp.unlink(missing_ok=True)
     if not out.exists():
         raise HTTPException(status_code=500, detail="Thumbnail generation failed")
-    return FileResponse(out, media_type="image/jpeg")
+    # Cacheable for a day: the cache key bakes in the file path and time, and
+    # source clips don't change in place, so the browser can reuse thumbs
+    # across searches and page loads instead of refetching every render.
+    return FileResponse(
+        out, media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @app.get("/api/preview")
 def preview(file: str):
-    """Return a cached 480p transcode so 4K clips preview smoothly in-browser."""
+    """Return a cached 480p transcode so 4K clips preview smoothly in-browser.
+
+    Encoded with dense keyframes (-g 15, one every ~0.5s at 30fps) so hover
+    scrubbing seeks land within a frame or two instead of decoding from a
+    keyframe up to ~8s away. The cache token is bumped to preview480v2 so
+    previews made with the old sparse-keyframe args regenerate on next
+    request. ffmpeg writes to a REQUEST-UNIQUE temp name and, only on
+    success, os.replace publishes it atomically: hover-scrub and the viewer
+    can request the same uncached clip near-simultaneously, and neither may
+    ever be served (or cache forever) a half-written or interleaved file.
+    """
     p = _safe_media_path(file)
-    out = PREVIEW_DIR / f"{_cache_key(p, 'preview480')}.mp4"
+    out = PREVIEW_DIR / f"{_cache_key(p, 'preview480v2')}.mp4"
     if not out.exists():
-        subprocess.run(
+        tmp = out.with_name(f"{out.name}.{os.urandom(4).hex()}.part.mp4")
+        proc = subprocess.run(
             [FFMPEG, "-y", "-i", str(p),
              "-vf", "scale=-2:480", "-c:v", "libx264", "-preset", "veryfast",
-             "-crf", "26", "-c:a", "aac", "-movflags", "+faststart", str(out)],
+             "-crf", "26", "-g", "15", "-sc_threshold", "0",
+             "-c:a", "aac", "-movflags", "+faststart", str(tmp)],
             capture_output=True,
         )
+        if proc.returncode == 0 and tmp.exists():
+            os.replace(tmp, out)
+        else:
+            tmp.unlink(missing_ok=True)
     if not out.exists():
         raise HTTPException(status_code=500, detail="Preview generation failed")
-    return FileResponse(out, media_type="video/mp4")
+    # Cacheable for a day (same reasoning as /api/thumb): this is what lets
+    # the front-end's render-time prefetch make the FIRST hover scrub
+    # instantly; the video element replays the prefetched bytes from the
+    # browser cache instead of re-downloading them.
+    return FileResponse(
+        out, media_type="video/mp4",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@app.get("/api/file")
+def original_file(file: str):
+    """Serve the original clip untouched, backing drag-out-of-browser: the
+    UI puts a DownloadURL on each card's dragstart, and Chrome fetches this
+    URL with a plain GET when the thumbnail is dropped on the Desktop or
+    Finder. Same traversal guard as /api/thumb and /api/preview; filename=
+    makes FileResponse emit Content-Disposition so the saved file keeps the
+    clip's real name.
+    """
+    p = _safe_media_path(file)
+    media_type = (
+        {".mp4": "video/mp4", ".mov": "video/quicktime", ".m4v": "video/x-m4v"}.get(p.suffix.lower())
+        or mimetypes.guess_type(p.name)[0]
+        or "application/octet-stream"
+    )
+    return FileResponse(p, media_type=media_type, filename=p.name)
 
 
 class RevealBody(BaseModel):
@@ -1174,6 +1241,188 @@ def _safe_reveal_path(file: str) -> Path:
 def reveal(body: RevealBody) -> dict:
     p = _safe_reveal_path(body.file)
     subprocess.run(["open", "-R", str(p)])
+    return {"ok": True}
+
+
+class ShelfBody(BaseModel):
+    file: str
+    x: float
+    y: float
+
+
+def _clamp_screen_coord(v: float) -> float:
+    """Neutralize NaN/Infinity and pin to a generous screen range before the
+    value reaches synthetic mouse events / window geometry in the helper. The
+    real frontend can never send a non-finite value (JSON.stringify can't emit
+    NaN), so this only guards a hand-crafted local request on a mouse-moving
+    path. Checked here (not in a pydantic validator) so the rejection can be a
+    plain-string HTTPException, a validator error would echo the raw `inf`
+    back in the response body, which then fails to JSON-encode."""
+    return max(-100_000.0, min(100_000.0, v))
+
+
+_shelf_proc: subprocess.Popen | None = None
+_shelf_lock = threading.Lock()
+
+# A release on any of these means the drag ended back on a web page (almost
+# always Brolly's own), not on an app that should receive the file. Matched
+# on the owner name's FIRST word (or first two for the vendor-prefixed
+# names), never as a substring, "Arc" is a browser but "Archive Utility"
+# is not, and a wrong match here silently swallows a real hand-off.
+_BROWSER_FIRST_WORDS = frozenset(
+    ("chrome", "chromium", "safari", "firefox", "brave", "opera", "vivaldi", "orion", "arc", "dia")
+)
+_BROWSER_FIRST_TWO_WORDS = frozenset(("google chrome", "microsoft edge"))
+
+
+def _is_browser(owner: str) -> bool:
+    words = owner.lower().split()
+    return bool(words) and (
+        words[0] in _BROWSER_FIRST_WORDS
+        or " ".join(words[:2]) in _BROWSER_FIRST_TWO_WORDS
+    )
+
+
+def _pointer_location() -> tuple[float, float] | None:
+    """The mouse's true position in global screen points (top-left origin),
+    or None when the lookup is unavailable (non-mac / headless test runs).
+
+    Preferred over the browser-reported release point: with two displays of
+    different pixel densities Chrome reports dragend screen coordinates in
+    the wrong space (observed live: releases on a second display above the
+    laptop never counted as outside the window), while the OS cursor is
+    always right; and at the instant the page POSTs, the cursor still sits
+    where the user let go."""
+    try:
+        import Quartz  # noqa: PLC0415 - macOS-only, optional like AppKit
+
+        ev = Quartz.CGEventCreate(None)
+        if ev is None:
+            # CGEventGetLocation(None) "succeeds" with (0, 0), the primary
+            # display's corner, not an error, so bail out explicitly.
+            return None
+        loc = Quartz.CGEventGetLocation(ev)
+        return float(loc.x), float(loc.y)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _owner_under_point(x: float, y: float) -> str | None:
+    """Name of the app owning the frontmost normal window under (x, y), or
+    None (empty desktop, or lookup unavailable). Duplicates the helper's
+    CGWindowList walk on purpose: the browser filter must run BEFORE a helper
+    process spawns, because spawning replaces (kills) a live chip from a
+    previous real hand-off."""
+    try:
+        import Quartz  # noqa: PLC0415
+
+        wins = Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionOnScreenOnly
+            | Quartz.kCGWindowListExcludeDesktopElements,
+            Quartz.kCGNullWindowID,
+        )
+        for w in wins or []:
+            if w.get("kCGWindowLayer", 1) != 0:
+                continue
+            b = w.get("kCGWindowBounds") or {}
+            if (
+                b.get("X", 1e9) <= x <= b.get("X", 0) + b.get("Width", 0)
+                and b.get("Y", 1e9) <= y <= b.get("Y", 0) + b.get("Height", 0)
+            ):
+                return w.get("kCGWindowOwnerName")
+        return None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _reject_cross_origin(request: Request) -> None:
+    """Refuse a state-changing request that carries a foreign Origin.
+
+    /api/shelf can move the real mouse and drop a file on the desktop (with
+    Accessibility granted), so it gets an explicit same-origin guard on top
+    of the implicit protection FastAPI already provides (its JSON body forces
+    a CORS preflight that a cross-site page can't pass). A same-origin fetch
+    from the Brolly page sends this host's Origin (or none for a direct
+    client); anything else is refused. Belt-and-suspenders that also documents
+    intent, so a future CORS change can't silently open this up."""
+    origin = request.headers.get("origin")
+    if origin is None:
+        return
+    if urlparse(origin).hostname not in ("127.0.0.1", "localhost"):
+        raise HTTPException(status_code=403, detail="Cross-origin request refused")
+
+
+@app.post("/api/shelf")
+def shelf(body: ShelfBody, request: Request) -> dict:
+    """Finish a drag-out natively: spawn the hand-off chip (webui/shelf.py)
+    at the screen point where the user released a card drag off the Brolly
+    page. The body's x/y are the browser's idea of that point, used only as
+    a fallback, the OS cursor position is authoritative.
+
+    A web-page drag cannot deliver a real file to another macOS app, Chrome
+    blocks file:// URLs on the drag pasteboard and never fulfils its
+    DownloadURL drag-out promises on current Chrome/macOS, so a drop into
+    CapCut (or even Finder) lands nothing. The chip carries a real file URL
+    on a real drag session, which every app accepts; with event-posting
+    permission it even completes the drop by itself at the release point.
+
+    One chip at a time: a newer drag replaces the previous chip, so stale
+    chips never pile up on screen.
+    """
+    global _shelf_proc
+    _reject_cross_origin(request)
+    if not (math.isfinite(body.x) and math.isfinite(body.y)):
+        raise HTTPException(status_code=400, detail="Coordinates must be finite")
+    p = _safe_media_path(body.file)
+    # The helper is useless without PyObjC; surface a clear error the browser
+    # can show instead of spawning a process that dies on `import AppKit` and
+    # leaves the user's drag doing nothing with only a traceback in the log.
+    if importlib.util.find_spec("AppKit") is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Drag hand-off needs the macOS PyObjC packages (run: uv sync).",
+        )
+    # Where did the user actually let go? Trust the OS cursor over the
+    # browser's numbers, Chrome's dragend coordinates go wrong across
+    # displays with different pixel densities, and refuse a release that
+    # landed on a browser window: the page reports every off-page release
+    # (it cannot always tell what's under the cursor), so releases back onto
+    # a web page end up here too, and acting on one would both pop a chip
+    # nobody asked for and kill a live chip from a previous real hand-off.
+    point = _pointer_location()
+    x, y = point if point is not None else (body.x, body.y)
+    owner = _owner_under_point(x, y)
+    if owner is not None and _is_browser(owner):
+        # Leave a trace: a wrong ignore here would otherwise look exactly
+        # like the original "drag does nothing, zero evidence" bug.
+        print(f"[webui] shelf release on browser window ({owner}) at ({x:.0f}, {y:.0f}): ignored")
+        return {"ok": True, "ignored": "browser"}
+    log_path = sidecar.data_dir() / "shelf.log"
+    env = dict(
+        os.environ,
+        SHELF_FILE=str(p),
+        SHELF_X=str(_clamp_screen_coord(x)),
+        SHELF_Y=str(_clamp_screen_coord(y)),
+        SHELF_LABEL=p.name,
+    )
+    # Serialize the read-terminate-reap-spawn-store sequence: this sync
+    # endpoint runs on Starlette's threadpool, so two overlapping drags could
+    # otherwise both see the old proc, both spawn, and leak the one that loses
+    # the assignment, a chip nothing later terminates.
+    with _shelf_lock:
+        if _shelf_proc is not None and _shelf_proc.poll() is None:
+            _shelf_proc.terminate()
+            try:
+                _shelf_proc.wait(timeout=2)  # reap so it can't linger as a zombie
+            except subprocess.TimeoutExpired:
+                _shelf_proc.kill()
+        with open(log_path, "ab") as log_f:
+            _shelf_proc = subprocess.Popen(
+                [sys.executable, str(Path(__file__).with_name("shelf.py"))],
+                env=env,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+            )
     return {"ok": True}
 
 
@@ -2097,7 +2346,7 @@ def _run_reindex() -> None:
             # --retry-failed: chunks that errored in a previous run are parked
             # in the DLQ and silently skipped by default. A user pressing
             # Re-index means "make my library right", so previously failed
-            # chunks must be re-attempted — otherwise a fixed bug (or a
+            # chunks must be re-attempted, otherwise a fixed bug (or a
             # transient failure like an unplugged drive) leaves those clips
             # permanently missing from scene search with no visible cause.
             cmd = [

@@ -528,6 +528,60 @@
     font-family: var(--mono); font-size: 11px; color: #d8d8da;
     background: rgba(10,10,12,0.72); padding: 3px 7px; border-radius: 5px;
   }
+  /* --- Hover scrub (FCP-style skimming) --------------------------------
+     A per-hover <video> is inserted after the still img and fades in only
+     once a real frame is decoded at the cursor position, so the still
+     never flashes black. The skimmer line and loading bar live in the
+     card template but stay hidden until the card gets .scrubbing. */
+  .thumb .scrub-video {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    object-fit: cover; display: block;
+    opacity: 0; transition: opacity 0.12s ease;
+    pointer-events: none; /* clicks/moves must keep landing on .thumb */
+  }
+  .card.scrub-ready .thumb .scrub-video { opacity: 1; }
+  /* Match the existing hover zoom on the still (line ~413) so the video
+     crossfades in at the same size, with no visible jump. */
+  .card.scrubbing .thumb .scrub-video { transform: scale(1.05); }
+  .thumb .scrub-line {
+    position: absolute; top: 0; bottom: 0; left: 0; width: 2px;
+    background: var(--accent);
+    box-shadow: 0 0 8px rgba(255, 106, 43, 0.55);
+    opacity: 0; pointer-events: none; z-index: 3;
+    transform: translateX(-2px); /* parked off-edge until first move */
+  }
+  .card.scrubbing .thumb .scrub-line { opacity: 1; }
+  /* 2px indeterminate bar while the first frame (or the server-side
+     transcode) is still cooking. Own keyframe (not the re-index bar's) so
+     this feature stays self-contained wherever it is merged. */
+  .thumb .scrub-load {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 2px;
+    background: linear-gradient(90deg, var(--accent), var(--accent-2));
+    width: 35%; margin-left: -35%;
+    display: none; z-index: 3; pointer-events: none;
+  }
+  .card.scrubbing:not(.scrub-ready) .thumb .scrub-load {
+    display: block; animation: scrubIndet 1.2s ease-in-out infinite;
+  }
+  @keyframes scrubIndet { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+  /* The play affordance contradicts "already previewing", and its dark
+     wash (rgba(0,0,0,0.25)) would dim the live video. Placed after the
+     .card:hover .thumb .play rule so source order wins the specificity tie. */
+  .card.scrubbing .thumb .play { opacity: 0; pointer-events: none; }
+  /* Duration badge doubles as a live position readout while skimming. */
+  .dur.live { color: var(--accent-2); }
+  /* Drag-out feedback: dim the card while its clip is being dragged. */
+  .card.dragging { opacity: 0.6; }
+  /* One-time discoverability tip under the results count. */
+  .drag-tip {
+    margin: 0 0 14px; display: flex; align-items: center; gap: 10px;
+    font-size: 12.5px; color: var(--muted);
+  }
+  .drag-tip button {
+    background: none; border: none; color: var(--faint); cursor: pointer;
+    font-size: 14px; line-height: 1; padding: 2px 4px;
+  }
+  .drag-tip button:hover { color: var(--text); }
   .meta { padding: 12px 14px 14px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .meta .name { font-family: var(--mono); font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .meta .acts { display: flex; gap: 6px; flex: none; }
@@ -1205,6 +1259,16 @@
     return "about " + h + "h " + mm + "m left";
   }
 
+  // Compact live position for the duration badge while skimming: "0:03.4".
+  // fmtDur has no sub-second precision and fmtTimecode's HH:MM:SS.mmm
+  // overflows the badge on narrow cards, so this sits between the two.
+  function fmtScrub(s) {
+    s = Math.max(0, s || 0);
+    const m = Math.floor(s / 60);
+    const r = s - m * 60;
+    return m + ":" + (r < 10 ? "0" : "") + r.toFixed(1);
+  }
+
   async function refreshStatus() {
     try {
       const r = await fetch("/api/status"); const s = await r.json();
@@ -1473,6 +1537,311 @@
     if (lastRender) render(lastRender.results, lastRender.scopedOrFiltered, lastRender.collectionContext);
   }
 
+  // ---------------------------------------------------------------------
+  // Hover scrub + drag-out. Moving the cursor across a card's thumbnail
+  // skims through the clip as live video (like the CapCut/Final Cut
+  // library), and dragging a thumbnail out of the browser hands the
+  // ORIGINAL clip file to the Desktop/Finder or a receiving app.
+
+  // Hover scrub is pointer-only: touch devices keep the exact tap-to-open
+  // path, and no preview request ever fires from a phone.
+  const CAN_SCRUB = window.matchMedia("(hover: hover) and (pointer: fine)").matches;
+  // Files whose preview failed this page load; never retried until refresh,
+  // so a broken transcode can't be hammered by every grid sweep.
+  const scrubFailed = new Set();
+  // Monotonic token: every arm/teardown bumps it, and every async video
+  // callback (loadedmetadata/seeked/error/timeout) checks its captured copy
+  // so a stale event can never touch a newer session or a removed card.
+  let scrubToken = 0;
+  let scrub = null; // the single active session, or null
+  // Set on dragstart so the click Chrome sometimes fires after a drag can
+  // never open the viewer; cleared on dragend (and defensively on use).
+  let suppressClick = false;
+  let scrubRaf = false;
+
+  function armScrub(card, res, fraction) {
+    deactivateScrub(); // a fast sweep must always tear down the previous card first
+    // The 120ms dwell timer can outlive its card: a re-render that lands
+    // while the pointer sits on a card swaps the grid without firing
+    // pointerleave, and arming on the detached card would start a preview
+    // download for a thumbnail nobody can see.
+    if (!card.isConnected) return;
+    const token = ++scrubToken;
+    const thumb = card.querySelector(".thumb");
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = "auto";
+    video.className = "scrub-video";
+    // After the img, before the overlays: DOM paint order keeps the
+    // score/dur/takes/select badges above the video with no z-index work.
+    thumb.querySelector("img").insertAdjacentElement("afterend", video);
+    scrub = {
+      token, card, thumb, res, video,
+      lastFraction: fraction, metaReady: false, hasFrame: false,
+      pending: null, seekInFlight: false, lastTarget: -1,
+      giveUpTimer: setTimeout(() => {
+        // A hung transcode gives no error event; stop waiting after 12s.
+        // Tear down WITHOUT blacklisting: a long clip's first-ever
+        // transcode can legitimately take longer than this (the server
+        // still finishes and caches it), so the next hover should simply
+        // try again. Only real error events and unusable durations mark a
+        // file scrubFailed for the session.
+        if (token !== scrubToken) return;
+        deactivateScrub();
+      }, 12000),
+    };
+    card.classList.add("scrubbing");
+
+    video.addEventListener("loadedmetadata", () => {
+      if (!scrub || token !== scrubToken) return;
+      // The preview is the WHOLE clip; res.duration is only the matched
+      // range (0.0 for favorites/collections), so the video is the only
+      // trustworthy length. Bail silently if it has no usable duration.
+      if (!isFinite(video.duration) || video.duration <= 0.25) {
+        scrubFailed.add(res.file);
+        deactivateScrub();
+        return;
+      }
+      scrub.metaReady = true;
+      requestScrubSeek(); // land on the frame under the cursor, not frame 0
+    });
+    video.addEventListener("seeked", () => {
+      if (!scrub || token !== scrubToken) return;
+      scrub.seekInFlight = false;
+      if (!scrub.hasFrame) {
+        // First decoded frame at the cursor position: safe to reveal.
+        scrub.hasFrame = true;
+        clearTimeout(scrub.giveUpTimer);
+        card.classList.add("scrub-ready");
+      }
+      const d = card.querySelector(".dur");
+      if (d) { d.classList.add("live"); d.textContent = fmtScrub(video.currentTime); }
+      if (scrub.pending !== null) {
+        const t = scrub.pending;
+        scrub.pending = null;
+        scrub.seekInFlight = true;
+        scrub.lastTarget = t;
+        video.currentTime = t;
+      }
+    });
+    video.addEventListener("error", () => {
+      if (token !== scrubToken) return;
+      // Hover is speculative; failing back to the still thumbnail IS the
+      // graceful state, so no toast, no console noise.
+      scrubFailed.add(res.file);
+      deactivateScrub();
+    });
+    video.src = res.preview || ("/api/preview?file=" + encodeURIComponent(res.file));
+  }
+
+  // Latest-wins, event-gated seeking: never issue a seek while one is in
+  // flight; remember only the newest target and apply it on 'seeked'. This
+  // self-paces to decode speed (no timers to tune) and the 0.05s quantize
+  // skips redundant seeks. Coalesced through rAF so pointermove math runs
+  // at most once per display frame.
+  function requestScrubSeek() {
+    if (!scrub || !scrub.metaReady) return;
+    const dur = scrub.video.duration;
+    // Clamp short of the end: some encodes have a blank final frame.
+    let t = Math.min(Math.max(scrub.lastFraction * dur, 0), Math.max(0, dur - 0.05));
+    t = Math.round(t * 20) / 20;
+    if (t === scrub.lastTarget) return;
+    if (scrub.seekInFlight || scrub.video.seeking) { scrub.pending = t; return; }
+    scrub.seekInFlight = true;
+    scrub.lastTarget = t;
+    scrub.video.currentTime = t;
+  }
+
+  function scrubFrame() {
+    scrubRaf = false;
+    if (!scrub) return;
+    const line = scrub.thumb.querySelector(".scrub-line");
+    if (line) line.style.transform =
+      "translateX(" + (scrub.lastFraction * scrub.thumb.clientWidth - 1) + "px)";
+    requestScrubSeek();
+  }
+
+  // Full teardown; safe to call at any time, from anywhere. Called on
+  // pointerleave, dragstart, render() (stage.innerHTML='' fires no
+  // pointerleave), and openViewer (the modal covers the pointer without one).
+  function deactivateScrub() {
+    if (!scrub) return;
+    scrubToken++;
+    clearTimeout(scrub.giveUpTimer);
+    scrub.card.classList.remove("scrubbing", "scrub-ready");
+    const d = scrub.card.querySelector(".dur");
+    if (d) { d.classList.remove("live"); d.textContent = fmtDur(scrub.res.duration); }
+    const v = scrub.video;
+    // Clearing src then load() aborts the in-flight fetch and releases the
+    // decoder immediately, same idiom as closeViewer().
+    v.pause(); v.removeAttribute("src"); v.load(); v.remove();
+    scrub = null;
+  }
+
+  function wireScrub(card, res) {
+    const thumb = card.querySelector(".thumb");
+    let hoverTimer = null;
+    const frac = (e) => {
+      const r = thumb.getBoundingClientRect();
+      return Math.min(Math.max((e.clientX - r.left) / Math.max(1, r.width), 0), 1);
+    };
+    thumb.addEventListener("pointerenter", (e) => {
+      if (e.pointerType !== "mouse" || scrubFailed.has(res.file)) return;
+      const f = frac(e);
+      // Short dwell so grid sweeps (crossing a card takes ~50-80ms) don't
+      // churn video elements. It can be this tight because render-time
+      // prefetch means an accidental arm costs only a cached fetch, never
+      // a transcode.
+      clearTimeout(hoverTimer);
+      hoverTimer = setTimeout(() => armScrub(card, res, f), 80);
+    });
+    thumb.addEventListener("pointermove", (e) => {
+      if (e.pointerType !== "mouse") return;
+      if (scrub && scrub.card === card) {
+        scrub.lastFraction = frac(e);
+        if (!scrubRaf) { scrubRaf = true; requestAnimationFrame(scrubFrame); }
+      }
+    });
+    thumb.addEventListener("pointerleave", () => {
+      clearTimeout(hoverTimer);
+      if (scrub && scrub.card === card) deactivateScrub();
+    });
+  }
+
+  // True while the current drag was cancelled with Esc: a cancelled drag
+  // still fires dragend at the cursor's last position, which must NOT
+  // summon the native hand-off chip.
+  let dragEscaped = false;
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") dragEscaped = true;
+  });
+
+  // Is the pointer over THIS page during a drag? Standard enter/leave depth
+  // count: enter fires for the new element before leave fires for the old
+  // one, so the depth never touches 0 while the cursor stays on the page,
+  // and drops to 0 the moment the drag leaves the window. This is the
+  // primary "released off the page" signal, comparing dragend screenX/Y
+  // against the window frame breaks as soon as a second display with a
+  // different pixel density is involved (Chrome reports the coordinates in
+  // the wrong space, observed live), while enter/leave never lies about
+  // presence. Reset on dragstart so a stale count from an aborted foreign
+  // drag (e.g. a file from Finder waved over the page) can't linger.
+  let dragDepth = 0;
+  document.addEventListener("dragenter", () => { dragDepth += 1; });
+  document.addEventListener("dragleave", () => { dragDepth = Math.max(0, dragDepth - 1); });
+  // (No drop listener: a successful in-page drop fires no final dragleave,
+  // so depth stays >= 1 and correctly suppresses the hand-off; zeroing on
+  // drop would turn exactly that case into a spurious server call.)
+
+  function wireDragOut(el, res) {
+    el.draggable = true;
+    el.addEventListener("dragstart", (e) => {
+      // A drag must own the pointer: stop any live scrub so seeks don't
+      // compete with the drag, and so the ghost is the clean still image.
+      deactivateScrub();
+      suppressClick = true;
+      dragEscaped = false;
+      dragDepth = 0; // dragenter for the source element fires right after this
+      const url = location.origin + "/api/file?file=" + encodeURIComponent(res.file);
+      const mime = res.filename.toLowerCase().endsWith(".mov") ? "video/quicktime" : "video/mp4";
+      // Chrome splits DownloadURL on ':', so a colon in the name would
+      // corrupt the descriptor.
+      const safeName = res.filename.replace(/:/g, "-");
+      e.dataTransfer.setData("DownloadURL", mime + ":" + safeName + ":" + url);
+      // Local file URL: apps on this same machine can import the original
+      // directly with zero copying.
+      e.dataTransfer.setData("text/uri-list",
+        "file://" + res.file.split("/").map(encodeURIComponent).join("/"));
+      e.dataTransfer.setData("text/plain", res.file);
+      e.dataTransfer.effectAllowed = "copy";
+      const ghost = el.querySelector("img");
+      if (ghost) e.dataTransfer.setDragImage(ghost, 40, 22);
+      const card = el.closest(".card");
+      if (card) card.classList.add("dragging");
+    });
+    el.addEventListener("dragend", (e) => {
+      const card = el.closest(".card");
+      if (card) card.classList.remove("dragging");
+      // The browser cannot actually deliver the file: Chrome blocks
+      // file:// URLs on the drag pasteboard and never fulfils its
+      // DownloadURL promise on current Chrome/macOS, so the drop above
+      // landed nothing, into CapCut, Finder, anywhere. When the drag ends
+      // off this page (and wasn't Esc-cancelled), hand it to the server: a
+      // tiny native card finishes the drop with a real file URL,
+      // automatically when Brolly has event-posting permission, otherwise
+      // with one short manual drag.
+      //
+      // "Off the page" is primarily dragDepth === 0 (the pointer left the
+      // page, reliable across displays, Spaces, and overlapping windows);
+      // the window-frame geometry stays only as a backup for a missed
+      // dragleave, since it's trustworthy solely on the browser's own
+      // display. False positives are safe: the server checks with the OS
+      // what's really under the cursor and quietly ignores a release that
+      // landed on a browser window (tab strip, another tab, this page).
+      const outside =
+        e.screenX < window.screenX ||
+        e.screenY < window.screenY ||
+        e.screenX > window.screenX + window.outerWidth ||
+        e.screenY > window.screenY + window.outerHeight;
+      if ((dragDepth === 0 || outside) && !dragEscaped) {
+        fetch("/api/shelf", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ file: res.file, x: e.screenX, y: e.screenY }),
+        })
+          .then((r) => {
+            // Every other action toasts on failure; this one must too, or a
+            // drag onto CapCut with the footage drive asleep (404) does
+            // nothing, silently, forever.
+            if (!r.ok) {
+              toast(r.status === 404 || r.status === 403
+                ? "Couldn't send the clip. Is the footage drive connected?"
+                : "Couldn't start the hand-off");
+            }
+          })
+          .catch(() => toast("Couldn't start the hand-off"));
+      }
+      // Deferred so a click event already queued by a cancelled drag is
+      // still swallowed, but the NEXT real click works.
+      setTimeout(() => { suppressClick = false; }, 0);
+    });
+  }
+
+  // Warm the previews for the results on screen so the FIRST hover scrubs
+  // instantly. A clip whose 480p preview isn't transcoded yet costs 1-3
+  // seconds on first request, paid invisibly here in the background
+  // instead of under the user's cursor. Two at a time keeps ffmpeg from
+  // saturating the machine; fully reading each response is what actually
+  // lands it in the browser's HTTP cache (the server marks previews
+  // cacheable). A new render aborts whatever the previous one still had
+  // in flight, and per-page bookkeeping skips URLs already warmed.
+  const prefetchedPreviews = new Set();
+  let prefetchAbort = null;
+  function prefetchPreviews(results) {
+    if (!CAN_SCRUB) return;
+    if (prefetchAbort) prefetchAbort.abort();
+    const urls = [];
+    results.forEach((res) => {
+      const url = res.preview || (res.file && "/api/preview?file=" + encodeURIComponent(res.file));
+      if (url && !prefetchedPreviews.has(url) && !urls.includes(url)) urls.push(url);
+    });
+    if (!urls.length) return;
+    const ctrl = new AbortController();
+    prefetchAbort = ctrl;
+    let next = 0;
+    const worker = async () => {
+      while (next < urls.length && !ctrl.signal.aborted) {
+        const url = urls[next++];
+        try {
+          const r = await fetch(url, { signal: ctrl.signal, priority: "low" });
+          if (r.ok) { await r.blob(); prefetchedPreviews.add(url); }
+        } catch (e) { /* aborted or offline: the hover path handles itself */ }
+      }
+    };
+    worker(); worker();
+  }
+
   // collectionContext is {id} when these results are an opened collection's
   // members (set by openCollectionView), null everywhere else (search
   // results, image search, find-similar, highlights, Favorites). It is the
@@ -1480,6 +1849,7 @@
   // instead of threading a separate "are we in a collection" flag through
   // every call site.
   function render(results, scopedOrFiltered, collectionContext) {
+    deactivateScrub();
     collectionContext = collectionContext || null;
     facesViewOpen = false; // any standard grid replaces the faces view
     lastRender = { results, scopedOrFiltered, collectionContext };
@@ -1511,7 +1881,7 @@
       card.className = "card" + (selectMode ? " selectable" : "") + (isSelected ? " selected" : "");
       card.style.animationDelay = (i * 45) + "ms";
       card.innerHTML =
-        '<div class="thumb">' +
+        '<div class="thumb" title="Drag into CapCut or Finder; a small chip finishes the drop">' +
           '<img loading="lazy" alt="' + res.filename + '" src="' + res.thumb + '" />' +
           '<div class="select-check" data-act="select">' +
             '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>' +
@@ -1522,6 +1892,8 @@
             : '') +
           '<div class="dur">' + fmtDur(res.duration) + '</div>' +
           '<div class="play"><span><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span></div>' +
+          '<div class="scrub-line"></div>' +
+          '<div class="scrub-load"></div>' +
         '</div>' +
         '<div class="meta">' +
           '<span class="name">' + res.filename + '</span>' +
@@ -1557,9 +1929,15 @@
         (takeCount > 1 ? renderTakesPanel(res.takes || []) : '');
       card.querySelector("img").addEventListener("load", (e) => e.target.classList.add("loaded"));
       card.querySelector(".thumb").addEventListener("click", (e) => {
+        if (suppressClick) { suppressClick = false; return; }
         if (e.target.closest('[data-act="toggle-takes"]')) return;
         if (selectMode) { toggleSelected(res, card); return; }
-        openViewer(res);
+        // If a scrubbed frame is on screen, open the viewer AT that moment:
+        // the whole payoff of skimming. Capture the time BEFORE openViewer,
+        // which tears the session down. No frame yet -> old behavior.
+        const scrubT = (scrub && scrub.card === card && scrub.hasFrame)
+          ? scrub.video.currentTime : undefined;
+        openViewer(res, scrubT);
       });
       card.querySelector('[data-act="find-similar"]').addEventListener("click", (e) => { e.stopPropagation(); findSimilar(res); });
       card.querySelector('[data-act="reveal"]').addEventListener("click", (e) => { e.stopPropagation(); reveal(res.file); });
@@ -1606,14 +1984,41 @@
       card.querySelectorAll(".take-row").forEach((row) => {
         row.addEventListener("click", (e) => {
           e.stopPropagation();
+          // Take rows are drag sources too (wireDragOut below), so they need
+          // the same swallow-the-phantom-click-after-a-cancelled-drag guard
+          // as the .thumb click handler.
+          if (suppressClick) { suppressClick = false; return; }
           const take = res.takes[parseInt(row.dataset.takeIndex, 10)];
           if (take) openViewer(take);
         });
       });
+      if (CAN_SCRUB) wireScrub(card, res);
+      wireDragOut(card.querySelector(".thumb"), res);
+      // Alternate takes can be dragged out too (they carry file/filename);
+      // they're too small to scrub.
+      card.querySelectorAll(".take-row").forEach((row) => {
+        const take = res.takes && res.takes[parseInt(row.dataset.takeIndex, 10)];
+        if (take) wireDragOut(row, take);
+      });
       grid.appendChild(card);
     });
     stage.innerHTML = "";
+    // New storage key ("…v2") so returning users who dismissed the old,
+    // now-inaccurate tip see the corrected one that names CapCut (the point
+    // of the feature) and matches what actually happens.
+    if (CAN_SCRUB && !localStorage.getItem("brollyDragTipSeenV2")) {
+      const tip = document.createElement("div");
+      tip.className = "drag-tip";
+      tip.innerHTML = '<span>Tip: drag any clip straight into CapCut (or Finder), Brolly finishes the drop</span>' +
+        '<button title="Dismiss">✕</button>';
+      tip.querySelector("button").addEventListener("click", () => {
+        localStorage.setItem("brollyDragTipSeenV2", "1");
+        tip.remove();
+      });
+      stage.appendChild(tip);
+    }
     stage.appendChild(grid);
+    prefetchPreviews(results);
   }
 
   // Secondary matched ranges (everything past the best/primary range) as
@@ -1650,7 +2055,7 @@
   function renderTakesPanel(takes) {
     let h = '<div class="takes-panel">';
     takes.forEach((t, i) => {
-      h += '<div class="take-row" data-take-index="' + i + '">' +
+      h += '<div class="take-row" draggable="true" data-take-index="' + i + '" title="Drag into CapCut or Finder; a small chip finishes the drop">' +
         '<img loading="lazy" alt="' + t.filename + '" src="' + t.thumb + '" />' +
         '<span class="take-name">' + t.filename + '</span>' +
         '<span class="take-score">' + t.score.toFixed(2) + '</span>' +
@@ -1660,6 +2065,9 @@
   }
 
   function openViewer(res, seekStart) {
+    // The modal covers the pointer without firing pointerleave on the card,
+    // so any live scrub must be torn down explicitly here.
+    deactivateScrub();
     current = res;
     const start = seekStart !== undefined ? seekStart : res.start;
     $("vname").textContent = res.filename;
@@ -2250,6 +2658,9 @@
   // ---------------------------------------------------------------------
 
   async function openFacesView() {
+    // Same reason render() does this: replacing the stage's HTML fires no
+    // pointerleave, so a live hover scrub must be torn down explicitly.
+    deactivateScrub();
     rhead.style.display = "flex";
     const folder = $("fFolder").value;
     $("rq").textContent = folder ? "Faces in " + folder : "Faces in the whole library";
@@ -2819,7 +3230,7 @@
       : "Use this folder";
 
     if (!data.entries.length) {
-      list.innerHTML = '<div class="set-empty">' + (data.path ? "No sub-folders here — you can still use this folder." : "No drives found.") + "</div>";
+      list.innerHTML = '<div class="set-empty">' + (data.path ? "No sub-folders here; you can still use this folder." : "No drives found.") + "</div>";
       return;
     }
     list.innerHTML = "";
@@ -2847,7 +3258,7 @@
       if (!r.ok || !res.ok) throw new Error(res.detail || "Could not switch folder");
       closeSettings();
       $("setCurrent").textContent = res.path;
-      toast(res.persisted ? "Folder set — re-indexing…" : "Folder set (couldn't save to config) — re-indexing…");
+      toast(res.persisted ? "Folder set, re-indexing…" : "Folder set (couldn't save to config), re-indexing…");
       await loadFolders();
       rxTrack = { stage: null, startT: 0, startDone: 0 };
       await fetch("/api/reindex", { method: "POST" });
