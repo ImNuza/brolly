@@ -1103,19 +1103,22 @@ _shelf_proc: subprocess.Popen | None = None
 _shelf_lock = threading.Lock()
 
 # A release on any of these means the drag ended back on a web page (almost
-# always Brolly's own), not on an app that should receive the file — matched
-# case-insensitively against the window owner's name.
-_BROWSER_APPS = (
-    "chrome",
-    "safari",
-    "firefox",
-    "arc",
-    "edge",
-    "brave",
-    "opera",
-    "vivaldi",
-    "orion",
+# always Brolly's own), not on an app that should receive the file. Matched
+# on the owner name's FIRST word (or first two for the vendor-prefixed
+# names), never as a substring — "Arc" is a browser but "Archive Utility"
+# is not, and a wrong match here silently swallows a real hand-off.
+_BROWSER_FIRST_WORDS = frozenset(
+    ("chrome", "chromium", "safari", "firefox", "brave", "opera", "vivaldi", "orion", "arc", "dia")
 )
+_BROWSER_FIRST_TWO_WORDS = frozenset(("google chrome", "microsoft edge"))
+
+
+def _is_browser(owner: str) -> bool:
+    words = owner.lower().split()
+    return bool(words) and (
+        words[0] in _BROWSER_FIRST_WORDS
+        or " ".join(words[:2]) in _BROWSER_FIRST_TWO_WORDS
+    )
 
 
 def _pointer_location() -> tuple[float, float] | None:
@@ -1222,7 +1225,7 @@ def shelf(body: ShelfBody, request: Request) -> dict:
     point = _pointer_location()
     x, y = point if point is not None else (body.x, body.y)
     owner = _owner_under_point(x, y)
-    if owner is not None and any(b in owner.lower() for b in _BROWSER_APPS):
+    if owner is not None and _is_browser(owner):
         return {"ok": True, "ignored": "browser"}
     log_path = sidecar.data_dir() / "shelf.log"
     env = dict(

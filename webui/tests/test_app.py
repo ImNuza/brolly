@@ -2229,6 +2229,17 @@ class TestApiShelf:
         assert spawned == []
         assert live.terminated is False
 
+    def test_browser_name_matching_is_word_based(self, app_module):
+        """"Arc" is a browser; "Archive Utility" merely starts with the same
+        letters — a substring match would silently swallow a real hand-off."""
+        assert app_module._is_browser("Arc")
+        assert app_module._is_browser("Google Chrome")
+        assert app_module._is_browser("Safari Technology Preview")
+        assert app_module._is_browser("Microsoft Edge")
+        assert not app_module._is_browser("Archive Utility")
+        assert not app_module._is_browser("CapCut")
+        assert not app_module._is_browser("Final Cut Pro")
+
     def test_native_cursor_position_overrides_browser_release_point(
         self, app_module, footage_root, client, monkeypatch
     ):
