@@ -381,6 +381,35 @@
   .enroll-card input[type="file"] { font-size: 12.5px; color: var(--muted); }
   .enroll-acts { display: flex; gap: 10px; justify-content: flex-end; }
 
+  /* Settings: footage-folder picker (reuses .enroll-overlay backdrop) */
+  .set-card { width: min(560px, calc(100vw - 40px)); }
+  .set-current { font-family: var(--mono); font-size: 12px; color: var(--muted); word-break: break-all; }
+  .set-current b { color: var(--text); font-weight: 500; }
+  .set-crumb {
+    display: flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 12px;
+    color: var(--muted); min-height: 20px; word-break: break-all;
+  }
+  .set-up {
+    font-family: var(--mono); font-size: 11px; color: var(--muted); background: transparent;
+    border: 1px solid var(--line-2); border-radius: 999px; padding: 3px 10px; cursor: pointer;
+    white-space: nowrap; transition: all 0.15s ease;
+  }
+  .set-up:hover { color: var(--text); border-color: var(--accent); }
+  .set-up:disabled { opacity: 0.4; cursor: default; }
+  .set-list {
+    max-height: 300px; overflow-y: auto; border: 1px solid var(--line); border-radius: 10px;
+    background: var(--bg-3); padding: 6px;
+  }
+  .set-row {
+    display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-radius: 8px;
+    cursor: pointer; font-size: 13.5px; color: var(--text); transition: background 0.12s ease;
+  }
+  .set-row:hover { background: var(--accent-soft); }
+  .set-row .ico { flex: none; color: var(--accent); }
+  .set-empty { padding: 16px 12px; font-size: 12.5px; color: var(--muted); text-align: center; }
+  .set-hint { font-size: 12px; color: var(--muted); }
+  .set-hint b { color: var(--text); font-weight: 500; }
+
   /* Highlights: surfaces distinctive clips without typing a query */
   .highlights-btn {
     display: inline-flex; align-items: center; gap: 8px; margin-top: 14px;
@@ -767,6 +796,9 @@
   .btn:hover { border-color: var(--accent); background: var(--accent-soft); }
   .btn.primary { background: var(--accent); color: #1a0d05; border-color: transparent; }
   .btn.primary:hover { background: var(--accent-2); }
+  .btn:disabled { opacity: 0.4; cursor: default; }
+  .btn:disabled:hover { background: transparent; border-color: var(--line-2); }
+  .btn.primary:disabled:hover { background: var(--accent); }
   .modal-close {
     position: absolute; top: 24px; right: 28px; width: 42px; height: 42px; border-radius: 50%;
     background: var(--bg-2); border: 1px solid var(--line-2); color: var(--muted);
@@ -807,6 +839,7 @@
         <div style="display:flex; gap:8px;">
           <button class="select-btn" id="selectModeBtn" type="button" title="Select clips to export to an editor">Select</button>
           <button class="collections-btn" id="collectionsBtn" type="button">Collections</button>
+          <button class="reindex-btn" id="settingsBtn" type="button" title="Choose which folder Brolly indexes">Folder</button>
           <button class="reindex-btn" id="reindex">Re-index</button>
         </div>
       </div>
@@ -998,6 +1031,23 @@
       <div class="enroll-acts">
         <button class="btn" id="nameFaceCancel" type="button">Cancel</button>
         <button class="btn primary" id="nameFaceSubmit" type="button">Save person</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="enroll-overlay" id="settingsOverlay">
+    <div class="enroll-card set-card">
+      <h3>Footage folder</h3>
+      <p class="set-current">Brolly is indexing: <b id="setCurrent">…</b></p>
+      <div class="set-crumb">
+        <button class="set-up" id="setUp" type="button">↑ Up</button>
+        <span id="setPath">Pick a drive or folder</span>
+      </div>
+      <div class="set-list" id="setList"></div>
+      <p class="set-hint" id="setHint">Open a folder, then use it. Switching clears the current index and re-indexes the new folder.</p>
+      <div class="enroll-acts">
+        <button class="btn" id="setCancel" type="button">Cancel</button>
+        <button class="btn primary" id="setUse" type="button" disabled>Use this folder</button>
       </div>
     </div>
   </div>
@@ -2731,6 +2781,80 @@
     startReindexPoll();
   };
 
+  // --- Settings: footage-folder picker ---------------------------------
+  // browseOpen is the folder currently shown inside the picker, or null on the
+  // top-level "drives" screen. "Use this folder" indexes browseOpen, so it is
+  // only enabled once the user has stepped into a real folder.
+  const FOLDER_ICON = '<svg class="ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+  let browseOpen = null;
+
+  async function openSettings() {
+    try {
+      const r = await fetch("/api/footage"); const f = await r.json();
+      $("setCurrent").textContent = f.path + (f.exists ? "" : "  (not connected)");
+    } catch (e) { $("setCurrent").textContent = "unknown"; }
+    $("settingsOverlay").classList.add("open");
+    await browseTo(null);
+  }
+  function closeSettings() { $("settingsOverlay").classList.remove("open"); }
+
+  async function browseTo(path) {
+    const list = $("setList");
+    list.innerHTML = '<div class="set-empty">Loading…</div>';
+    let data;
+    try {
+      const url = path ? "/api/browse?path=" + encodeURIComponent(path) : "/api/browse";
+      const r = await fetch(url);
+      if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error(e.detail || "Could not open that folder"); }
+      data = await r.json();
+    } catch (e) { list.innerHTML = '<div class="set-empty">' + escapeHtml(e.message) + "</div>"; return; }
+
+    browseOpen = data.path;                       // null on the drives screen
+    $("setUp").disabled = !data.parent && !data.path;
+    $("setUp").dataset.parent = data.parent || "";
+    $("setPath").textContent = data.path || "Pick a drive or folder";
+    $("setUse").disabled = !data.path;            // can only index a real folder
+    $("setUse").textContent = data.path
+      ? "Use this folder" + (data.video_count ? " (" + data.video_count + " videos here)" : "")
+      : "Use this folder";
+
+    if (!data.entries.length) {
+      list.innerHTML = '<div class="set-empty">' + (data.path ? "No sub-folders here — you can still use this folder." : "No drives found.") + "</div>";
+      return;
+    }
+    list.innerHTML = "";
+    data.entries.forEach((ent) => {
+      const row = document.createElement("div");
+      row.className = "set-row";
+      row.innerHTML = FOLDER_ICON + "<span>" + escapeHtml(ent.name) + "</span>";
+      row.onclick = () => browseTo(ent.path);
+      list.appendChild(row);
+    });
+  }
+
+  $("settingsBtn").onclick = openSettings;
+  $("setCancel").onclick = closeSettings;
+  $("setUp").onclick = () => browseTo($("setUp").dataset.parent || null);
+  $("setUse").onclick = async () => {
+    if (!browseOpen) return;
+    if (!confirm("Index this folder?\n\n" + browseOpen + "\n\nThis clears the current index and re-indexes the new folder.")) return;
+    try {
+      const r = await fetch("/api/footage", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: browseOpen }),
+      });
+      const res = await r.json();
+      if (!r.ok || !res.ok) throw new Error(res.detail || "Could not switch folder");
+      closeSettings();
+      $("setCurrent").textContent = res.path;
+      toast(res.persisted ? "Folder set — re-indexing…" : "Folder set (couldn't save to config) — re-indexing…");
+      await loadFolders();
+      rxTrack = { stage: null, startT: 0, startDone: 0 };
+      await fetch("/api/reindex", { method: "POST" });
+      startReindexPoll();
+    } catch (e) { toast(e.message || "Could not switch folder"); }
+  };
+
   $("selectModeBtn").onclick = toggleSelectMode;
   $("etFolder").onclick = () => triggerExport();
   $("etReveal").onclick = revealLastExport;
@@ -2776,7 +2900,8 @@
     if (popover.contains(e.target) || e.target.closest('[data-act="add-to-collection"]')) return;
     closeAddPopover();
   });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeAddPopover(); closeSidebar(); closeEnrollModal(); closeNameFaceDialog(); } });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeAddPopover(); closeSidebar(); closeEnrollModal(); closeNameFaceDialog(); closeSettings(); } });
+  $("settingsOverlay").addEventListener("click", (e) => { if (e.target === $("settingsOverlay")) closeSettings(); });
 
   // If an index is already running when the page loads (e.g. it was kicked
   // off from another tab), show the bar and start polling straight away.

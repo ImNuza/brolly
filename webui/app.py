@@ -67,6 +67,31 @@ EXPORT_ROOT = Path(
 ).resolve()
 DEFAULT_EXPORT_NAME = "export"
 
+# brolly.conf lives at the repo root (webui/ -> repo root). The Settings panel
+# writes the chosen footage folder back into it so the choice survives a
+# restart (brolly.sh sources this file and exports BROLL_FOOTAGE from it).
+CONFIG_FILE = Path(__file__).resolve().parent.parent / "brolly.conf"
+
+
+def _persist_footage_root(path: Path) -> None:
+    """Write ``BROLL_FOOTAGE`` into brolly.conf so a folder change made from
+    the UI is still in effect after the app is restarted.
+
+    Rewrites an existing ``BROLL_FOOTAGE=`` line in place, appends one if the
+    file exists without it, or creates the file. Best-effort: the running
+    footage root is updated regardless, so a write failure only means the
+    choice would not persist across a restart, which is surfaced to the caller.
+    """
+    line = f'BROLL_FOOTAGE="{path}"'
+    text = CONFIG_FILE.read_text() if CONFIG_FILE.exists() else ""
+    if re.search(r"^\s*BROLL_FOOTAGE\s*=.*$", text, flags=re.M):
+        text = re.sub(r"^\s*BROLL_FOOTAGE\s*=.*$", line, text, count=1, flags=re.M)
+    elif text:
+        text = text.rstrip("\n") + "\n" + line + "\n"
+    else:
+        text = line + "\n"
+    CONFIG_FILE.write_text(text)
+
 # /api/search always over-fetches from the store, since post-processing
 # (per-file grouping, and any active folder scope or filter) can only drop
 # or collapse candidates, never add them. Without over-fetching, grouping
@@ -475,6 +500,114 @@ def font_file(filename: str) -> FileResponse:
 @app.get("/api/folders")
 def folders() -> dict:
     return {"folders": sidecar.list_folders()}
+
+
+_VIDEO_SUFFIXES = {".mp4", ".mov"}
+
+
+@app.get("/api/browse")
+def browse(path: str | None = None) -> dict:
+    """Back the Settings folder picker: list the sub-folders of *path*.
+
+    With no path, returns starting points (the home folder and each mounted
+    drive under /Volumes) so the user never has to type one. Folders only
+    (this picker chooses a folder to index); hidden dot-folders and any child
+    that raises on stat are skipped. This is a localhost, single-user tool, so
+    walking the machine's own filesystem here is intended, not a leak.
+    """
+    if not path:
+        entries = []
+        home = Path.home()
+        entries.append({"name": f"Home ({home.name})", "path": str(home)})
+        volumes = Path("/Volumes")
+        if volumes.is_dir():
+            for child in sorted(volumes.iterdir(), key=lambda x: x.name.lower()):
+                try:
+                    if child.is_dir():
+                        entries.append({"name": child.name, "path": str(child)})
+                except OSError:
+                    continue
+        return {"path": None, "parent": None, "entries": entries, "video_count": 0}
+
+    target = Path(path).expanduser()
+    try:
+        target = target.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise HTTPException(status_code=404, detail="That folder is not there (is the drive connected?)")
+    if not target.is_dir():
+        raise HTTPException(status_code=400, detail="That is a file, not a folder")
+
+    entries = []
+    video_count = 0
+    try:
+        for child in sorted(target.iterdir(), key=lambda x: x.name.lower()):
+            if child.name.startswith("."):
+                continue
+            try:
+                if child.is_dir():
+                    entries.append({"name": child.name, "path": str(child)})
+                elif child.suffix.lower() in _VIDEO_SUFFIXES:
+                    video_count += 1
+            except OSError:
+                continue
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="No permission to open that folder")
+
+    parent = str(target.parent) if target.parent != target else None
+    return {"path": str(target), "parent": parent, "entries": entries, "video_count": video_count}
+
+
+@app.get("/api/footage")
+def get_footage() -> dict:
+    """Current footage folder and whether it is reachable right now."""
+    return {"path": str(FOOTAGE_ROOT), "exists": FOOTAGE_ROOT.is_dir()}
+
+
+class FootageBody(BaseModel):
+    path: str
+
+
+@app.post("/api/footage")
+def set_footage(body: FootageBody) -> dict:
+    """Point Brolly at a new footage folder (the Settings panel's Save action).
+
+    "Replace" semantics: the previous folder's index is cleared so searches
+    reflect only the new folder. Refuses to switch mid-index (the running pass
+    still targets the old root). Updates the running root and writes the choice
+    to brolly.conf so it survives a restart, then the caller kicks off a
+    re-index of the new folder.
+    """
+    global FOOTAGE_ROOT
+    if state.reindex_status["running"]:
+        raise HTTPException(status_code=409, detail="Indexing is running — wait for it to finish before switching folders.")
+
+    raw = (body.path or "").strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="No folder chosen")
+    candidate = Path(raw).expanduser()
+    try:
+        candidate = candidate.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise HTTPException(status_code=404, detail="That folder is not there (is the drive connected?)")
+    if not candidate.is_dir():
+        raise HTTPException(status_code=400, detail="That is a file, not a folder")
+
+    # Replace: drop the old folder's vectors and sidecar-derived data so the
+    # library reflects only the new folder once re-indexed.
+    sidecar.clear_footage_data()
+    if state.store is not None:
+        try:
+            state.store.reset()
+        except Exception:  # noqa: BLE001 — a reset failure must not block the switch
+            pass
+
+    FOOTAGE_ROOT = candidate
+    persisted = True
+    try:
+        _persist_footage_root(candidate)
+    except OSError:
+        persisted = False
+    return {"ok": True, "path": str(candidate), "persisted": persisted}
 
 
 def _grouped_search(

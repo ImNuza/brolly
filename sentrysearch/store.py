@@ -126,6 +126,22 @@ class SentryStore:
     def collection(self) -> chromadb.Collection:
         return self._collection
 
+    def reset(self) -> None:
+        """Drop every vector in this collection and recreate it empty.
+
+        Used when switching the footage folder: the stored chunk embeddings
+        all point at the old folder's clips, so they are cleared rather than
+        left to surface stale hits. The collection is recreated with the same
+        name and metadata so subsequent add_chunk calls behave unchanged.
+        """
+        name = self._collection.name
+        metadata = self._collection.metadata
+        self._client.delete_collection(name)
+        self._collection = self._client.get_or_create_collection(
+            name=name,
+            metadata=metadata,
+        )
+
     def get_backend(self) -> str:
         """Return the backend this index was built with."""
         meta = self._collection.metadata or {}
