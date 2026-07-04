@@ -28,3 +28,6 @@ CLAUDE.md
 
 # Personal face reference photos (never commit photos of real people)
 docs/face/
+
+# Claude Code personal settings
+.claude/settings.local.json
