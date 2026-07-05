@@ -167,3 +167,24 @@ class TestLocalEmbedderMethods:
         with pytest.raises(LocalModelError):
             embedder.embed_video_chunk("/fake/path.mp4")
         embedder._load_model.assert_called_once()
+
+
+class TestUnload:
+    """unload() frees the resident model so the web server can drop its search
+    copy while a re-index subprocess runs its own, instead of holding an 8B
+    model in memory twice on a machine with no spare RAM for it."""
+
+    def test_unload_clears_model_and_processor(self):
+        embedder = LocalEmbedder(model_name="qwen2b")
+        embedder._model = object()       # stand in for a loaded model/processor
+        embedder._processor = object()
+        embedder.unload()
+        # Both cleared, so the next embed's _load_model() reloads instead of
+        # short-circuiting on an already-loaded model.
+        assert embedder._model is None
+        assert embedder._processor is None
+
+    def test_unload_is_safe_when_never_loaded(self):
+        embedder = LocalEmbedder(model_name="qwen2b")
+        embedder.unload()                # must not raise
+        assert embedder._model is None

@@ -455,6 +455,7 @@ def index(directory, chunk_duration, overlap, preprocess, target_resolution,
         new_chunks = 0
         skipped_chunks = 0
         dlq_chunks = 0
+        failed_files = 0
 
         if verbose:
             click.echo(f"[verbose] DB path: {store._client._identifier}", err=True)
@@ -483,10 +484,26 @@ def index(directory, chunk_duration, overlap, preprocess, target_resolution,
                     )
                     continue
             except Exception:
-                # Duration probe failed — let chunk_video surface the error
+                # Duration probe failed — fall through and let chunk_video try
+                # again; if the file is genuinely unreadable the guard below
+                # skips just this file instead of aborting the whole run.
                 pass
 
-            chunks = chunk_video(abs_path, chunk_duration=chunk_duration, overlap=overlap)
+            try:
+                chunks = chunk_video(abs_path, chunk_duration=chunk_duration, overlap=overlap)
+            except Exception as exc:  # noqa: BLE001
+                # One unreadable file (corrupt/truncated download, 0-byte clip,
+                # or a non-video that slipped past the scan) must not sink the
+                # whole run. Skip it, count it, and keep indexing the rest —
+                # otherwise a single bad file at clip 3/400 wastes the overnight
+                # pass and every clip after it silently goes unindexed.
+                failed_files += 1
+                click.secho(
+                    f"Skipping ({file_idx}/{total_files}): {basename} "
+                    f"(could not read: {type(exc).__name__})",
+                    fg="yellow",
+                )
+                continue
             num_chunks = len(chunks)
             file_new_chunks = 0
 
@@ -599,6 +616,10 @@ def index(directory, chunk_duration, overlap, preprocess, target_resolution,
             parts.append(f"skipped {skipped_chunks} still")
         if dlq_chunks:
             parts.append(f"{dlq_chunks} failed → DLQ")
+        if failed_files:
+            parts.append(
+                f"{failed_files} unreadable file{'s' if failed_files != 1 else ''} skipped"
+            )
         extra = f" ({', '.join(parts)})" if parts else ""
         click.echo(
             f"\nIndexed {new_chunks} new chunks from {new_files} files{extra}. "

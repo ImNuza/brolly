@@ -4866,3 +4866,51 @@ class TestNullByteRejection:
     def test_helper_accepts_clean_string(self, app_module):
         # A string without a null byte passes through untouched (no raise).
         app_module._reject_null_byte("perfectly/ordinary/name.mp4")
+
+
+def test_run_reindex_unloads_resident_model_before_indexing(monkeypatch):
+    """The web server's resident search model is idle during a re-index (which
+    spawns its own indexer process), so _run_reindex drops it first to avoid
+    holding an 8B model in memory twice."""
+    from unittest.mock import MagicMock
+    from webui import app as webui_app
+
+    fake_embedder = MagicMock()
+    monkeypatch.setattr(webui_app.state, "embedder", fake_embedder)
+
+    # A subprocess that exits nonzero so the metadata/ocr/speech/faces stages
+    # are skipped, keeping the test fast and offline.
+    fake_proc = MagicMock()
+    fake_proc.stdout = iter([])
+    fake_proc.returncode = 1
+    monkeypatch.setattr(webui_app.subprocess, "Popen", lambda *a, **k: fake_proc)
+
+    webui_app._run_reindex()
+
+    fake_embedder.unload.assert_called_once()
+
+
+def test_run_reindex_reopens_store_so_new_vectors_are_visible(monkeypatch):
+    """The index is written by a separate `sentrysearch` process, which leaves
+    the server's chromadb client stale: count() sees the new rows but
+    get()/query() raise 'Error finding id'. _run_reindex must re-open
+    state.store, or search and highlights stay broken until a server restart."""
+    from unittest.mock import MagicMock
+    from webui import app as webui_app
+
+    old_store = MagicMock()
+    new_store = MagicMock()
+    monkeypatch.setattr(webui_app.state, "store", old_store)
+    monkeypatch.setattr(webui_app.state, "embedder", MagicMock())
+
+    fake_proc = MagicMock()
+    fake_proc.stdout = iter([])
+    fake_proc.returncode = 0
+    monkeypatch.setattr(webui_app.subprocess, "Popen", lambda *a, **k: fake_proc)
+    monkeypatch.setattr(webui_app, "SentryStore", lambda *a, **k: new_store)
+    for stage in ("_run_metadata_stage", "_run_ocr_stage", "_run_speech_stage", "_run_faces_stage"):
+        monkeypatch.setattr(webui_app, stage, lambda: None)
+
+    webui_app._run_reindex()
+
+    assert webui_app.state.store is new_store

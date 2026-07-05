@@ -249,6 +249,52 @@ class TestIndexCommand:
         entry = dlq_instance.entries()["failing_id"]
         assert "out of memory" in entry["error"].lower()
 
+    def test_index_one_unreadable_file_does_not_abort_the_rest(self, runner, tmp_path):
+        # A file that cannot be chunked at all (a corrupt/truncated download, a
+        # 0-byte .mp4, a non-video that slipped past the scan) must not sink the
+        # whole run: the good clips around it still get indexed. The bad name
+        # sorts first, so the failure happens before the good file is reached.
+        import subprocess as sp
+        d = tmp_path / "vids"
+        d.mkdir()
+        (d / "a_bad.mp4").write_bytes(b"not a real video")
+        good = d / "b_good.mp4"
+        good.write_bytes(b"fake")
+
+        chunk_dir = tmp_path / "chunks"
+        chunk_dir.mkdir()
+        chunk_path = chunk_dir / "chunk_000.mp4"
+        chunk_path.write_bytes(b"chunk")
+
+        def fake_chunk_video(path, *args, **kwargs):
+            if path.endswith("a_bad.mp4"):
+                raise sp.CalledProcessError(1, ["ffprobe", path])
+            return [{
+                "chunk_path": str(chunk_path),
+                "source_file": str(good.resolve()),
+                "start_time": 0.0,
+                "end_time": 1.0,
+            }]
+
+        mock_store = MagicMock()
+        mock_store.has_chunk.return_value = False
+        mock_store.make_chunk_id.return_value = "abc123"
+        mock_store.get_stats.return_value = {
+            "total_chunks": 1, "unique_source_files": 1,
+        }
+        mock_embedder = MagicMock()
+        mock_embedder.embed_video_chunk.return_value = [0.1] * 768
+
+        with patch("sentrysearch.store.SentryStore", return_value=mock_store), \
+             patch("sentrysearch.embedder.get_embedder", return_value=mock_embedder), \
+             patch("sentrysearch.chunker.chunk_video", side_effect=fake_chunk_video), \
+             patch("sentrysearch.chunker.is_still_frame_chunk", return_value=False):
+            result = runner.invoke(cli, ["index", str(d), "--no-preprocess"])
+
+        assert result.exit_code == 0, result.output
+        # The good clip after the failing one was still indexed.
+        mock_store.add_chunk.assert_called_once()
+
     def test_index_skips_dlq_chunks_by_default(self, runner, tmp_path):
         d = tmp_path / "vids"
         d.mkdir()

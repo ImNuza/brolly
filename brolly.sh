@@ -25,6 +25,22 @@ ensure_uv() {
   fi
 }
 
+# Point the model caches at wherever brolly.conf put them (e.g. an external
+# drive), so the large scene models (HF_HOME) and the face pack
+# (INSIGHTFACE_HOME) stay off the internal disk. Exported so the `sentrysearch`
+# indexer and the web app's subprocesses inherit them. No-op when brolly.conf
+# leaves them unset, in which case models default to ~/.cache and ~/.insightface.
+export_model_cache() {
+  if [ -n "${HF_HOME:-}" ]; then
+    export HF_HOME
+    if [ ! -d "$HF_HOME" ]; then
+      echo "WARNING: HF_HOME is set to $HF_HOME but that folder is not there."
+      echo "If your models live on an external drive, connect it before indexing."
+    fi
+  fi
+  if [ -n "${INSIGHTFACE_HOME:-}" ]; then export INSIGHTFACE_HOME; fi
+}
+
 case "${1:-help}" in
   setup)
     ensure_uv
@@ -49,6 +65,7 @@ case "${1:-help}" in
     ;;
   index)
     ensure_uv
+    export_model_cache
     FOOTAGE="${2:-${BROLL_FOOTAGE:-}}"
     if [ -z "$FOOTAGE" ]; then
       echo "No footage folder set. Either edit brolly.conf (BROLL_FOOTAGE) or run:"
@@ -67,6 +84,7 @@ case "${1:-help}" in
     ;;
   start)
     ensure_uv
+    export_model_cache
     export BROLL_MODEL="$MODEL"
     if [ -n "${BROLL_FOOTAGE:-}" ]; then export BROLL_FOOTAGE; fi
     echo "Starting Brolly at http://localhost:$PORT (Ctrl+C to stop)..."
