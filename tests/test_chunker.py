@@ -191,5 +191,28 @@ class TestScanDirectory:
         extensions = {os.path.splitext(r)[1].lower() for r in results}
         assert extensions == {".mp4", ".mov"}
 
+    def test_excludes_appledouble_sidecars(self, tmp_path):
+        # On exFAT/FAT/SMB/NAS volumes macOS writes a hidden AppleDouble "._"
+        # sidecar next to every real file. It shares the video extension but is
+        # a tiny non-video stub that ffprobe cannot read, so scanning it aborts
+        # the whole index run. It must never be treated as footage.
+        (tmp_path / "clip.mp4").write_text("real")
+        (tmp_path / "._clip.mp4").write_text("appledouble")
+        (tmp_path / "._movie.MOV").write_text("appledouble")
+        sub = tmp_path / "DJI MIMO"
+        sub.mkdir()
+        (sub / "shot.mov").write_text("real")
+        (sub / "._shot.mov").write_text("appledouble")
+
+        results = scan_directory(str(tmp_path))
+        assert {os.path.basename(r) for r in results} == {"clip.mp4", "shot.mov"}
+
+    def test_excludes_hidden_dotfiles(self, tmp_path):
+        (tmp_path / "clip.mp4").write_text("real")
+        (tmp_path / ".hidden.mp4").write_text("hidden")
+
+        results = scan_directory(str(tmp_path))
+        assert {os.path.basename(r) for r in results} == {"clip.mp4"}
+
     def test_empty_directory(self, tmp_path):
         assert scan_directory(str(tmp_path)) == []

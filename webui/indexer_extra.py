@@ -151,7 +151,14 @@ def _ffmpeg_bin() -> str:
 
 
 def is_supported_video_file(name: str) -> bool:
-    """Return whether *name* has a supported extension, case-insensitive."""
+    """Return whether *name* is a supported video, case-insensitive.
+
+    Hidden dotfiles are rejected, including the AppleDouble "._" sidecars macOS
+    writes on exFAT/FAT/SMB/NAS volumes: they share the real clip's extension
+    but are non-video stubs that ffprobe cannot read.
+    """
+    if name.startswith("."):
+        return False
     return name.lower().endswith(VIDEO_EXTENSIONS)
 
 
@@ -704,8 +711,14 @@ def load_face_analyzer():
     """
     from insightface.app import FaceAnalysis
 
+    # INSIGHTFACE_HOME lets the ~330MB buffalo_l pack live next to the footage
+    # on an external drive instead of the internal disk; unlike HuggingFace
+    # (HF_HOME) insightface has no env var of its own, so we read one here and
+    # pass it as the model root. Defaults to insightface's own ~/.insightface.
+    root = os.path.expanduser(os.environ.get("INSIGHTFACE_HOME", "~/.insightface"))
     analyzer = FaceAnalysis(
         name="buffalo_l",
+        root=root,
         allowed_modules=["detection", "recognition"],
         providers=["CPUExecutionProvider"],
     )

@@ -225,6 +225,26 @@ class TestRunIncremental:
         assert sidecar.counts()["files"] == 0
 
 
+class TestIterVideoFiles:
+    """Discovery for the metadata/OCR/speech/faces passes must skip the same
+    hidden AppleDouble "._" sidecars the scene indexer skips, so those passes
+    never waste an ffprobe on a non-video stub or record a junk row for it."""
+
+    def test_excludes_appledouble_sidecars_and_dotfiles(self, tmp_path):
+        from webui import indexer_extra
+
+        (tmp_path / "clip.mp4").write_text("real")
+        (tmp_path / "._clip.mp4").write_text("appledouble")
+        sub = tmp_path / "iPhone Dewa"
+        sub.mkdir()
+        (sub / "shot.MOV").write_text("real")
+        (sub / "._shot.MOV").write_text("appledouble")
+        (sub / ".hidden.mov").write_text("hidden")
+
+        found = {p.name for p in indexer_extra._iter_video_files(tmp_path)}
+        assert found == {"clip.mp4", "shot.MOV"}
+
+
 class TestRunErrorIsolation:
     """A single unprobeable file (bad extension on a non-video, truncated
     download, 0-byte file, ...) must not abort the rest of the batch: the
@@ -1444,6 +1464,45 @@ def _install_fake_faces(
 
     monkeypatch.setattr(indexer_extra, "load_face_analyzer", _fake_load)
     monkeypatch.setattr(indexer_extra, "_detect_faces", _fake_detect)
+
+
+class TestLoadFaceAnalyzer:
+    """The buffalo_l face pack must load from INSIGHTFACE_HOME when set, so the
+    ~330MB of face models can live on an external drive next to the footage
+    instead of the internal disk. With no env set it stays at ~/.insightface."""
+
+    def _patch_face_analysis(self, monkeypatch):
+        from webui import indexer_extra
+        import insightface.app
+
+        captured = {}
+
+        class FakeFaceAnalysis:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+            def prepare(self, **kwargs):
+                pass
+
+        monkeypatch.setattr(insightface.app, "FaceAnalysis", FakeFaceAnalysis)
+        return indexer_extra, captured
+
+    def test_uses_insightface_home_env_when_set(self, monkeypatch, tmp_path):
+        indexer_extra, captured = self._patch_face_analysis(monkeypatch)
+        home = tmp_path / "models_on_ssd"
+        monkeypatch.setenv("INSIGHTFACE_HOME", str(home))
+
+        indexer_extra.load_face_analyzer()
+
+        assert captured["root"] == str(home)
+
+    def test_defaults_to_home_insightface_when_unset(self, monkeypatch):
+        indexer_extra, captured = self._patch_face_analysis(monkeypatch)
+        monkeypatch.delenv("INSIGHTFACE_HOME", raising=False)
+
+        indexer_extra.load_face_analyzer()
+
+        assert captured["root"] == str(Path.home() / ".insightface")
 
 
 class TestRunFaces:
