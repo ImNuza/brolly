@@ -94,6 +94,31 @@ class LocalEmbedder(BaseEmbedder):
         self._model = None
         self._processor = None
 
+    def unload(self) -> None:
+        """Release the loaded model and free its GPU/MPS memory; the next embed
+        call reloads it lazily (every embed method calls _load_model first).
+
+        The web server preloads a model for instant search, but that copy sits
+        idle during a re-index, which spawns a separate process with its own
+        model. Dropping the resident copy first means an 8B model is not held
+        in memory twice, which is the difference between fitting and swapping
+        on a 48GB Mac.
+        """
+        if self._model is None:
+            return
+        self._model = None
+        self._processor = None
+        import gc
+        gc.collect()
+        try:
+            import torch
+            if torch.backends.mps.is_available():
+                torch.mps.empty_cache()
+            elif torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:  # noqa: BLE001 - freeing cache must never break unload
+            pass
+
     def _load_model(self):
         if self._model is not None:
             return
@@ -436,6 +461,20 @@ class LocalEmbedder(BaseEmbedder):
 
         result = self._truncate_and_normalize(embeddings[0], self._dimensions)
         elapsed = time.monotonic() - t0
+
+        # Release this chunk's activation tensors before the next one, so the
+        # MPS/CUDA caching allocator does not hold the run's peak for its whole
+        # duration. Video embedding (up to 32 frames through an 8B model) is
+        # memory-heavy; without this the resident footprint climbs steadily and
+        # pushes a 48GB Mac into swap partway through a large library.
+        del inputs, outputs, embeddings
+        try:
+            if torch.backends.mps.is_available():
+                torch.mps.empty_cache()
+            elif torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:  # noqa: BLE001 - cache release is best-effort
+            pass
 
         if verbose:
             print(

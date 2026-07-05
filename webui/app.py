@@ -2356,6 +2356,15 @@ def _run_reindex() -> None:
         state.reindex_status.update(
             running=True, stage="vectors", done=0, total=0, message="starting"
         )
+        # The index runs in a separate `sentrysearch` process with its own model
+        # copy. The web server's resident search model is idle during indexing,
+        # so drop it first: otherwise an 8B model is held twice (~16GB wasted),
+        # which pushes a 48GB Mac into swap. It reloads on the next search.
+        if state.embedder is not None:
+            try:
+                state.embedder.unload()
+            except Exception:  # noqa: BLE001 - freeing the model must not block indexing
+                pass
         try:
             # --retry-failed: chunks that errored in a previous run are parked
             # in the DLQ and silently skipped by default. A user pressing
@@ -2398,6 +2407,15 @@ def _run_reindex() -> None:
         except Exception as exc:  # noqa: BLE001
             state.reindex_status.update(message=f"error: {exc}")
         finally:
+            # The vectors were written by a separate `sentrysearch` process, so
+            # our chromadb client is now stale: count() sees the new rows but
+            # get()/query() raise "Error finding id". Re-open the store (the
+            # embedder reloads lazily on the next search) so search and
+            # highlights see the freshly indexed clips without a server restart.
+            try:
+                state.store = SentryStore(backend="local", model=MODEL)
+            except Exception:  # noqa: BLE001 - a refresh failure must not wedge the server
+                pass
             state.reindex_status["running"] = False
 
 
