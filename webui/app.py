@@ -27,6 +27,7 @@ from urllib.parse import quote, urlparse
 
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel
 
@@ -358,6 +359,19 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Brolly", lifespan=lifespan)
+
+# Brolly binds to 127.0.0.1 and has no auth by design. A request whose Host
+# header names anything but this machine is a DNS-rebinding attempt from a page
+# the user is visiting, so refuse it for EVERY route — including the GETs that
+# carry no Origin for _reject_cross_origin to check. Some endpoints act on the
+# machine (the drag hand-off can move the mouse; re-index and folder export
+# write files), so this outer guard matters more than it did for search-only
+# Brolly. "testserver" is FastAPI TestClient's default Host, kept so the suite
+# exercises the real middleware stack.
+app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=["localhost", "127.0.0.1", "testserver"],
+)
 
 
 # --- Helpers --------------------------------------------------------------
