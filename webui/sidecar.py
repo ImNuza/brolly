@@ -112,35 +112,6 @@ CREATE TABLE IF NOT EXISTS favorites (
 )
 """
 
-# The CapCut bin: the single, durable set of clips the user is staging to
-# mirror into a CapCut project's media panel. One row per file (path is the
-# PRIMARY KEY, so adding the same clip twice is a no-op). Deliberately one flat
-# bin, not per-project: the user picks the target project at sync time, and the
-# bin is "the clips I want over there", independent of which project that is.
-_SCHEMA_CAPCUT_BIN = """
-CREATE TABLE IF NOT EXISTS capcut_bin (
-    file TEXT PRIMARY KEY,
-    added_at TEXT
-)
-"""
-
-# A ledger of which footage paths Brolly has ever written into a given CapCut
-# project's media panel. Used only to CLASSIFY a removal during an exact-match
-# sync: a panel entry Brolly added is safe to remove quietly, while one the
-# user imported inside CapCut (not in this ledger) must be flagged loudly in
-# the confirm step. Keyed by (draft_path, file) so re-adding is idempotent; the
-# entry ids CapCut assigns churn on every re-add, so this tracks by path, which
-# is stable. Rows are harmless if stale (a since-deleted draft just never
-# matches), so nothing prunes them.
-_SCHEMA_CAPCUT_ADDED = """
-CREATE TABLE IF NOT EXISTS capcut_added (
-    draft_path TEXT,
-    file TEXT,
-    added_at TEXT,
-    PRIMARY KEY (draft_path, file)
-)
-"""
-
 # One row per face detection made by the faces pass: where (file, t, bbox) and
 # who-shaped (a 512-float32 ArcFace embedding as an opaque BLOB, L2-normalized
 # by the writer so search can treat cosine similarity as a dot product). The
@@ -260,8 +231,6 @@ def init_db() -> None:
         con.execute(_SCHEMA_COLLECTIONS)
         con.execute(_SCHEMA_COLLECTION_MEMBERS)
         con.execute(_SCHEMA_FAVORITES)
-        con.execute(_SCHEMA_CAPCUT_BIN)
-        con.execute(_SCHEMA_CAPCUT_ADDED)
         con.execute(_SCHEMA_FACES)
         con.execute(_SCHEMA_FACES_FILE_INDEX)
         con.execute(_SCHEMA_PERSONS)
@@ -923,15 +892,10 @@ def clear_footage_data() -> None:
     an enrolled face is a reusable identity, not footage, and re-indexing the
     new folder re-detects faces to match against it. Collection *names* are
     kept too (emptied of members) so a user's bins survive a folder switch.
-
-    The CapCut bin is cleared as well: it stages paths from the folder being
-    switched away from, which are no longer in scope. The capcut_added ledger
-    is left alone — it is keyed by CapCut project and self-heals (its rows only
-    ever matter while the paths they name still sit in a project's panel).
     """
     con = connect()
     try:
-        for table in ("files", "segments", "faces", "favorites", "collection_members", "capcut_bin"):
+        for table in ("files", "segments", "faces", "favorites", "collection_members"):
             try:
                 con.execute(f"DELETE FROM {table}")
             except sqlite3.OperationalError:
@@ -1164,88 +1128,5 @@ def list_favorites() -> list[dict]:
             "SELECT file, added_at FROM favorites ORDER BY added_at DESC"
         ).fetchall()
         return [dict(r) for r in rows]
-    finally:
-        con.close()
-
-
-# --- CapCut bin -------------------------------------------------------------
-
-
-def add_to_capcut_bin(file: str) -> None:
-    """Add *file* to the CapCut bin. Idempotent: adding the same clip twice is
-    a no-op (file is the PRIMARY KEY), so a double-tap of the + button or a
-    re-drag never stacks the same clip."""
-    con = connect()
-    try:
-        con.execute(
-            "INSERT OR IGNORE INTO capcut_bin(file, added_at) VALUES (?, ?)",
-            (file, _now_iso()),
-        )
-        con.commit()
-    finally:
-        con.close()
-
-
-def remove_from_capcut_bin(file: str) -> None:
-    """Remove *file* from the CapCut bin. A no-op if it was never in the bin."""
-    con = connect()
-    try:
-        con.execute("DELETE FROM capcut_bin WHERE file = ?", (file,))
-        con.commit()
-    finally:
-        con.close()
-
-
-def clear_capcut_bin() -> None:
-    """Empty the CapCut bin entirely."""
-    con = connect()
-    try:
-        con.execute("DELETE FROM capcut_bin")
-        con.commit()
-    finally:
-        con.close()
-
-
-def list_capcut_bin() -> list[dict]:
-    """Return every clip in the CapCut bin as {file, added_at}, earliest-added
-    first so the bin reads top-to-bottom in the order the user built it."""
-    con = connect()
-    try:
-        rows = con.execute(
-            "SELECT file, added_at FROM capcut_bin ORDER BY added_at"
-        ).fetchall()
-        return [dict(r) for r in rows]
-    finally:
-        con.close()
-
-
-def record_capcut_added(draft_path: str, files: list[str]) -> None:
-    """Remember that Brolly wrote *files* into *draft_path*'s media panel, so a
-    later exact-match sync can tell a Brolly-added clip apart from one the user
-    imported inside CapCut. Idempotent per (draft_path, file)."""
-    con = connect()
-    try:
-        now = _now_iso()
-        con.executemany(
-            "INSERT OR IGNORE INTO capcut_added(draft_path, file, added_at) "
-            "VALUES (?, ?, ?)",
-            [(draft_path, f, now) for f in files],
-        )
-        con.commit()
-    finally:
-        con.close()
-
-
-def capcut_added_paths(draft_path: str) -> set[str]:
-    """Return the set of footage paths Brolly has ever added to *draft_path*'s
-    media panel (see record_capcut_added). Used to classify removals during a
-    sync; anything NOT in this set is treated as "the user imported it in
-    CapCut" and flagged loudly before removal."""
-    con = connect()
-    try:
-        rows = con.execute(
-            "SELECT file FROM capcut_added WHERE draft_path = ?", (draft_path,)
-        ).fetchall()
-        return {r["file"] for r in rows}
     finally:
         con.close()
