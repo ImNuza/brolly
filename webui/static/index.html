@@ -536,6 +536,10 @@
     grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
     gap: 18px;
     padding-bottom: 80px;
+    /* Cards vary in height now that each takes its clip's native aspect
+       ratio, so top-align them instead of stretching a short landscape card
+       to match a tall portrait one in the same row. */
+    align-items: start;
   }
   .card {
     background: var(--bg-2);
@@ -555,7 +559,13 @@
     box-shadow: 0 24px 50px -30px rgba(0,0,0,0.9);
   }
   .thumb {
-    position: relative; aspect-ratio: 16 / 9; background: #000;
+    /* Native aspect ratio per clip. --ar is set from the decoded
+       thumbnail's real pixel size once it loads (ffmpeg autorotates, so a
+       vertical clip yields a portrait jpeg and a tall card, a horizontal clip
+       a wide card). Falls back to 16/9 while the image is still decoding and
+       for any clip whose thumbnail fails to load. Because the box now matches
+       the frame, object-fit:cover shows the whole frame with no crop. */
+    position: relative; aspect-ratio: var(--ar, 16 / 9); background: #000;
     overflow: hidden;
   }
   .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; opacity: 0; transition: opacity 0.5s ease, transform 0.4s ease; }
@@ -2153,7 +2163,23 @@
           ? (res.matched.length ? renderMatchedRow(res.matched) : '')
           : (secondaryRanges.length ? renderRangesRow(secondaryRanges) : '')) +
         (takeCount > 1 ? renderTakesPanel(res.takes || []) : '');
-      card.querySelector("img").addEventListener("load", (e) => e.target.classList.add("loaded"));
+      // Fade the thumbnail in and reshape its card to the clip's true
+      // orientation. naturalWidth/Height come from the decoded jpeg, which
+      // ffmpeg already autorotated, so this is correct even for phone clips
+      // whose probe metadata reports a rotated (landscape) resolution. Handle
+      // the cached case too: a lazy image can finish before this listener
+      // attaches, in which case `load` never fires.
+      const thumbImg = card.querySelector("img");
+      const applyThumbShape = () => {
+        thumbImg.classList.add("loaded");
+        const w = thumbImg.naturalWidth, h = thumbImg.naturalHeight;
+        if (w > 0 && h > 0) {
+          const thumbEl = thumbImg.closest(".thumb");
+          if (thumbEl) thumbEl.style.setProperty("--ar", w + " / " + h);
+        }
+      };
+      if (thumbImg.complete && thumbImg.naturalWidth) applyThumbShape();
+      else thumbImg.addEventListener("load", applyThumbShape);
       card.querySelector(".thumb").addEventListener("click", (e) => {
         if (suppressClick) { suppressClick = false; return; }
         if (e.target.closest('[data-act="toggle-takes"]')) return;
