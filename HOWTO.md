@@ -54,6 +54,22 @@ downloads the models (a few GB for scene search, about 150MB for speech, about
 job. It runs once; when you add new footage later, run it again (it skips
 clips it has already done) or press **Re-index** in the app.
 
+### Indexing more than one folder
+
+Brolly keeps a *list* of folders and searches across all of them at once.
+Press **Folder** in the app to manage the list:
+
+- **Add this folder** stacks a folder onto your library without disturbing the
+  folders already indexed, handy for a second drive or another shoot. Adding a
+  folder that already contains one you track replaces it with the wider parent
+  (nothing is indexed twice).
+- The **✕** next to a folder removes it: its clips stop showing in search. Your
+  actual video files on disk are never touched.
+
+If a folder lives on a drive that is currently unplugged, its clips still appear
+in search but are dimmed and marked **drive not connected**. Reconnect the
+drive to play or export them again.
+
 ## Searching
 
 ```

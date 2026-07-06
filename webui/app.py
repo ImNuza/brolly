@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import math
 import mimetypes
 import os
@@ -45,12 +46,59 @@ MODEL = os.environ.get("BROLL_MODEL", "qwen2b")
 # rather than a hardcoded absolute path, so renaming or moving the checkout
 # never leaves the default pointing at a directory that no longer exists.
 # brolly.conf normally sets BROLL_FOOTAGE explicitly and overrides this.
-FOOTAGE_ROOT = Path(
+_DEFAULT_FOOTAGE = Path(
     os.environ.get(
         "BROLL_FOOTAGE",
         str(Path(__file__).resolve().parent.parent / "BRolls"),
     )
 ).resolve()
+
+# Brolly indexes a *set* of folders, not just one. Adding a folder keeps the
+# folders already indexed (a sibling drive, or a parent that swallows a folder
+# already tracked), instead of the old "switching wipes the index" behavior.
+# The list is the source of truth, persisted as JSON next to the sidecar DB so
+# it survives a restart independently of the shell's single BROLL_FOOTAGE var
+# (which stays the bootstrap default and mirrors the first folder for the CLI).
+ROOTS_FILE = Path(
+    os.environ.get("BROLL_DATA", str(Path.home() / ".sentrysearch" / "broll_data"))
+) / "footage_roots.json"
+
+
+def _dedupe_roots(roots: list[Path]) -> list[Path]:
+    """Return *roots* with duplicates removed, order preserved."""
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for r in roots:
+        key = str(r)
+        if key not in seen:
+            seen.add(key)
+            unique.append(r)
+    return unique
+
+
+def _load_footage_roots() -> list[Path]:
+    """Read the tracked footage folders from ROOTS_FILE.
+
+    Falls back to the single default folder when the file is absent, empty, or
+    unreadable. Kept deliberately tolerant: a corrupt or hand-edited file must
+    never wedge startup, so any parse failure quietly behaves like a fresh
+    install pointing at the default folder.
+    """
+    try:
+        raw = json.loads(ROOTS_FILE.read_text())
+        roots = [Path(p).resolve() for p in raw if isinstance(p, str) and p.strip()]
+        roots = _dedupe_roots(roots)
+        if roots:
+            return roots
+    except (OSError, ValueError, TypeError):
+        pass
+    return [_DEFAULT_FOOTAGE]
+
+
+FOOTAGE_ROOTS = _load_footage_roots()
+# Back-compat alias: a few call sites (and tests) still name a single root; it
+# always mirrors the first tracked folder and is kept in sync on every change.
+FOOTAGE_ROOT = FOOTAGE_ROOTS[0]
 CACHE_DIR = Path(
     os.environ.get("BROLL_CACHE", str(Path.home() / ".sentrysearch" / "webui_cache"))
 )
@@ -96,6 +144,103 @@ def _persist_footage_root(path: Path) -> None:
     else:
         text = line + "\n"
     CONFIG_FILE.write_text(text)
+
+
+def _save_footage_roots(roots: list[Path]) -> bool:
+    """Persist the tracked footage folders to ROOTS_FILE and mirror the first
+    one into brolly.conf's BROLL_FOOTAGE for the shell launcher.
+
+    Returns True when the JSON list was written. brolly.conf is best-effort:
+    it only seeds the shell bootstrap default, so a failure there never fails
+    the save.
+    """
+    ok = True
+    try:
+        ROOTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        ROOTS_FILE.write_text(json.dumps([str(r) for r in roots], indent=2))
+    except OSError:
+        ok = False
+    if roots:
+        try:
+            _persist_footage_root(roots[0])
+        except OSError:
+            pass
+    return ok
+
+
+def _is_within(child: Path, parent: Path) -> bool:
+    """True when *child* is *parent* itself or nested beneath it."""
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _under_any_footage_root(p: Path) -> bool:
+    """True when *p* lives inside any currently tracked footage folder."""
+    return any(_is_within(p, r) for r in FOOTAGE_ROOTS)
+
+
+def _connected_roots() -> list[Path]:
+    """The tracked folders whose drive is reachable right now.
+
+    A folder on an unplugged drive is skipped by every indexing pass: pointing
+    the indexer at a missing directory would abort, and its clips keep whatever
+    was indexed before, ready to reappear when the drive is back.
+    """
+    return [r for r in FOOTAGE_ROOTS if r.is_dir()]
+
+
+def _add_footage_root(candidate: Path) -> tuple[str, bool]:
+    """Add *candidate* to the tracked footage folders, collapsing overlaps.
+
+    Returns ``(outcome, persisted)``. ``outcome`` is one of: "already"
+    (candidate is a tracked folder or nested inside one, so nothing changes,
+    the parent already indexes it), or "added" (appended, after dropping any
+    tracked folders nested inside candidate so a parent never double-indexes a
+    folder already tracked below it). ``persisted`` reports whether the tracked
+    list is safely written to disk, so the caller can warn when a save failed
+    and the change would not survive a restart.
+    """
+    global FOOTAGE_ROOTS, FOOTAGE_ROOT
+    candidate = candidate.resolve()
+    for r in FOOTAGE_ROOTS:
+        if _is_within(candidate, r):
+            return "already", ROOTS_FILE.exists()
+    # candidate subsumes any tracked folders nested inside it: drop them so the
+    # library never walks the same clips under two overlapping roots.
+    subsumed = [r for r in FOOTAGE_ROOTS if _is_within(r, candidate)]
+    kept = [r for r in FOOTAGE_ROOTS if r not in subsumed]
+    kept.append(candidate)
+    FOOTAGE_ROOTS = _dedupe_roots(kept)
+    FOOTAGE_ROOT = FOOTAGE_ROOTS[0]
+    persisted = _save_footage_roots(FOOTAGE_ROOTS)
+    # Any clips already indexed under a now-subsumed child folder carry a
+    # folder label relative to that old, narrower root; re-label them relative
+    # to the new parent so the folder-scope filter stays meaningful.
+    if subsumed:
+        try:
+            sidecar.reroot_folders(str(candidate))
+        except Exception:  # noqa: BLE001 - a label refresh must not fail the add
+            pass
+    return "added", persisted
+
+
+def _remove_footage_root(target: Path) -> bool:
+    """Remove *target* from the tracked footage folders. Returns whether the
+    list changed. Does not touch the index: the caller drops the folder's
+    clips separately so a caller can order the two steps as it needs."""
+    global FOOTAGE_ROOTS, FOOTAGE_ROOT
+    target = target.resolve()
+    kept = [r for r in FOOTAGE_ROOTS if r != target]
+    if len(kept) == len(FOOTAGE_ROOTS):
+        return False
+    FOOTAGE_ROOTS = kept
+    FOOTAGE_ROOT = FOOTAGE_ROOTS[0] if FOOTAGE_ROOTS else _DEFAULT_FOOTAGE
+    _save_footage_roots(FOOTAGE_ROOTS)
+    return True
+
 
 # /api/search always over-fetches from the store, since post-processing
 # (per-file grouping, and any active folder scope or filter) can only drop
@@ -155,7 +300,14 @@ FFMPEG = _ffmpeg_bin()
 class _State:
     embedder: LocalEmbedder | None = None
     store: SentryStore | None = None
+    # Held for the *entire* duration of an indexing run, so it must never be
+    # acquired on a request path (that would block the request until indexing
+    # finishes). Serializes the worker itself.
     reindex_lock = threading.Lock()
+    # Short-lived: guards only the check-and-set of the "running" flag when a
+    # re-index is kicked off, so two near-simultaneous presses can't both start
+    # a worker. Never held while indexing runs, so requests never wait on it.
+    reindex_start_lock = threading.Lock()
     # Resident InsightFace analyzer for the person-library endpoints, loaded
     # lazily on the first face endpoint use (never at startup: a user who
     # never touches People pays nothing). Guarded by its own lock so two
@@ -237,12 +389,11 @@ def _reject_null_byte(value: str) -> None:
 
 
 def _safe_media_path(file: str) -> Path:
-    """Resolve *file* and confirm it lives under FOOTAGE_ROOT (path-traversal guard)."""
+    """Resolve *file* and confirm it lives under a tracked footage folder
+    (path-traversal guard)."""
     _reject_null_byte(file)
     p = Path(file).resolve()
-    try:
-        p.relative_to(FOOTAGE_ROOT)
-    except ValueError:
+    if not _under_any_footage_root(p):
         raise HTTPException(status_code=403, detail="File is outside the footage folder")
     if not p.exists():
         raise HTTPException(status_code=404, detail="File not found")
@@ -407,6 +558,10 @@ def _build_result(file: str, ranges: list[dict]) -> dict:
         "thumb": f"/api/thumb?file={quote(file)}&t={mid:.2f}",
         "preview": f"/api/preview?file={quote(file)}",
         "ranges": ranges,
+        # False when the clip's file is not reachable right now (its drive is
+        # unplugged), so the UI can grey the card and block play/export until
+        # the drive is back. os.path.exists over a handful of results is cheap.
+        "available": os.path.exists(file),
     }
 
 
@@ -458,6 +613,10 @@ def _take_dict(result: dict) -> dict:
         "score": result["score"],
         "thumb": result["thumb"],
         "preview": result["preview"],
+        # Each take is a distinct file whose drive may be connected or not,
+        # independent of the representative clip, so it carries its own flag for
+        # the UI to gate play/drag the same way it does for a primary result.
+        "available": result.get("available", True),
     }
 
 
@@ -593,10 +752,24 @@ def browse(path: str | None = None) -> dict:
     return {"path": str(target), "parent": parent, "entries": entries, "video_count": video_count}
 
 
+def _roots_payload() -> list[dict]:
+    """Describe every tracked footage folder for the Settings panel: its path
+    and whether the drive holding it is connected right now."""
+    return [{"path": str(r), "exists": r.is_dir()} for r in FOOTAGE_ROOTS]
+
+
 @app.get("/api/footage")
 def get_footage() -> dict:
-    """Current footage folder and whether it is reachable right now."""
-    return {"path": str(FOOTAGE_ROOT), "exists": FOOTAGE_ROOT.is_dir()}
+    """The tracked footage folders and whether each is reachable right now.
+
+    Keeps the legacy single ``path``/``exists`` fields (the first folder) for
+    older callers, alongside the full ``roots`` list the Settings panel uses.
+    """
+    return {
+        "path": str(FOOTAGE_ROOT),
+        "exists": FOOTAGE_ROOT.is_dir(),
+        "roots": _roots_payload(),
+    }
 
 
 class FootageBody(BaseModel):
@@ -605,17 +778,17 @@ class FootageBody(BaseModel):
 
 @app.post("/api/footage")
 def set_footage(body: FootageBody) -> dict:
-    """Point Brolly at a new footage folder (the Settings panel's Save action).
+    """Add a folder to the set Brolly indexes (the Settings panel's Add action).
 
-    "Replace" semantics: the previous folder's index is cleared so searches
-    reflect only the new folder. Refuses to switch mid-index (the running pass
-    still targets the old root). Updates the running root and writes the choice
-    to brolly.conf so it survives a restart, then the caller kicks off a
-    re-index of the new folder.
+    "Add" semantics, not "replace": the folders already indexed are kept, so a
+    sibling folder or a second drive stacks onto the library instead of wiping
+    it. Adding a parent folder that already contains a tracked folder collapses
+    to just the parent (no double-indexing). Refuses to change the set mid-index
+    (a running pass still targets the current set). The caller kicks off a
+    re-index afterwards, which walks every tracked folder incrementally.
     """
-    global FOOTAGE_ROOT
     if state.reindex_status["running"]:
-        raise HTTPException(status_code=409, detail="Indexing is running; wait for it to finish before switching folders.")
+        raise HTTPException(status_code=409, detail="Indexing is running; wait for it to finish before changing folders.")
 
     raw = (body.path or "").strip()
     if not raw:
@@ -628,22 +801,85 @@ def set_footage(body: FootageBody) -> dict:
     if not candidate.is_dir():
         raise HTTPException(status_code=400, detail="That is a file, not a folder")
 
-    # Replace: drop the old folder's vectors and sidecar-derived data so the
-    # library reflects only the new folder once re-indexed.
-    sidecar.clear_footage_data()
-    if state.store is not None:
-        try:
-            state.store.reset()
-        except Exception:  # noqa: BLE001 - a reset failure must not block the switch
-            pass
+    outcome, persisted = _add_footage_root(candidate)
+    return {
+        "ok": True,
+        "path": str(candidate),
+        "added": outcome == "added",
+        "already": outcome == "already",
+        "persisted": persisted,
+        "roots": _roots_payload(),
+    }
 
-    FOOTAGE_ROOT = candidate
-    persisted = True
-    try:
-        _persist_footage_root(candidate)
-    except OSError:
-        persisted = False
-    return {"ok": True, "path": str(candidate), "persisted": persisted}
+
+@app.post("/api/footage/remove")
+def remove_footage(body: FootageBody) -> dict:
+    """Stop indexing a folder: drop it from the set and delete its clips from
+    the index. The actual video files on disk are never touched.
+
+    Refuses mid-index (a running pass may still be writing that folder's
+    clips). Removes the folder's rows from every footage-derived table and its
+    vectors from the store, so its clips stop appearing in search while the
+    other folders, the person library, and collection names are left intact.
+    """
+    if state.reindex_status["running"]:
+        raise HTTPException(status_code=409, detail="Indexing is running; wait for it to finish before changing folders.")
+
+    raw = (body.path or "").strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="No folder chosen")
+    target = Path(raw).expanduser().resolve()
+
+    # Match the folder the user asked to remove against the tracked list by
+    # either its stored path (what the Settings panel sends back verbatim) or
+    # its resolved form, then act on the *stored* entry. Re-resolving alone can
+    # miss the match when the drive is unplugged (its symlinks can no longer be
+    # followed), which would wrongly refuse to remove an offline folder.
+    match = next(
+        (r for r in FOOTAGE_ROOTS if raw == str(r) or target == r),
+        None,
+    )
+    if match is None:
+        raise HTTPException(status_code=404, detail="That folder is not in the list")
+    # Brolly always keeps at least one folder: with none tracked, every clip in
+    # search would report "outside the footage folder" and the default folder
+    # would quietly come back on the next restart. To switch to a different
+    # folder, add the new one first, then remove this one.
+    if len(FOOTAGE_ROOTS) <= 1:
+        raise HTTPException(
+            status_code=400,
+            detail="You need at least one folder. Add another folder first, then remove this one.",
+        )
+
+    removed_paths = sidecar.remove_folder(str(match))
+    if state.store is not None:
+        # Drop this folder's scene vectors too. Start from the sidecar's list,
+        # then also sweep the store's own file list for anything still keyed
+        # under this folder: the store and the sidecar can normalize a path
+        # differently (for example when a symlink sits inside the footage
+        # tree), and matching against the store directly guarantees no clip is
+        # left searchable after its folder is gone.
+        to_drop = list(removed_paths)
+        try:
+            source_files = state.store.get_stats().get("source_files", [])
+        except Exception:  # noqa: BLE001 - a stats hiccup must not fail the removal
+            source_files = []
+        scope = {str(match), raw}
+        for sf in source_files:
+            if sf not in to_drop and any(_is_within(Path(sf), Path(rt)) for rt in scope):
+                to_drop.append(sf)
+        for path in to_drop:
+            try:
+                state.store.remove_file(path)
+            except Exception:  # noqa: BLE001 - a stale/missing id must not fail the removal
+                pass
+    _remove_footage_root(match)
+    return {
+        "ok": True,
+        "path": str(match),
+        "removed_clips": len(removed_paths),
+        "roots": _roots_payload(),
+    }
 
 
 def _grouped_search(
@@ -1252,13 +1488,7 @@ def _safe_reveal_path(file: str) -> Path:
     """
     _reject_null_byte(file)
     p = Path(file).resolve()
-    for root in (FOOTAGE_ROOT, EXPORT_ROOT):
-        try:
-            p.relative_to(root)
-            break
-        except ValueError:
-            continue
-    else:
+    if not (_under_any_footage_root(p) or _is_within(p, EXPORT_ROOT)):
         raise HTTPException(status_code=403, detail="File is outside the footage or export folder")
     if not p.exists():
         raise HTTPException(status_code=404, detail="File not found")
@@ -2291,6 +2521,7 @@ def status() -> dict:
     return {
         "model": MODEL,
         "footage_root": str(FOOTAGE_ROOT),
+        "footage_roots": _roots_payload(),
         "indexed_clips": stats["unique_source_files"],
         "indexed_chunks": stats["total_chunks"],
         "sidecar": sidecar.counts(),
@@ -2312,7 +2543,8 @@ def _run_metadata_stage() -> None:
     def _on_progress(stage: str, done: int, total: int) -> None:
         state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
 
-    indexer_extra.run(FOOTAGE_ROOT, progress_cb=_on_progress)
+    for root in _connected_roots():
+        indexer_extra.run(root, progress_cb=_on_progress)
 
 
 def _run_ocr_stage() -> None:
@@ -2328,7 +2560,8 @@ def _run_ocr_stage() -> None:
     def _on_progress(stage: str, done: int, total: int) -> None:
         state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
 
-    indexer_extra.run_ocr(FOOTAGE_ROOT, progress_cb=_on_progress)
+    for root in _connected_roots():
+        indexer_extra.run_ocr(root, progress_cb=_on_progress)
 
 
 def _run_speech_stage() -> None:
@@ -2345,7 +2578,8 @@ def _run_speech_stage() -> None:
     def _on_progress(stage: str, done: int, total: int) -> None:
         state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
 
-    indexer_extra.run_speech(FOOTAGE_ROOT, progress_cb=_on_progress)
+    for root in _connected_roots():
+        indexer_extra.run_speech(root, progress_cb=_on_progress)
 
 
 def _run_faces_stage() -> None:
@@ -2362,7 +2596,8 @@ def _run_faces_stage() -> None:
     def _on_progress(stage: str, done: int, total: int) -> None:
         state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
 
-    indexer_extra.run_faces(FOOTAGE_ROOT, progress_cb=_on_progress)
+    for root in _connected_roots():
+        indexer_extra.run_faces(root, progress_cb=_on_progress)
 
 
 def _run_reindex() -> None:
@@ -2380,42 +2615,78 @@ def _run_reindex() -> None:
             except Exception:  # noqa: BLE001 - freeing the model must not block indexing
                 pass
         try:
-            # --retry-failed: chunks that errored in a previous run are parked
-            # in the DLQ and silently skipped by default. A user pressing
-            # Re-index means "make my library right", so previously failed
-            # chunks must be re-attempted, otherwise a fixed bug (or a
-            # transient failure like an unplugged drive) leaves those clips
-            # permanently missing from scene search with no visible cause.
-            cmd = [
-                "sentrysearch", "index", str(FOOTAGE_ROOT),
-                "--model", MODEL, "--retry-failed",
-            ]
-            proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-            )
-            for line in proc.stdout:
-                m = re.search(r"Indexing file (\d+)/(\d+)", line)
-                if m:
-                    state.reindex_status.update(
-                        stage="vectors",
-                        done=int(m.group(1)),
-                        total=int(m.group(2)),
-                        message="indexing",
-                    )
-            proc.wait()
-            if proc.returncode == 0:
-                # Metadata/phash, OCR, transcript, and faces passes run only
-                # after the vector index succeeds; there is little point
+            # Index every tracked folder in turn. Disconnected folders (drive
+            # unplugged) are skipped rather than indexed: the CLI's directory
+            # argument requires the folder to exist, so pointing it at a missing
+            # drive would abort. The connected folders still index, and the
+            # skipped ones keep whatever was indexed before, ready to reappear
+            # when the drive is back.
+            connected = _connected_roots()
+            n = len(connected)
+            ok_count = 0
+            for i, root in enumerate(connected, 1):
+                # --retry-failed: chunks that errored in a previous run are
+                # parked in the DLQ and silently skipped by default. A user
+                # pressing Re-index means "make my library right", so previously
+                # failed chunks must be re-attempted, otherwise a fixed bug (or a
+                # transient failure like an unplugged drive) leaves those clips
+                # permanently missing from scene search with no visible cause.
+                cmd = [
+                    "sentrysearch", "index", str(root),
+                    "--model", MODEL, "--retry-failed",
+                ]
+                proc = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+                )
+                for line in proc.stdout:
+                    m = re.search(r"Indexing file (\d+)/(\d+)", line)
+                    if m:
+                        state.reindex_status.update(
+                            stage="vectors",
+                            done=int(m.group(1)),
+                            total=int(m.group(2)),
+                            message=f"indexing folder {i}/{n}" if n > 1 else "indexing",
+                        )
+                proc.wait()
+                if proc.returncode == 0:
+                    ok_count += 1
+            if n == 0:
+                # Nothing to do: every tracked folder is on an unplugged drive.
+                # Surface it as a stop so the user knows to reconnect a drive,
+                # rather than silently reporting a clean finish.
+                state.reindex_status.update(
+                    message="error: no connected folders to index (is the drive plugged in?)"
+                )
+            elif ok_count > 0:
+                # Metadata/phash, OCR, transcript, and faces passes run when at
+                # least one folder's scene index finished; there is little point
                 # recording metadata, on-screen text, speech, or faces for a
-                # footage set whose scene index did not finish. Order
-                # matters: metadata before the others, so each later pass's
-                # clip already has its files row instead of needing to
-                # insert one of its own.
+                # footage set whose scene index did not finish at all. A single
+                # folder that failed (a bad clip, a drive that dropped mid-pass)
+                # must not block these passes for the folders that succeeded, so
+                # this is gated on "some folder succeeded", not "all did". The
+                # passes themselves are incremental and per-folder, so a failed
+                # folder simply contributes nothing. Order matters: metadata
+                # before the others, so each later pass's clip already has its
+                # files row instead of needing to insert one of its own.
                 _run_metadata_stage()
                 _run_ocr_stage()
                 _run_speech_stage()
                 _run_faces_stage()
-                state.reindex_status.update(message="done")
+                if ok_count == n:
+                    state.reindex_status.update(message="done")
+                else:
+                    # Some folders finished and some did not: the library is
+                    # updated for the ones that did, so this is a success, not a
+                    # stop. A distinct "partial:" prefix lets the UI show a
+                    # calm heads-up notice (not the red error banner) telling
+                    # the user how many folders updated and how many to retry.
+                    state.reindex_status.update(
+                        message=(
+                            f"partial: {ok_count} of {n} folders updated; "
+                            f"{n - ok_count} could not be fully indexed"
+                        )
+                    )
             else:
                 state.reindex_status.update(message="error")
         except Exception as exc:  # noqa: BLE001
@@ -2435,7 +2706,15 @@ def _run_reindex() -> None:
 
 @app.post("/api/reindex")
 def reindex() -> dict:
-    if state.reindex_status["running"]:
-        return {"ok": False, "message": "Re-index already running"}
+    # Claim the "running" flag before starting the worker, so two
+    # near-simultaneous presses can't both pass the check and launch a second
+    # indexing process. Use the short start-lock, never reindex_lock (which the
+    # worker holds for the whole run: acquiring it here would hang the request
+    # until indexing finished). The worker re-affirms the flag and always clears
+    # it in its finally block.
+    with state.reindex_start_lock:
+        if state.reindex_status["running"]:
+            return {"ok": False, "message": "Re-index already running"}
+        state.reindex_status["running"] = True
     threading.Thread(target=_run_reindex, daemon=True).start()
     return {"ok": True}

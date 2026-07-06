@@ -906,6 +906,84 @@ def clear_footage_data() -> None:
         con.close()
 
 
+def _path_under(path: str, root: str) -> bool:
+    """True when *path* is *root* itself or nested beneath it.
+
+    Uses os.sep-boundary matching (not a bare prefix) so a root of
+    "/a/shoot" never also swallows a sibling "/a/shoot-2".
+    """
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def remove_folder(root: str) -> list[str]:
+    """Delete every indexed clip under *root* (the folder itself or nested
+    beneath it) from all footage-derived tables, returning the removed file
+    paths so the caller can drop them from the vector store too.
+
+    Mirrors clear_footage_data's table set but scoped to one folder, so
+    removing a folder from the library leaves the other folders' clips, the
+    person library, and collection names intact.
+    """
+    root = str(Path(root).resolve())
+    con = connect()
+    try:
+        rows = con.execute("SELECT path FROM files").fetchall()
+        removed = [row["path"] for row in rows if _path_under(row["path"], root)]
+        if removed:
+            params = [(p,) for p in removed]
+            con.executemany("DELETE FROM files WHERE path = ?", params)
+            for table, column in (
+                ("segments", "file"),
+                ("faces", "file"),
+                ("favorites", "file"),
+                ("collection_members", "file"),
+            ):
+                try:
+                    con.executemany(f"DELETE FROM {table} WHERE {column} = ?", params)
+                except sqlite3.OperationalError:
+                    # A table an older DB has not migrated to yet; nothing to clear.
+                    pass
+            con.commit()
+    finally:
+        con.close()
+    return removed
+
+
+def reroot_folders(root: str) -> int:
+    """Re-label the folder value of every clip under *root* to be relative to
+    *root*, returning how many rows changed.
+
+    Used when a newly added parent folder swallows a folder that was tracked
+    (and indexed) on its own: those clips carry a folder value relative to the
+    old, narrower root ("." or a shallow name), which is stale once the parent
+    is the tracked root. A file directly under root gets ".", matching how the
+    indexer labels a file with no sub-folder.
+    """
+    root_path = Path(root).resolve()
+    root = str(root_path)
+    con = connect()
+    changed = 0
+    try:
+        rows = con.execute("SELECT path, folder FROM files").fetchall()
+        updates = []
+        for row in rows:
+            if not _path_under(row["path"], root):
+                continue
+            try:
+                rel_parent = str(Path(row["path"]).parent.relative_to(root_path))
+            except ValueError:
+                continue
+            if rel_parent != (row["folder"] or ""):
+                updates.append((rel_parent, row["path"]))
+        if updates:
+            con.executemany("UPDATE files SET folder = ? WHERE path = ?", updates)
+            con.commit()
+            changed = len(updates)
+    finally:
+        con.close()
+    return changed
+
+
 def delete_person(person_id: int) -> None:
     """Delete *person_id* and every reference-photo embedding stored for it.
 
