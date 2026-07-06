@@ -56,9 +56,17 @@ class FakeStore:
         self._hits = hits
         self._chunk_embeddings = chunk_embeddings or {}
         self._source_files = source_files or []
+        # Records every source_file passed to remove_file, so the folder-remove
+        # tests can assert which clips the endpoint dropped from the vector
+        # store. The real SentryStore.remove_file deletes a file's vectors.
+        self.removed_files: list[str] = []
 
     def search(self, query_embedding: list[float], n_results: int = 5) -> list[dict]:
         return self._hits[:n_results]
+
+    def remove_file(self, source_file: str) -> int:
+        self.removed_files.append(source_file)
+        return 1
 
     def get_chunk_embedding(self, source_file: str, start_time: float) -> list[float] | None:
         return self._chunk_embeddings.get((source_file, start_time))
@@ -216,6 +224,386 @@ class TestApiFolders:
 
 
 # ---------------------------------------------------------------------------
+# /api/footage: the tracked footage folder set (GET)
+# ---------------------------------------------------------------------------
+
+
+class TestApiFootageGet:
+    def test_returns_single_tracked_root(
+        self, app_module, footage_root, client
+    ):
+        """GET /api/footage reports the tracked folders. With the fixture's
+        single BROLL_FOOTAGE root, `roots` has exactly that one folder, and
+        the legacy `path`/`exists` fields mirror it."""
+        resp = client.get("/api/footage")
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["path"] == str(footage_root)
+        assert data["exists"] is True
+        assert data["roots"] == [{"path": str(footage_root), "exists": True}]
+
+    def test_root_exists_false_when_folder_is_gone(
+        self, app_module, footage_root, client
+    ):
+        """A tracked folder whose drive is unplugged (here: the folder is
+        removed after import) is reported with exists=False, so the Settings
+        panel can flag an offline drive."""
+        footage_root.rmdir()
+
+        resp = client.get("/api/footage")
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["exists"] is False
+        assert data["roots"] == [{"path": str(footage_root), "exists": False}]
+
+
+# ---------------------------------------------------------------------------
+# /api/footage: adding a folder (POST, "add" semantics, no wipe)
+# ---------------------------------------------------------------------------
+
+
+class TestApiFootageAdd:
+    def test_adding_a_new_sibling_stacks_onto_the_library(
+        self, app_module, footage_root, tmp_path, client
+    ):
+        """Adding a disjoint sibling folder keeps the folder already tracked
+        and appends the new one, rather than replacing it: both come back in
+        `roots`, and the response reports added (not already)."""
+        second = tmp_path / "second_root"
+        second.mkdir()
+
+        resp = client.post("/api/footage", json={"path": str(second)})
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is True
+        assert data["added"] is True
+        assert data["already"] is False
+        assert data["path"] == str(second)
+        root_paths = [r["path"] for r in data["roots"]]
+        assert str(footage_root) in root_paths
+        assert str(second) in root_paths
+        assert len(root_paths) == 2
+
+    def test_adding_does_not_wipe_the_index(
+        self, app_module, isolated_data_dir, footage_root, tmp_path, client, monkeypatch
+    ):
+        """Add must not clear the index: the store's reset and the sidecar's
+        clear_footage_data are never called, so existing clips survive an add
+        (the old replace-on-switch behavior is gone)."""
+        second = tmp_path / "second_root"
+        second.mkdir()
+
+        store = FakeStore([])
+
+        def _boom(*args, **kwargs):
+            raise AssertionError("add must not reset/clear the index")
+
+        # If either the store reset or the sidecar wipe is ever called, fail.
+        store.reset = _boom  # type: ignore[attr-defined]
+        monkeypatch.setattr(app_module.state, "store", store)
+        monkeypatch.setattr(isolated_data_dir, "clear_footage_data", _boom)
+
+        resp = client.post("/api/footage", json={"path": str(second)})
+
+        assert resp.status_code == 200
+        assert resp.json()["added"] is True
+
+    def test_persisted_flag_true_after_add(
+        self, app_module, footage_root, tmp_path, client
+    ):
+        """Adding a folder writes the roots list to ROOTS_FILE, so the choice
+        survives a restart; the response reflects that with persisted=true."""
+        second = tmp_path / "second_root"
+        second.mkdir()
+
+        resp = client.post("/api/footage", json={"path": str(second)})
+
+        assert resp.status_code == 200
+        assert resp.json()["persisted"] is True
+        assert app_module.ROOTS_FILE.exists()
+
+    def test_adding_the_tracked_root_itself_is_a_noop(
+        self, app_module, footage_root, client
+    ):
+        """Adding the folder that is already tracked returns already=true and
+        leaves the set unchanged."""
+        resp = client.post("/api/footage", json={"path": str(footage_root)})
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["already"] is True
+        assert data["added"] is False
+        assert [r["path"] for r in data["roots"]] == [str(footage_root)]
+
+    def test_adding_a_subfolder_of_a_tracked_root_is_a_noop(
+        self, app_module, footage_root, client
+    ):
+        """A folder nested inside a tracked root is already indexed by that
+        parent, so adding it changes nothing (already=true)."""
+        child = footage_root / "shoot-a"
+        child.mkdir()
+
+        resp = client.post("/api/footage", json={"path": str(child)})
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["already"] is True
+        assert data["added"] is False
+        assert [r["path"] for r in data["roots"]] == [str(footage_root)]
+
+    def test_adding_a_parent_collapses_the_tracked_child(
+        self, app_module, footage_root, tmp_path, client
+    ):
+        """Adding a folder that contains a tracked folder collapses to just
+        the parent: the child root is dropped so the library never walks the
+        same clips under two overlapping roots. The fixture root
+        (tmp_path/footage_root) is nested under tmp_path, so adding tmp_path
+        subsumes it."""
+        parent = tmp_path
+
+        resp = client.post("/api/footage", json={"path": str(parent)})
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["added"] is True
+        root_paths = [r["path"] for r in data["roots"]]
+        assert str(parent) in root_paths
+        assert str(footage_root) not in root_paths
+        assert root_paths == [str(parent)]
+
+    def test_adding_a_parent_reroots_stale_child_clip_labels(
+        self, app_module, isolated_data_dir, footage_root, tmp_path, client
+    ):
+        """A clip indexed under the child root carries a folder label relative
+        to that old, narrower root. Adding the parent re-labels it relative to
+        the new parent (a file directly under the child becomes "footage_root",
+        the child's name under the parent), so folder-scope stays meaningful."""
+        sidecar = isolated_data_dir
+        # A real clip on disk directly under the child (fixture) root, with a
+        # stale "." folder label from when the child was the tracked root.
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        sidecar.upsert_file(str(clip), folder=".", duration=3.0)
+
+        resp = client.post("/api/footage", json={"path": str(tmp_path)})
+
+        assert resp.status_code == 200
+        assert resp.json()["added"] is True
+        # Relative to the new parent (tmp_path), the clip's folder is the
+        # child directory's name.
+        meta = sidecar.get_file(str(clip))
+        assert meta["folder"] == footage_root.name
+
+    def test_missing_path_returns_404(self, app_module, footage_root, tmp_path, client):
+        missing = tmp_path / "does_not_exist"
+
+        resp = client.post("/api/footage", json={"path": str(missing)})
+
+        assert resp.status_code == 404
+
+    def test_empty_path_returns_400(self, app_module, footage_root, client):
+        resp = client.post("/api/footage", json={"path": "   "})
+
+        assert resp.status_code == 400
+
+    def test_path_to_a_file_returns_400(
+        self, app_module, footage_root, tmp_path, client
+    ):
+        a_file = tmp_path / "not_a_folder.txt"
+        a_file.write_text("i am a file")
+
+        resp = client.post("/api/footage", json={"path": str(a_file)})
+
+        assert resp.status_code == 400
+
+    def test_add_refused_while_reindex_running(
+        self, app_module, footage_root, tmp_path, client
+    ):
+        """Changing the tracked set mid-index is refused with 409, since a
+        running pass still targets the current set."""
+        second = tmp_path / "second_root"
+        second.mkdir()
+
+        app_module.state.reindex_status["running"] = True
+        try:
+            resp = client.post("/api/footage", json={"path": str(second)})
+        finally:
+            app_module.state.reindex_status["running"] = False
+
+        assert resp.status_code == 409
+        # The set was not changed by the refused request.
+        assert [r["path"] for r in app_module._roots_payload()] == [str(footage_root)]
+
+
+# ---------------------------------------------------------------------------
+# /api/footage/remove: stop indexing a folder (POST)
+# ---------------------------------------------------------------------------
+
+
+class TestApiFootageRemove:
+    def test_removing_a_tracked_folder_drops_its_clips_and_root(
+        self, app_module, isolated_data_dir, footage_root, tmp_path, client, monkeypatch
+    ):
+        """Removing a tracked folder deletes its clips from the sidecar and
+        the vector store, reports how many were removed, and drops the folder
+        from `roots`, while leaving other folders' clips intact."""
+        sidecar = isolated_data_dir
+        # Add a second tracked root so removal leaves at least one behind.
+        second = tmp_path / "second_root"
+        second.mkdir()
+        assert client.post("/api/footage", json={"path": str(second)}).status_code == 200
+
+        # Seed two real clips under the folder we will remove and one under the
+        # folder we keep, so we can assert only the removed folder's rows go.
+        gone1 = footage_root / "gone1.mp4"
+        gone2 = footage_root / "gone2.mp4"
+        kept = second / "kept.mp4"
+        for p in (gone1, gone2, kept):
+            p.write_bytes(b"fake video bytes")
+        sidecar.upsert_file(str(gone1), folder=".", duration=3.0)
+        sidecar.upsert_file(str(gone2), folder=".", duration=3.0)
+        sidecar.upsert_file(str(kept), folder=".", duration=3.0)
+
+        store = FakeStore([])
+        monkeypatch.setattr(app_module.state, "store", store)
+
+        resp = client.post("/api/footage/remove", json={"path": str(footage_root)})
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is True
+        assert data["path"] == str(footage_root)
+        assert data["removed_clips"] == 2
+        root_paths = [r["path"] for r in data["roots"]]
+        assert str(footage_root) not in root_paths
+        assert str(second) in root_paths
+        # The removed folder's sidecar rows are gone; the kept folder's remain.
+        assert sidecar.get_file(str(gone1)) is None
+        assert sidecar.get_file(str(gone2)) is None
+        assert sidecar.get_file(str(kept)) is not None
+        # The store was asked to drop exactly the removed folder's vectors.
+        assert set(store.removed_files) == {str(gone1), str(gone2)}
+
+    def test_remove_returns_zero_when_folder_has_no_clips(
+        self, app_module, isolated_data_dir, footage_root, tmp_path, client, monkeypatch
+    ):
+        """Removing a tracked but empty (un-indexed) folder still succeeds and
+        drops it from the set, just with removed_clips=0."""
+        second = tmp_path / "second_root"
+        second.mkdir()
+        assert client.post("/api/footage", json={"path": str(second)}).status_code == 200
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+
+        resp = client.post("/api/footage/remove", json={"path": str(second)})
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["removed_clips"] == 0
+        assert str(second) not in [r["path"] for r in data["roots"]]
+
+    def test_removing_untracked_folder_returns_404(
+        self, app_module, footage_root, tmp_path, client, monkeypatch
+    ):
+        other = tmp_path / "never_tracked"
+        other.mkdir()
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+
+        resp = client.post("/api/footage/remove", json={"path": str(other)})
+
+        assert resp.status_code == 404
+
+    def test_remove_empty_path_returns_400(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+
+        resp = client.post("/api/footage/remove", json={"path": ""})
+
+        assert resp.status_code == 400
+
+    def test_remove_refused_while_reindex_running(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+
+        app_module.state.reindex_status["running"] = True
+        try:
+            resp = client.post("/api/footage/remove", json={"path": str(footage_root)})
+        finally:
+            app_module.state.reindex_status["running"] = False
+
+        assert resp.status_code == 409
+        # The still-tracked folder was not removed by the refused request.
+        assert [r["path"] for r in app_module._roots_payload()] == [str(footage_root)]
+
+
+# ---------------------------------------------------------------------------
+# /api/status: reports the tracked footage folders
+# ---------------------------------------------------------------------------
+
+
+class TestApiStatusFootageRoots:
+    def test_status_includes_footage_roots(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """GET /api/status carries the tracked footage folders (path + exists),
+        so the UI can show and health-check the whole set, not just the first
+        folder in footage_root."""
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+
+        resp = client.get("/api/status")
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert "footage_roots" in data
+        assert data["footage_roots"] == [{"path": str(footage_root), "exists": True}]
+
+
+# ---------------------------------------------------------------------------
+# /api/search: the `available` flag reflects whether the clip is on disk
+# ---------------------------------------------------------------------------
+
+
+class TestApiSearchAvailability:
+    def test_available_true_for_a_real_file_on_disk(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        """A hit whose file actually exists on disk is flagged available, so
+        the UI leaves the card playable/exportable."""
+        sidecar = isolated_data_dir
+        real_clip = footage_root / "real.mp4"
+        real_clip.write_bytes(b"fake video bytes")
+        sidecar.upsert_file(str(real_clip), folder=".", duration=3.0)
+        _install_fakes(app_module, monkeypatch, [_hit(str(real_clip), 0.0, 3.0, 0.9)])
+
+        resp = client.get("/api/search", params={"q": "q"})
+
+        result = resp.json()["results"][0]
+        assert result["file"] == str(real_clip)
+        assert result["available"] is True
+
+    def test_available_false_for_a_missing_file(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        """A hit whose file is not reachable right now (drive unplugged;
+        modeled here by a path with no file on disk) is flagged unavailable,
+        so the UI can grey it out and block play/export."""
+        sidecar = isolated_data_dir
+        missing = footage_root / "missing.mp4"  # never created on disk
+        sidecar.upsert_file(str(missing), folder=".", duration=3.0)
+        _install_fakes(app_module, monkeypatch, [_hit(str(missing), 0.0, 3.0, 0.9)])
+
+        resp = client.get("/api/search", params={"q": "q"})
+
+        result = resp.json()["results"][0]
+        assert result["file"] == str(missing)
+        assert result["available"] is False
+
+
+# ---------------------------------------------------------------------------
 # /api/search: default (unfiltered, unscoped) behavior must not change
 # ---------------------------------------------------------------------------
 
@@ -226,8 +614,9 @@ class TestApiSearchDefaultBehaviorUnchanged:
     ):
         """The default /api/search?q=... response keeps the documented
         per-hit fields from before this change ({file, filename, start, end,
-        duration, score, thumb, preview}) plus the new `ranges` list added by
-        per-file grouping: {query, results: [{..., ranges}]}."""
+        duration, score, thumb, preview}) plus the `ranges` list added by
+        per-file grouping and the `available` flag added for offline-drive
+        clips: {query, results: [{..., ranges, available}]}."""
         sidecar = isolated_data_dir
         sidecar.upsert_file(
             "/videos/a.mp4", folder=".", duration=6.0,
@@ -246,7 +635,7 @@ class TestApiSearchDefaultBehaviorUnchanged:
         result = data["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
-            "ranges",
+            "ranges", "available",
         }
         assert result["file"] == "/videos/a.mp4"
         assert result["filename"] == "a.mp4"
@@ -255,6 +644,9 @@ class TestApiSearchDefaultBehaviorUnchanged:
         assert result["duration"] == 3.0
         assert result["score"] == 0.87
         assert result["ranges"] == [{"start": 1.0, "end": 4.0, "score": 0.87}]
+        # The seeded path has no real file on disk, so the card is flagged
+        # unavailable (its drive/clip is not reachable right now).
+        assert result["available"] is False
 
     def test_empty_query_returns_empty_results(self, app_module, isolated_data_dir, client, monkeypatch):
         _install_fakes(app_module, monkeypatch, [])
@@ -1138,7 +1530,7 @@ class TestApiSearchImage:
         result = data["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
-            "ranges",
+            "ranges", "available",
         }
         assert result["file"] == "/videos/a.mp4"
         assert result["score"] == 0.77
@@ -1359,7 +1751,7 @@ class TestApiSimilar:
         result = resp.json()["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
-            "ranges",
+            "ranges", "available",
         }
 
     def test_query_field_notes_it_is_a_similarity_search(
@@ -1493,7 +1885,7 @@ class TestApiHighlights:
         result = data["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
-            "ranges",
+            "ranges", "available",
         }
         assert result["file"] == "/videos/a.mp4"
         assert result["filename"] == "a.mp4"

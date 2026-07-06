@@ -469,6 +469,56 @@
   .set-hint { font-size: 12px; color: var(--muted); }
   .set-hint b { color: var(--text); font-weight: 500; }
 
+  /* Tracked-folder list at the top of Settings: one row per folder Brolly
+     indexes, its connection status, and a per-folder remove (✕). Same visual
+     grammar as .set-list/.set-row so the list and the browse picker read as
+     one panel. */
+  .set-folders {
+    display: flex; flex-direction: column; gap: 4px;
+    max-height: 200px; overflow-y: auto;
+    border: 1px solid var(--line); border-radius: 10px;
+    background: var(--bg-3); padding: 6px;
+  }
+  .set-folder-row {
+    display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-radius: 8px;
+    font-size: 13.5px; color: var(--text); transition: background 0.12s ease;
+  }
+  .set-folder-row:hover { background: var(--accent-soft); }
+  .set-folder-row .sf-info { flex: 1; min-width: 0; }
+  .set-folder-row .sf-path {
+    font-family: var(--mono); font-size: 12.5px; color: var(--muted);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .set-folder-row .sf-path b { color: var(--text); font-weight: 500; }
+  .set-folder-row .sf-status {
+    font-family: var(--mono); font-size: 11px; color: var(--danger); margin-top: 2px;
+  }
+  .set-folder-remove {
+    flex: none; width: 26px; height: 26px; border-radius: 7px; display: grid; place-items: center;
+    color: var(--faint); background: transparent; border: 1px solid transparent; cursor: pointer;
+    transition: all 0.16s ease;
+  }
+  .set-folder-remove:hover { color: var(--danger); border-color: var(--danger); background: var(--danger-soft); }
+  .set-folders-empty { padding: 14px 12px; font-size: 12.5px; color: var(--muted); text-align: center; }
+  .set-section-label {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase;
+    color: var(--faint); margin-top: 4px;
+  }
+
+  /* Unavailable clips: the file/drive isn't reachable right now, so the card
+     is dimmed, its thumb desaturated, and file-dependent actions are blocked
+     (see the availability gates in render()). */
+  .card.unavailable { opacity: 0.55; }
+  .card.unavailable .thumb { filter: grayscale(1); cursor: default; }
+  .card.unavailable .thumb img { transform: none !important; }
+  .offline-badge {
+    position: absolute; top: 10px; left: 10px; z-index: 2;
+    font-family: var(--mono); font-size: 10.5px; font-weight: 500;
+    padding: 4px 8px; border-radius: 6px;
+    background: var(--danger-soft); border: 1px solid var(--danger);
+    color: var(--danger);
+  }
+
   /* Highlights: surfaces distinctive clips without typing a query */
   .highlights-btn {
     display: inline-flex; align-items: center; gap: 8px; margin-top: 14px;
@@ -952,7 +1002,7 @@
         <div style="display:flex; gap:8px;">
           <button class="select-btn" id="selectModeBtn" type="button" title="Select clips to export to an editor">Select</button>
           <button class="collections-btn" id="collectionsBtn" type="button">Collections</button>
-          <button class="reindex-btn" id="settingsBtn" type="button" title="Choose which folder Brolly indexes">Folder</button>
+          <button class="reindex-btn" id="settingsBtn" type="button" title="Manage which folders Brolly indexes">Folders</button>
           <button class="reindex-btn" id="reindex">Re-index</button>
         </div>
       </div>
@@ -1162,17 +1212,19 @@
 
   <div class="enroll-overlay" id="settingsOverlay">
     <div class="enroll-card set-card">
-      <h3>Footage folder</h3>
-      <p class="set-current">Brolly is indexing: <b id="setCurrent">…</b></p>
+      <h3>Footage folders</h3>
+      <p class="set-current">Folders Brolly indexes:</p>
+      <div class="set-folders" id="setFolders"></div>
+      <p class="set-section-label">Add a folder</p>
       <div class="set-crumb">
         <button class="set-up" id="setUp" type="button">↑ Up</button>
         <span id="setPath">Pick a drive or folder</span>
       </div>
       <div class="set-list" id="setList"></div>
-      <p class="set-hint" id="setHint">Open a folder, then use it. Switching clears the current index and re-indexes the new folder.</p>
+      <p class="set-hint" id="setHint">Open a folder, then add it. Adding keeps the folders you already index — a sibling folder or a second drive stacks on. Adding a parent folder that contains one you already track replaces it with the parent.</p>
       <div class="enroll-acts">
         <button class="btn" id="setCancel" type="button">Cancel</button>
-        <button class="btn primary" id="setUse" type="button" disabled>Use this folder</button>
+        <button class="btn primary" id="setUse" type="button" disabled>Add this folder</button>
       </div>
     </div>
   </div>
@@ -1443,12 +1495,20 @@
     try {
       const r = await fetch("/api/folders"); const data = await r.json();
       const select = $("fFolder");
+      // Idempotent: adding/removing a footage folder re-calls this, so drop
+      // any previously-appended options (keeping "All folders" and the
+      // current selection when it still exists) before re-listing.
+      const prev = select.value;
+      while (select.options.length > 1) select.remove(1);
       (data.folders || []).forEach((folder) => {
         const opt = document.createElement("option");
         opt.value = folder;
         opt.textContent = folder;
         select.appendChild(opt);
       });
+      if (prev && Array.from(select.options).some((o) => o.value === prev)) {
+        select.value = prev;
+      }
     } catch (e) { /* folder list is a nice-to-have; leave "All folders" only */ }
   }
 
@@ -1945,6 +2005,9 @@
     if (prefetchAbort) prefetchAbort.abort();
     const urls = [];
     results.forEach((res) => {
+      // An unavailable clip's preview request can only fail (its drive is
+      // gone), so don't warm it; the card blocks scrubbing anyway.
+      if (res.available === false) return;
       const url = res.preview || (res.file && "/api/preview?file=" + encodeURIComponent(res.file));
       if (url && !prefetchedPreviews.has(url) && !urls.includes(url)) urls.push(url);
     });
@@ -1999,16 +2062,27 @@
       const hideFindSimilar = isTextResult || res.source === "face";
       const secondaryRanges = (res.ranges || []).slice(1);
       const isSelected = selectedItems.has(res.file);
+      // A clip is unavailable when its file/drive isn't reachable right now.
+      // Treat a missing field as available so pre-`available` result shapes
+      // (or endpoints that don't set it) keep working unchanged.
+      const unavailable = res.available === false;
       const card = document.createElement("div");
-      card.className = "card" + (selectMode ? " selectable" : "") + (isSelected ? " selected" : "");
+      card.className = "card" + (selectMode ? " selectable" : "") +
+        (isSelected ? " selected" : "") + (unavailable ? " unavailable" : "");
       card.style.animationDelay = (i * 45) + "ms";
       card.innerHTML =
-        '<div class="thumb" title="Drag into CapCut or Finder; a small chip finishes the drop">' +
+        '<div class="thumb" title="' + (unavailable
+          ? "Drive not connected — reconnect it to play or export"
+          : "Drag into CapCut or Finder; a small chip finishes the drop") + '">' +
           '<img loading="lazy" alt="' + res.filename + '" src="' + res.thumb + '" />' +
           '<div class="select-check" data-act="select">' +
             '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>' +
           '</div>' +
-          '<div class="score ' + scoreClass + '">' + res.score.toFixed(2) + '</div>' +
+          // Score sits top-left; the offline badge takes that spot instead
+          // when the clip is unavailable, so the two never overlap.
+          (unavailable
+            ? '<div class="offline-badge">drive not connected</div>'
+            : '<div class="score ' + scoreClass + '">' + res.score.toFixed(2) + '</div>') +
           (takeCount > 1
             ? '<div class="takes-badge" data-act="toggle-takes">' + takeCount + ' takes</div>'
             : '') +
@@ -2053,6 +2127,13 @@
       card.querySelector(".thumb").addEventListener("click", (e) => {
         if (suppressClick) { suppressClick = false; return; }
         if (e.target.closest('[data-act="toggle-takes"]')) return;
+        // An unavailable clip can neither be played nor exported: its file
+        // isn't reachable. Block both paths (play and select-toggle) with the
+        // same guidance instead of silently doing nothing.
+        if (unavailable) {
+          toast("That clip's drive isn't connected. Reconnect it to play or export.");
+          return;
+        }
         if (selectMode) { toggleSelected(res, card); return; }
         // If a scrubbed frame is on screen, open the viewer AT that moment:
         // the whole payoff of skimming. Capture the time BEFORE openViewer,
@@ -2114,8 +2195,16 @@
           if (take) openViewer(take);
         });
       });
-      if (CAN_SCRUB) wireScrub(card, res);
-      wireDragOut(card.querySelector(".thumb"), res);
+      // Hover-scrub and drag-out both need the file on disk, so skip wiring
+      // them entirely for an unavailable clip: no preview request fires and
+      // the thumb reports draggable=false. The take-row drags stay wired
+      // (each alternate take is a distinct file that may still be reachable).
+      if (unavailable) {
+        card.querySelector(".thumb").draggable = false;
+      } else {
+        if (CAN_SCRUB) wireScrub(card, res);
+        wireDragOut(card.querySelector(".thumb"), res);
+      }
       // Alternate takes can be dragged out too (they carry file/filename);
       // they're too small to scrub.
       card.querySelectorAll(".take-row").forEach((row) => {
@@ -3307,7 +3396,7 @@
   }
 
   $("reindex").onclick = async () => {
-    if (!confirm("Re-index the footage folder? This scans for new clips and can take a while.")) return;
+    if (!confirm("Re-index your footage? This scans every folder you track for new clips and can take a while.")) return;
     rxTrack = { stage: null, startT: 0, startDone: 0 };
     await fetch("/api/reindex", { method: "POST" });
     toast("Re-indexing started");
@@ -3331,20 +3420,95 @@
 
   // --- Settings: footage-folder picker ---------------------------------
   // browseOpen is the folder currently shown inside the picker, or null on the
-  // top-level "drives" screen. "Use this folder" indexes browseOpen, so it is
-  // only enabled once the user has stepped into a real folder.
+  // top-level "drives" screen. "Add this folder" stacks browseOpen onto the
+  // tracked set, so it is only enabled once the user has stepped into a real
+  // folder.
   const FOLDER_ICON = '<svg class="ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
   let browseOpen = null;
 
   async function openSettings() {
-    try {
-      const r = await fetch("/api/footage"); const f = await r.json();
-      $("setCurrent").textContent = f.path + (f.exists ? "" : "  (not connected)");
-    } catch (e) { $("setCurrent").textContent = "unknown"; }
+    await loadFootageList();
     $("settingsOverlay").classList.add("open");
     await browseTo(null);
   }
   function closeSettings() { $("settingsOverlay").classList.remove("open"); }
+
+  // (Re)load the set of tracked folders from GET /api/footage and paint the
+  // list at the top of the Settings card. `roots` is the source of truth; the
+  // legacy top-level path/exists fields are ignored here.
+  async function loadFootageList() {
+    let roots = [];
+    try {
+      const r = await fetch("/api/footage"); const f = await r.json();
+      roots = Array.isArray(f.roots) ? f.roots : [];
+    } catch (e) { /* leave the list empty; the empty-state copy explains it */ }
+    renderFootageList(roots);
+  }
+
+  // Build one row per tracked folder: the full path (basename emphasized, the
+  // rest dimmed), a "not connected" note when unreachable, and a ✕ remove
+  // button. Each ✕ confirms, POSTs /api/footage/remove, then refreshes the
+  // list, the folder filter, the count, and any on-screen results.
+  function renderFootageList(roots) {
+    const host = $("setFolders");
+    host.innerHTML = "";
+    if (!roots.length) {
+      host.innerHTML = '<div class="set-folders-empty">No folders yet. Open one below and add it.</div>';
+      return;
+    }
+    roots.forEach((root) => {
+      const row = document.createElement("div");
+      row.className = "set-folder-row";
+      // Remove uses the exact server-provided path; display trims any trailing
+      // slash so the basename split lands on the real last segment
+      // (e.g. "/Volumes/Drive/" -> head "/Volumes/", base "Drive").
+      const path = root.path || "";
+      const shown = path.replace(/\/+$/, "");
+      const idx = shown.lastIndexOf("/");
+      const base = idx >= 0 ? shown.slice(idx + 1) : shown;
+      const head = idx >= 0 ? shown.slice(0, idx + 1) : "";
+      row.innerHTML =
+        '<span class="sf-info">' +
+          '<span class="sf-path" title="' + escapeHtml(path) + '">' +
+            escapeHtml(head) + '<b>' + escapeHtml(base) + '</b>' +
+          '</span>' +
+          (root.exists ? '' : '<span class="sf-status">not connected</span>') +
+        '</span>' +
+        '<button class="set-folder-remove" type="button" title="Remove this folder from Brolly">' +
+          '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>' +
+        '</button>';
+      row.querySelector(".set-folder-remove").addEventListener("click", () => removeFootageFolder(path));
+      host.appendChild(row);
+    });
+  }
+
+  async function removeFootageFolder(path) {
+    if (!confirm("Remove this folder from Brolly?\n\n" + path +
+      "\n\nIts clips leave search. The video files on disk are NOT touched.")) return;
+    try {
+      const r = await fetch("/api/footage/remove", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path }),
+      });
+      const res = await r.json().catch(() => ({}));
+      if (!r.ok || !res.ok) throw new Error(res.detail || "Could not remove folder");
+      const n = res.removed_clips || 0;
+      toast("Removed (" + n + (n === 1 ? " clip" : " clips") + ")");
+      renderFootageList(Array.isArray(res.roots) ? res.roots : []);
+      await loadFolders();
+      await refreshStatus();
+      // Removed clips must vanish from any grid on screen. lastRender holds
+      // the previous result set, so drop every clip that lived under the
+      // removed folder and re-render from what's left (no re-fetch needed).
+      if (lastRender && Array.isArray(lastRender.results)) {
+        const prefix = path.replace(/\/+$/, "") + "/";
+        lastRender.results = lastRender.results.filter(
+          (res2) => !(res2.file && (res2.file === path || res2.file.startsWith(prefix)))
+        );
+        reRenderCurrentResults();
+      }
+    } catch (e) { toast(e.message || "Could not remove folder"); }
+  }
 
   async function browseTo(path) {
     const list = $("setList");
@@ -3361,10 +3525,10 @@
     $("setUp").disabled = !data.parent && !data.path;
     $("setUp").dataset.parent = data.parent || "";
     $("setPath").textContent = data.path || "Pick a drive or folder";
-    $("setUse").disabled = !data.path;            // can only index a real folder
+    $("setUse").disabled = !data.path;            // can only add a real folder
     $("setUse").textContent = data.path
-      ? "Use this folder" + (data.video_count ? " (" + data.video_count + " videos here)" : "")
-      : "Use this folder";
+      ? "Add this folder" + (data.video_count ? " (" + data.video_count + " videos here)" : "")
+      : "Add this folder";
 
     if (!data.entries.length) {
       list.innerHTML = '<div class="set-empty">' + (data.path ? "No sub-folders here; you can still use this folder." : "No drives found.") + "</div>";
@@ -3383,24 +3547,34 @@
   $("settingsBtn").onclick = openSettings;
   $("setCancel").onclick = closeSettings;
   $("setUp").onclick = () => browseTo($("setUp").dataset.parent || null);
+  // Add (never replace) the browsed folder. Adding stacks onto the tracked
+  // set, so there is no destructive confirm. A folder already covered by one
+  // you track is a no-op (toast + refresh, no re-index); a genuine add
+  // refreshes the list in place and kicks off a re-index of every folder.
   $("setUse").onclick = async () => {
     if (!browseOpen) return;
-    if (!confirm("Index this folder?\n\n" + browseOpen + "\n\nThis clears the current index and re-indexes the new folder.")) return;
     try {
       const r = await fetch("/api/footage", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ path: browseOpen }),
       });
-      const res = await r.json();
-      if (!r.ok || !res.ok) throw new Error(res.detail || "Could not switch folder");
-      closeSettings();
-      $("setCurrent").textContent = res.path;
-      toast(res.persisted ? "Folder set, re-indexing…" : "Folder set (couldn't save to config), re-indexing…");
-      await loadFolders();
-      rxTrack = { stage: null, startT: 0, startDone: 0 };
-      await fetch("/api/reindex", { method: "POST" });
-      startReindexPoll();
-    } catch (e) { toast(e.message || "Could not switch folder"); }
+      const res = await r.json().catch(() => ({}));
+      if (!r.ok || !res.ok) throw new Error(res.detail || "Could not add folder");
+      // Refresh the tracked-folder list in place so the new (or already-
+      // covered) state is visible without closing the modal.
+      renderFootageList(Array.isArray(res.roots) ? res.roots : []);
+      if (res.already) {
+        toast("That folder is already covered by one you index.");
+        return;
+      }
+      if (res.added) {
+        toast(res.persisted ? "Folder added, re-indexing…" : "Folder added (couldn't save to config), re-indexing…");
+        await loadFolders();
+        rxTrack = { stage: null, startT: 0, startDone: 0 };
+        await fetch("/api/reindex", { method: "POST" });
+        startReindexPoll();
+      }
+    } catch (e) { toast(e.message || "Could not add folder"); }
   };
 
   $("selectModeBtn").onclick = toggleSelectMode;
