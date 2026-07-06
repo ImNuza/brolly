@@ -325,6 +325,26 @@ class TestApiFootageAdd:
         assert resp.json()["persisted"] is True
         assert app_module.ROOTS_FILE.exists()
 
+    def test_persisted_flag_false_when_the_save_fails(
+        self, app_module, footage_root, tmp_path, client, monkeypatch
+    ):
+        """If writing the roots list to disk fails, the add still takes effect
+        for this session but the response reports persisted=false, instead of
+        falsely claiming success (an old ROOTS_FILE existing on disk must not be
+        mistaken for the new list having been written)."""
+        second = tmp_path / "second_root"
+        second.mkdir()
+        monkeypatch.setattr(app_module, "_save_footage_roots", lambda roots: False)
+
+        resp = client.post("/api/footage", json={"path": str(second)})
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["added"] is True
+        assert data["persisted"] is False
+        # The change is still live for this session even though it was not saved.
+        assert str(second) in [r["path"] for r in data["roots"]]
+
     def test_adding_the_tracked_root_itself_is_a_noop(
         self, app_module, footage_root, client
     ):
@@ -514,6 +534,23 @@ class TestApiFootageRemove:
         resp = client.post("/api/footage/remove", json={"path": str(other)})
 
         assert resp.status_code == 404
+
+    def test_removing_the_only_tracked_folder_is_refused(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        """Brolly always keeps at least one folder. Removing the only tracked
+        folder is refused (400), so search never falls back to 'outside the
+        footage folder' for every clip and the default folder cannot quietly
+        reappear on the next restart. To switch folders, add the new one first,
+        then remove the old one."""
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+        assert [r["path"] for r in app_module._roots_payload()] == [str(footage_root)]
+
+        resp = client.post("/api/footage/remove", json={"path": str(footage_root)})
+
+        assert resp.status_code == 400
+        # The only folder is left tracked, untouched.
+        assert [r["path"] for r in app_module._roots_payload()] == [str(footage_root)]
 
     def test_remove_empty_path_returns_400(
         self, app_module, footage_root, client, monkeypatch
@@ -1449,6 +1486,9 @@ class TestApiSearchDuplicateGrouping:
         assert {"file", "filename", "score", "thumb", "preview"} <= set(take.keys())
         assert take["file"] == "/videos/take2.mp4"
         assert take["filename"] == "take2.mp4"
+        # A take carries its own availability so the UI can gate play/drag on
+        # each take's drive, not just the representative clip's.
+        assert "available" in take
 
     def test_group_true_missing_phash_never_clusters(
         self, app_module, isolated_data_dir, client, monkeypatch
@@ -5306,3 +5346,87 @@ def test_run_reindex_reopens_store_so_new_vectors_are_visible(monkeypatch):
     webui_app._run_reindex()
 
     assert webui_app.state.store is new_store
+
+
+def test_run_reindex_runs_enrichment_when_one_folder_fails(monkeypatch, tmp_path):
+    """One folder failing the scene index must not skip the metadata, OCR,
+    speech, and faces passes for the folders that succeeded. Before, a single
+    nonzero return from any folder set one shared flag that suppressed every
+    enrichment pass for the whole library."""
+    from unittest.mock import MagicMock
+    from webui import app as webui_app
+
+    good = tmp_path / "good"; good.mkdir()
+    bad = tmp_path / "bad"; bad.mkdir()
+    monkeypatch.setattr(webui_app, "FOOTAGE_ROOTS", [good, bad])
+    monkeypatch.setattr(webui_app.state, "embedder", MagicMock())
+    monkeypatch.setattr(webui_app, "SentryStore", lambda *a, **k: MagicMock())
+
+    # First folder succeeds, second fails.
+    returncodes = iter([0, 1])
+
+    def fake_popen(*a, **k):
+        proc = MagicMock()
+        proc.stdout = iter([])
+        proc.returncode = next(returncodes)
+        return proc
+
+    monkeypatch.setattr(webui_app.subprocess, "Popen", fake_popen)
+
+    called = []
+    for stage in ("_run_metadata_stage", "_run_ocr_stage", "_run_speech_stage", "_run_faces_stage"):
+        monkeypatch.setattr(webui_app, stage, lambda s=stage: called.append(s))
+
+    webui_app._run_reindex()
+
+    assert called == [
+        "_run_metadata_stage", "_run_ocr_stage", "_run_speech_stage", "_run_faces_stage",
+    ]
+    # A partial success is still a success (the good folder is up to date), so
+    # it does not trip the error banner.
+    assert webui_app.state.reindex_status["message"].startswith("done")
+
+
+def test_run_reindex_reports_error_when_no_folder_connected(monkeypatch, tmp_path):
+    """Every tracked folder on an unplugged drive: the re-index has nothing to
+    do and never launches the indexer, and it surfaces a stop (not a silent
+    clean finish) so the user knows to reconnect a drive."""
+    from unittest.mock import MagicMock
+    from webui import app as webui_app
+
+    missing = tmp_path / "unplugged"   # never created, so not a directory
+    monkeypatch.setattr(webui_app, "FOOTAGE_ROOTS", [missing])
+    monkeypatch.setattr(webui_app.state, "embedder", MagicMock())
+    monkeypatch.setattr(webui_app, "SentryStore", lambda *a, **k: MagicMock())
+
+    def boom(*a, **k):
+        raise AssertionError("the indexer must not run with no connected folders")
+
+    monkeypatch.setattr(webui_app.subprocess, "Popen", boom)
+
+    webui_app._run_reindex()
+
+    assert webui_app.state.reindex_status["message"].startswith("error")
+
+
+def test_reindex_endpoint_refuses_a_second_concurrent_run(app_module, client, monkeypatch):
+    """Two near-simultaneous Re-index presses must not both launch a worker.
+    The endpoint claims the running flag before spawning the thread, so the
+    second press is told a run is already going instead of starting a duplicate
+    indexing process."""
+    # Replace the worker with a no-op so the thread does nothing (and, crucially,
+    # never clears the running flag): the endpoint itself sets running=True, so
+    # the second call must observe it regardless of thread timing.
+    monkeypatch.setattr(app_module, "_run_reindex", lambda: None)
+
+    first = client.post("/api/reindex")
+    assert first.status_code == 200
+    assert first.json()["ok"] is True
+    assert app_module.state.reindex_status["running"] is True
+
+    second = client.post("/api/reindex")
+    assert second.status_code == 200
+    assert second.json()["ok"] is False
+
+    # Don't leak the running flag into other tests sharing the reloaded module.
+    app_module.state.reindex_status["running"] = False

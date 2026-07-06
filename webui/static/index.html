@@ -1221,7 +1221,7 @@
         <span id="setPath">Pick a drive or folder</span>
       </div>
       <div class="set-list" id="setList"></div>
-      <p class="set-hint" id="setHint">Open a folder, then add it. Adding keeps the folders you already index — a sibling folder or a second drive stacks on. Adding a parent folder that contains one you already track replaces it with the parent.</p>
+      <p class="set-hint" id="setHint">Open a folder, then add it. Adding keeps the folders you already index, so a sibling folder or a second drive stacks on. Adding a parent folder that contains one you already track replaces it with the parent.</p>
       <div class="enroll-acts">
         <button class="btn" id="setCancel" type="button">Cancel</button>
         <button class="btn primary" id="setUse" type="button" disabled>Add this folder</button>
@@ -2072,7 +2072,7 @@
       card.style.animationDelay = (i * 45) + "ms";
       card.innerHTML =
         '<div class="thumb" title="' + (unavailable
-          ? "Drive not connected — reconnect it to play or export"
+          ? "Drive not connected. Reconnect it to play or export"
           : "Drag into CapCut or Finder; a small chip finishes the drop") + '">' +
           '<img loading="lazy" alt="' + res.filename + '" src="' + res.thumb + '" />' +
           '<div class="select-check" data-act="select">' +
@@ -2206,10 +2206,12 @@
         wireDragOut(card.querySelector(".thumb"), res);
       }
       // Alternate takes can be dragged out too (they carry file/filename);
-      // they're too small to scrub.
+      // they're too small to scrub. Skip a take whose own drive is unplugged:
+      // its file can't be handed off, and the click handler already blocks
+      // opening it via the shared openViewer guard.
       card.querySelectorAll(".take-row").forEach((row) => {
         const take = res.takes && res.takes[parseInt(row.dataset.takeIndex, 10)];
-        if (take) wireDragOut(row, take);
+        if (take && take.available !== false) wireDragOut(row, take);
       });
       grid.appendChild(card);
     });
@@ -2276,6 +2278,15 @@
   }
 
   function openViewer(res, seekStart) {
+    // An unavailable clip (its drive is unplugged) has no reachable file, so
+    // opening the player would only hang on a preview that can never load.
+    // Guard here, the one place every entry point funnels through (the thumb,
+    // the timecode chips, the matched-text snippets, and the take rows), so a
+    // single check covers them all instead of each caller re-checking.
+    if (res && res.available === false) {
+      toast("That clip's drive isn't connected. Reconnect it to play or export.");
+      return;
+    }
     // The modal covers the pointer without firing pointerleave on the card,
     // so any live scrub must be torn down explicitly here.
     deactivateScrub();
