@@ -55,6 +55,8 @@
     --accent-2: #ffb454;
     --accent-soft: rgba(255, 106, 43, 0.14);
     --good: #ffb454;
+    --danger: #ff6b5c;
+    --danger-soft: rgba(255, 107, 92, 0.14);
     --serif: "Instrument Serif", ui-serif, Georgia, serif;
     --sans: "Hanken Grotesk", ui-sans-serif, system-ui, sans-serif;
     --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
@@ -147,16 +149,54 @@
   .reindex-btn:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
   .reindex-btn:disabled { opacity: 0.5; cursor: default; }
 
-  /* Re-index progress bar */
+  /* Re-index progress panel */
   .reindex-bar {
-    margin: 0 0 22px; padding: 16px 18px;
-    background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 14px;
+    margin: 0 0 22px; padding: 22px 24px;
+    background: linear-gradient(180deg, var(--bg-2), var(--bg));
+    border: 1px solid var(--line-2);
+    border-left: 3px solid var(--accent);
+    border-radius: 16px;
   }
-  .rb-top { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 10px; }
-  .rb-label { font-size: 14px; color: var(--text); font-weight: 500; }
-  .rb-label b { color: var(--accent); font-weight: 600; }
+  .reindex-bar.rb-error { border-left-color: var(--danger); background: linear-gradient(180deg, var(--danger-soft), var(--bg)); }
+  .rb-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 18px; }
+  .rb-title { display: flex; align-items: center; gap: 11px; font-size: 16px; color: var(--text); font-weight: 500; }
+  .rb-title b { color: var(--accent); font-weight: 600; }
+  .reindex-bar.rb-error .rb-title { color: var(--danger); }
+  .rb-spinner {
+    flex: none; width: 15px; height: 15px; border-radius: 50%;
+    border: 2px solid var(--accent-soft); border-top-color: var(--accent);
+    animation: rbSpin 0.8s linear infinite;
+  }
+  @keyframes rbSpin { to { transform: rotate(360deg); } }
+  /* SVG ignores the [hidden] attribute as a flex child in some engines, so
+     the spinner/alert swap is driven entirely by the .rb-error class instead. */
+  .rb-alert { display: none; flex: none; width: 17px; height: 17px; color: var(--danger); }
+  .reindex-bar.rb-error .rb-spinner { display: none; }
+  .reindex-bar.rb-error .rb-alert { display: block; }
   .rb-eta { font-family: var(--mono); font-size: 12px; color: var(--muted); white-space: nowrap; }
-  .rb-track { height: 8px; border-radius: 999px; background: var(--bg-3); overflow: hidden; }
+
+  /* Stage stepper: all five passes, so the user sees the whole pipeline. */
+  .rb-steps { display: flex; gap: 8px; margin-bottom: 18px; }
+  .rb-step { flex: 1 1 0; display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .rb-dot {
+    flex: none; width: 24px; height: 24px; border-radius: 50%;
+    display: grid; place-items: center;
+    font-family: var(--mono); font-size: 11px; font-weight: 600;
+    background: var(--bg-3); color: var(--faint); border: 1px solid var(--line-2);
+    transition: all 0.3s ease;
+  }
+  .rb-step-label {
+    font-size: 12px; color: var(--faint); white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  .rb-step.done .rb-dot { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+  .rb-step.done .rb-step-label { color: var(--muted); }
+  .rb-step.current .rb-dot { background: var(--accent); color: #17130f; border-color: transparent; box-shadow: 0 0 0 4px var(--accent-soft); }
+  .rb-step.current .rb-step-label { color: var(--text); font-weight: 500; }
+  .rb-step.failed .rb-dot { background: var(--danger); color: #17130f; border-color: transparent; }
+  .rb-step.failed .rb-step-label { color: var(--danger); font-weight: 500; }
+
+  .rb-track { height: 10px; border-radius: 999px; background: var(--bg-3); overflow: hidden; }
   .rb-fill {
     height: 100%; width: 0%; border-radius: 999px;
     background: linear-gradient(90deg, var(--accent), var(--accent-2));
@@ -167,7 +207,22 @@
      of implying a false percentage. */
   .rb-fill.indet { width: 35%; animation: rbIndet 1.2s ease-in-out infinite; transition: none; }
   @keyframes rbIndet { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
-  .rb-sub { margin-top: 8px; font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .rb-foot { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-top: 13px; }
+  .rb-sub { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .reindex-bar.rb-error .rb-sub { color: var(--text); }
+  .rb-pct { font-family: var(--mono); font-size: 22px; font-weight: 600; color: var(--accent); line-height: 1; white-space: nowrap; }
+  /* Hidden by default (a class-set display would defeat the [hidden] attribute
+     on a specificity tie); the error state reveals it via .rb-error. */
+  .rb-actions { display: none; gap: 10px; margin-top: 18px; }
+  .reindex-bar.rb-error .rb-actions { display: flex; }
+  .rb-retry, .rb-dismiss {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase;
+    padding: 9px 18px; border-radius: 999px; cursor: pointer; transition: all 0.2s ease;
+  }
+  .rb-retry { background: var(--accent); color: #17130f; border: 1px solid var(--accent); font-weight: 600; }
+  .rb-retry:hover { filter: brightness(1.08); }
+  .rb-dismiss { background: transparent; color: var(--muted); border: 1px solid var(--line-2); }
+  .rb-dismiss:hover { color: var(--text); border-color: var(--muted); }
 
   /* Search */
   .search {
@@ -344,6 +399,10 @@
   }
   .face-menu {
     position: absolute; z-index: 5; min-width: 150px;
+    /* The overlay is pointer-events:none so it never blocks the video
+       controls; the box re-enables clicks, and the menu must too or its
+       buttons inherit none and every click falls through to the video. */
+    pointer-events: auto;
     background: var(--bg-3); border: 1px solid var(--line-2); border-radius: 10px;
     padding: 5px; display: flex; flex-direction: column; gap: 2px;
     box-shadow: 0 18px 50px -18px rgba(0, 0, 0, 0.85);
@@ -1045,12 +1104,24 @@
     </div>
 
     <div class="reindex-bar" id="reindexBar" hidden>
-      <div class="rb-top">
-        <span class="rb-label" id="rbLabel">Indexing…</span>
+      <div class="rb-head">
+        <span class="rb-title">
+          <span class="rb-spinner" id="rbSpinner"></span>
+          <svg class="rb-alert" id="rbAlert" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          <span id="rbHeading">Indexing…</span>
+        </span>
         <span class="rb-eta" id="rbEta"></span>
       </div>
+      <div class="rb-steps" id="rbSteps"></div>
       <div class="rb-track"><div class="rb-fill" id="rbFill"></div></div>
-      <div class="rb-sub" id="rbSub"></div>
+      <div class="rb-foot">
+        <span class="rb-sub" id="rbSub"></span>
+        <span class="rb-pct" id="rbPct"></span>
+      </div>
+      <div class="rb-actions" id="rbActions" hidden>
+        <button class="rb-retry" id="rbRetry" type="button">Try again</button>
+        <button class="rb-dismiss" id="rbDismiss" type="button">Dismiss</button>
+      </div>
     </div>
 
     <div id="stage">
@@ -1339,19 +1410,42 @@
   // Give each a plain-language name and a step number so the bar reads as
   // "Step 2 of 5 · Reading clip details" rather than a bare code word.
   const RX_STAGES = {
-    vectors:  { n: 1, label: "Scene indexing" },
-    metadata: { n: 2, label: "Reading clip details" },
-    ocr:      { n: 3, label: "Reading on-screen text" },
-    speech:   { n: 4, label: "Transcribing speech" },
-    faces:    { n: 5, label: "Finding faces" },
+    vectors:  { n: 1, label: "Scene indexing", short: "Scene" },
+    metadata: { n: 2, label: "Reading clip details", short: "Details" },
+    ocr:      { n: 3, label: "Reading on-screen text", short: "Text" },
+    speech:   { n: 4, label: "Transcribing speech", short: "Speech" },
+    faces:    { n: 5, label: "Finding faces", short: "Faces" },
   };
-  const RX_TOTAL_STAGES = 5;
+  const RX_ORDER = ["vectors", "metadata", "ocr", "speech", "faces"];
+  const RX_TOTAL_STAGES = RX_ORDER.length;
 
   // Throughput tracker for the time-remaining estimate. Reset whenever the
   // stage changes (each stage runs at a very different speed, so an estimate
   // must not carry rate across a stage boundary). Client-side timing keeps
   // the backend simple and survives fine for a single long-running index.
   let rxTrack = { stage: null, startT: 0, startDone: 0 };
+  // A failed run keeps its error visible until the user retries or dismisses;
+  // this flag suppresses the error panel after an explicit dismiss so it does
+  // not reappear on the next status poll.
+  let rxDismissed = false;
+
+  // Paint the five-stage stepper: stages before the current one are done, the
+  // current one is active (or failed), later ones are pending.
+  function renderSteps(currentStage, failed) {
+    const cur = (RX_STAGES[currentStage] || {}).n || 1;
+    const host = $("rbSteps");
+    host.innerHTML = "";
+    RX_ORDER.forEach((key) => {
+      const st = RX_STAGES[key];
+      const cls = st.n < cur ? "done" : (st.n === cur ? (failed ? "failed" : "current") : "");
+      const mark = st.n < cur ? "✓" : (failed && st.n === cur ? "!" : String(st.n));
+      const step = document.createElement("div");
+      step.className = "rb-step" + (cls ? " " + cls : "");
+      step.innerHTML = '<span class="rb-dot">' + mark + '</span>' +
+                       '<span class="rb-step-label">' + st.short + '</span>';
+      host.appendChild(step);
+    });
+  }
 
   function fmtEta(sec) {
     sec = Math.max(0, Math.round(sec));
@@ -1377,12 +1471,17 @@
       const r = await fetch("/api/status"); const s = await r.json();
       const rx = s.reindex || {};
       const bar = $("reindexBar");
+      const isError = !rx.running && typeof rx.message === "string"
+        && rx.message.indexOf("error") === 0;
       if (rx.running) {
+        rxDismissed = false;                  // a fresh run clears any prior dismissal
         $("reindex").disabled = true;
         $("count").innerHTML = "indexing…";
         bar.hidden = false;
+        bar.classList.remove("rb-error");
 
         const info = RX_STAGES[rx.stage] || { n: 1, label: "Getting ready" };
+        renderSteps(rx.stage, false);
         const total = rx.total || 0, done = rx.done || 0;
         const fill = $("rbFill");
 
@@ -1393,7 +1492,8 @@
           const pct = Math.min(100, Math.round((done / total) * 100));
           fill.classList.remove("indet");
           fill.style.width = pct + "%";
-          $("rbSub").textContent = done + " of " + total + " clips · " + pct + "%";
+          $("rbPct").textContent = pct + "%";
+          $("rbSub").textContent = done + " of " + total + " clips";
 
           const elapsed = (now - rxTrack.startT) / 1000;      // seconds in this stage
           const processed = done - rxTrack.startDone;
@@ -1406,14 +1506,36 @@
         } else {
           // Stage just started, count not known yet (or model still loading).
           fill.classList.add("indet");
+          $("rbPct").textContent = "";
           $("rbSub").textContent = "getting ready…";
           $("rbEta").textContent = "";
         }
-        $("rbLabel").innerHTML = "Step <b>" + info.n + "</b> of " + RX_TOTAL_STAGES + " · " + info.label;
+        $("rbHeading").innerHTML = "Step <b>" + info.n + "</b> of " + RX_TOTAL_STAGES + " · " + info.label;
+      } else if (isError && !rxDismissed) {
+        // A failed run stays on screen instead of silently collapsing to
+        // "0 clips indexed", so the user knows it stopped and can retry.
+        $("reindex").disabled = false;
+        $("count").innerHTML = "<b>" + s.indexed_clips + "</b> clips indexed";
+        bar.hidden = false;
+        bar.classList.add("rb-error");
+        $("rbEta").textContent = "";
+        $("rbPct").textContent = "";
+        const fill = $("rbFill");
+        fill.classList.remove("indet");
+        fill.style.width = "0%";
+        renderSteps(rx.stage, true);
+        const detail = rx.message.slice("error".length).replace(/^[:\s]+/, "").trim();
+        const where = ((RX_STAGES[rx.stage] || {}).label || "indexing").toLowerCase();
+        $("rbHeading").textContent = "Indexing stopped";
+        $("rbSub").textContent = detail
+          ? ("Stopped during " + where + ": " + detail)
+          : "It stopped before finishing. Your footage is untouched, so you can try again.";
+        rxTrack = { stage: null, startT: 0, startDone: 0 };
       } else {
         $("reindex").disabled = false;
         $("count").innerHTML = "<b>" + s.indexed_clips + "</b> clips indexed";
         bar.hidden = true;
+        bar.classList.remove("rb-error");
         rxTrack = { stage: null, startT: 0, startDone: 0 };
       }
       return rx.running;
@@ -3554,6 +3676,21 @@
     await fetch("/api/reindex", { method: "POST" });
     toast("Re-indexing started");
     startReindexPoll();
+  };
+
+  // Error panel: retry re-runs the index (previously-failed clips included),
+  // dismiss just hides the panel until the next run.
+  $("rbRetry").onclick = async () => {
+    rxDismissed = false;
+    rxTrack = { stage: null, startT: 0, startDone: 0 };
+    await fetch("/api/reindex", { method: "POST" });
+    toast("Re-indexing started");
+    startReindexPoll();
+    refreshStatus();
+  };
+  $("rbDismiss").onclick = () => {
+    rxDismissed = true;
+    $("reindexBar").hidden = true;
   };
 
   // --- Settings: footage-folder picker ---------------------------------

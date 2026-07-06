@@ -224,8 +224,20 @@ app.add_middleware(
 # --- Helpers --------------------------------------------------------------
 
 
+def _reject_null_byte(value: str) -> None:
+    """Reject a client-supplied string with an embedded null byte before it
+    reaches any Path() construction. Path.resolve()/lstat raise ValueError
+    ("embedded null character in path") on a null byte, which would otherwise
+    surface as an unhandled 500 rather than a clean 4xx. Not reachable through
+    a real browser form field, but closed here for defense in depth so no
+    stack trace leaks to the client."""
+    if "\x00" in value:
+        raise HTTPException(status_code=400, detail="Invalid path: contains a null byte")
+
+
 def _safe_media_path(file: str) -> Path:
     """Resolve *file* and confirm it lives under FOOTAGE_ROOT (path-traversal guard)."""
+    _reject_null_byte(file)
     p = Path(file).resolve()
     try:
         p.relative_to(FOOTAGE_ROOT)
@@ -257,6 +269,7 @@ def _safe_export_name(name: str | None) -> str:
     candidate = (name or "").strip()
     if not candidate:
         return DEFAULT_EXPORT_NAME
+    _reject_null_byte(candidate)
     segment = Path(candidate).name
     if not segment or segment in (".", ".."):
         return DEFAULT_EXPORT_NAME
@@ -1236,6 +1249,7 @@ def _safe_reveal_path(file: str) -> Path:
     somewhere valid to point). Neither guard is loosened: a path outside both
     roots is still rejected exactly like before.
     """
+    _reject_null_byte(file)
     p = Path(file).resolve()
     for root in (FOOTAGE_ROOT, EXPORT_ROOT):
         try:
@@ -1483,6 +1497,7 @@ def _footage_video_path(file: str) -> Path:
     a footage drive that is briefly asleep — a spun-down disk must never read as
     "the file is gone". Existence is checked only where the bytes are needed:
     the ffprobe on the add side of a sync, which fails loudly there instead."""
+    _reject_null_byte(file)  # else Path.resolve() raises ValueError -> 500
     p = Path(file).resolve()
     try:
         p.relative_to(FOOTAGE_ROOT)
@@ -1599,8 +1614,8 @@ def capcut_bin_remove(body: CapcutBinBody, request: Request) -> dict:
     sidecar.remove_from_capcut_bin(body.file)
     try:
         sidecar.remove_from_capcut_bin(str(Path(body.file).resolve()))
-    except OSError:
-        pass
+    except (OSError, ValueError):
+        pass  # unresolvable / null-byte path: the exact-string remove above stands
     return {"ok": True, "count": len(sidecar.list_capcut_bin())}
 
 
@@ -2616,6 +2631,15 @@ def _run_reindex() -> None:
         state.reindex_status.update(
             running=True, stage="vectors", done=0, total=0, message="starting"
         )
+        # The index runs in a separate `sentrysearch` process with its own model
+        # copy. The web server's resident search model is idle during indexing,
+        # so drop it first: otherwise an 8B model is held twice (~16GB wasted),
+        # which pushes a 48GB Mac into swap. It reloads on the next search.
+        if state.embedder is not None:
+            try:
+                state.embedder.unload()
+            except Exception:  # noqa: BLE001 - freeing the model must not block indexing
+                pass
         try:
             # --retry-failed: chunks that errored in a previous run are parked
             # in the DLQ and silently skipped by default. A user pressing
@@ -2658,6 +2682,15 @@ def _run_reindex() -> None:
         except Exception as exc:  # noqa: BLE001
             state.reindex_status.update(message=f"error: {exc}")
         finally:
+            # The vectors were written by a separate `sentrysearch` process, so
+            # our chromadb client is now stale: count() sees the new rows but
+            # get()/query() raise "Error finding id". Re-open the store (the
+            # embedder reloads lazily on the next search) so search and
+            # highlights see the freshly indexed clips without a server restart.
+            try:
+                state.store = SentryStore(backend="local", model=MODEL)
+            except Exception:  # noqa: BLE001 - a refresh failure must not wedge the server
+                pass
             state.reindex_status["running"] = False
 
 

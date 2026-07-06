@@ -4961,3 +4961,86 @@ class TestCapcutBin:
             json={"draft": "reel", "token": "not-the-real-token", "remove_ids": []},
         )
         assert resp.status_code == 409
+
+
+class TestNullByteRejection:
+    """A client-supplied path/name with an embedded null byte must be
+    rejected with a clean 4xx by the shared guards, never crash
+    Path.resolve() (which raises ValueError on a null byte) into an
+    unhandled 500. Ported from the pre-rename broll-search line of work;
+    main had no such guard. Covers the three guard seams: _safe_media_path
+    (favorites/collections/thumb/preview/similar), _safe_reveal_path
+    (reveal), and _safe_export_name (export name)."""
+
+    def test_media_path_null_byte_returns_400_not_500(
+        self, app_module, isolated_data_dir, client
+    ):
+        resp = client.post("/api/favorites", json={"file": "a\x00b"})
+        assert resp.status_code == 400
+
+    def test_reveal_path_null_byte_returns_400_not_500(self, app_module, client):
+        resp = client.post("/api/reveal", json={"file": "a\x00b"})
+        assert resp.status_code == 400
+
+    def test_export_name_null_byte_returns_400_not_500(
+        self, app_module, footage_root, export_root, client
+    ):
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        resp = client.post(
+            "/api/export",
+            json={"items": [{"file": str(clip), "start": 0.0}], "name": "a\x00b"},
+        )
+        assert resp.status_code == 400
+
+    def test_helper_accepts_clean_string(self, app_module):
+        # A string without a null byte passes through untouched (no raise).
+        app_module._reject_null_byte("perfectly/ordinary/name.mp4")
+
+
+def test_run_reindex_unloads_resident_model_before_indexing(monkeypatch):
+    """The web server's resident search model is idle during a re-index (which
+    spawns its own indexer process), so _run_reindex drops it first to avoid
+    holding an 8B model in memory twice."""
+    from unittest.mock import MagicMock
+    from webui import app as webui_app
+
+    fake_embedder = MagicMock()
+    monkeypatch.setattr(webui_app.state, "embedder", fake_embedder)
+
+    # A subprocess that exits nonzero so the metadata/ocr/speech/faces stages
+    # are skipped, keeping the test fast and offline.
+    fake_proc = MagicMock()
+    fake_proc.stdout = iter([])
+    fake_proc.returncode = 1
+    monkeypatch.setattr(webui_app.subprocess, "Popen", lambda *a, **k: fake_proc)
+
+    webui_app._run_reindex()
+
+    fake_embedder.unload.assert_called_once()
+
+
+def test_run_reindex_reopens_store_so_new_vectors_are_visible(monkeypatch):
+    """The index is written by a separate `sentrysearch` process, which leaves
+    the server's chromadb client stale: count() sees the new rows but
+    get()/query() raise 'Error finding id'. _run_reindex must re-open
+    state.store, or search and highlights stay broken until a server restart."""
+    from unittest.mock import MagicMock
+    from webui import app as webui_app
+
+    old_store = MagicMock()
+    new_store = MagicMock()
+    monkeypatch.setattr(webui_app.state, "store", old_store)
+    monkeypatch.setattr(webui_app.state, "embedder", MagicMock())
+
+    fake_proc = MagicMock()
+    fake_proc.stdout = iter([])
+    fake_proc.returncode = 0
+    monkeypatch.setattr(webui_app.subprocess, "Popen", lambda *a, **k: fake_proc)
+    monkeypatch.setattr(webui_app, "SentryStore", lambda *a, **k: new_store)
+    for stage in ("_run_metadata_stage", "_run_ocr_stage", "_run_speech_stage", "_run_faces_stage"):
+        monkeypatch.setattr(webui_app, stage, lambda: None)
+
+    webui_app._run_reindex()
+
+    assert webui_app.state.store is new_store

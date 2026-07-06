@@ -13,7 +13,15 @@ SUPPORTED_VIDEO_EXTENSIONS = (".mp4", ".mov")
 
 
 def is_supported_video_file(path: str) -> bool:
-    """Return True when *path* has a supported video extension."""
+    """Return True when *path* has a supported video extension.
+
+    Hidden dotfiles are rejected, including the AppleDouble "._" sidecars macOS
+    writes next to every file on exFAT/FAT/SMB/NAS volumes: they carry the same
+    extension as the real clip but are tiny non-video stubs that ffprobe cannot
+    read, so treating one as footage would abort the whole index run.
+    """
+    if Path(path).name.startswith("."):
+        return False
     return Path(path).suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS
 
 
