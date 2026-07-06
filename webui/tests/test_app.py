@@ -5383,8 +5383,13 @@ def test_run_reindex_runs_enrichment_when_one_folder_fails(monkeypatch, tmp_path
         "_run_metadata_stage", "_run_ocr_stage", "_run_speech_stage", "_run_faces_stage",
     ]
     # A partial success is still a success (the good folder is up to date), so
-    # it does not trip the error banner.
-    assert webui_app.state.reindex_status["message"].startswith("done")
+    # it uses the "partial:" prefix (a calm heads-up), not the "error:" prefix
+    # that trips the red banner.
+    msg = webui_app.state.reindex_status["message"]
+    assert msg.startswith("partial:")
+    assert not msg.startswith("error")
+    # The notice reports how many folders updated (1 of 2 here).
+    assert "1 of 2 folders updated" in msg
 
 
 def test_run_reindex_reports_error_when_no_folder_connected(monkeypatch, tmp_path):

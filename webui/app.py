@@ -2664,9 +2664,14 @@ def _run_reindex() -> None:
                 else:
                     # Some folders finished and some did not: the library is
                     # updated for the ones that did, so this is a success, not a
-                    # stop. Note the shortfall without tripping the error banner.
+                    # stop. A distinct "partial:" prefix lets the UI show a
+                    # calm heads-up notice (not the red error banner) telling
+                    # the user how many folders updated and how many to retry.
                     state.reindex_status.update(
-                        message=f"done ({n - ok_count} of {n} folders could not be fully indexed)"
+                        message=(
+                            f"partial: {ok_count} of {n} folders updated; "
+                            f"{n - ok_count} could not be fully indexed"
+                        )
                     )
             else:
                 state.reindex_status.update(message="error")

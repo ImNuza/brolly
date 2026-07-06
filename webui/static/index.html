@@ -158,10 +158,14 @@
     border-radius: 16px;
   }
   .reindex-bar.rb-error { border-left-color: var(--danger); background: linear-gradient(180deg, var(--danger-soft), var(--bg)); }
+  /* Partial-success notice: some folders updated, some skipped. Amber, not red:
+     the library is usable, this is a heads-up, not a failure. */
+  .reindex-bar.rb-warn { border-left-color: var(--accent-2); background: linear-gradient(180deg, rgba(255,180,84,0.12), var(--bg)); }
   .rb-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 18px; }
   .rb-title { display: flex; align-items: center; gap: 11px; font-size: 16px; color: var(--text); font-weight: 500; }
   .rb-title b { color: var(--accent); font-weight: 600; }
   .reindex-bar.rb-error .rb-title { color: var(--danger); }
+  .reindex-bar.rb-warn .rb-title { color: var(--accent-2); }
   .rb-spinner {
     flex: none; width: 15px; height: 15px; border-radius: 50%;
     border: 2px solid var(--accent-soft); border-top-color: var(--accent);
@@ -173,6 +177,8 @@
   .rb-alert { display: none; flex: none; width: 17px; height: 17px; color: var(--danger); }
   .reindex-bar.rb-error .rb-spinner { display: none; }
   .reindex-bar.rb-error .rb-alert { display: block; }
+  .reindex-bar.rb-warn .rb-spinner { display: none; }
+  .reindex-bar.rb-warn .rb-alert { display: block; color: var(--accent-2); }
   .rb-eta { font-family: var(--mono); font-size: 12px; color: var(--muted); white-space: nowrap; }
 
   /* Stage stepper: all five passes, so the user sees the whole pipeline. */
@@ -210,11 +216,16 @@
   .rb-foot { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-top: 13px; }
   .rb-sub { font-family: var(--mono); font-size: 12px; color: var(--muted); }
   .reindex-bar.rb-error .rb-sub { color: var(--text); }
+  .reindex-bar.rb-warn .rb-sub { color: var(--text); }
   .rb-pct { font-family: var(--mono); font-size: 22px; font-weight: 600; color: var(--accent); line-height: 1; white-space: nowrap; }
   /* Hidden by default (a class-set display would defeat the [hidden] attribute
      on a specificity tie); the error state reveals it via .rb-error. */
   .rb-actions { display: none; gap: 10px; margin-top: 18px; }
   .reindex-bar.rb-error .rb-actions { display: flex; }
+  .reindex-bar.rb-warn .rb-actions { display: flex; }
+  /* A finished partial run: fill the bar amber so it reads as "complete, with
+     a caveat" rather than mid-progress. */
+  .reindex-bar.rb-warn .rb-fill { background: var(--accent-2); }
   .rb-retry, .rb-dismiss {
     font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase;
     padding: 9px 18px; border-radius: 999px; cursor: pointer; transition: all 0.2s ease;
@@ -1380,8 +1391,10 @@
 
   // Paint the five-stage stepper: stages before the current one are done, the
   // current one is active (or failed), later ones are pending.
-  function renderSteps(currentStage, failed) {
-    const cur = (RX_STAGES[currentStage] || {}).n || 1;
+  function renderSteps(currentStage, failed, allDone) {
+    // allDone pushes the cursor past the last stage so every step reads as
+    // finished (used by the partial-success notice, where all passes ran).
+    const cur = allDone ? RX_TOTAL_STAGES + 1 : ((RX_STAGES[currentStage] || {}).n || 1);
     const host = $("rbSteps");
     host.innerHTML = "";
     RX_ORDER.forEach((key) => {
@@ -1422,12 +1435,17 @@
       const bar = $("reindexBar");
       const isError = !rx.running && typeof rx.message === "string"
         && rx.message.indexOf("error") === 0;
+      // A partial success: some folders updated, some skipped. Shown as a calm
+      // amber notice, not the red error banner.
+      const isPartial = !rx.running && typeof rx.message === "string"
+        && rx.message.indexOf("partial") === 0;
       if (rx.running) {
         rxDismissed = false;                  // a fresh run clears any prior dismissal
         $("reindex").disabled = true;
         $("count").innerHTML = "indexing…";
         bar.hidden = false;
         bar.classList.remove("rb-error");
+        bar.classList.remove("rb-warn");
 
         const info = RX_STAGES[rx.stage] || { n: 1, label: "Getting ready" };
         renderSteps(rx.stage, false);
@@ -1466,6 +1484,7 @@
         $("reindex").disabled = false;
         $("count").innerHTML = "<b>" + s.indexed_clips + "</b> clips indexed";
         bar.hidden = false;
+        bar.classList.remove("rb-warn");
         bar.classList.add("rb-error");
         $("rbEta").textContent = "";
         $("rbPct").textContent = "";
@@ -1480,11 +1499,35 @@
           ? ("Stopped during " + where + ": " + detail)
           : "It stopped before finishing. Your footage is untouched, so you can try again.";
         rxTrack = { stage: null, startT: 0, startDone: 0 };
+      } else if (isPartial && !rxDismissed) {
+        // Some folders finished, some did not (a drive was unplugged, or a clip
+        // could not be read). The library is up to date for the folders that
+        // succeeded, so this is a calm heads-up, not a stop: the amber notice
+        // says how many updated and offers Try again for the rest.
+        $("reindex").disabled = false;
+        $("count").innerHTML = "<b>" + s.indexed_clips + "</b> clips indexed";
+        bar.hidden = false;
+        bar.classList.remove("rb-error");
+        bar.classList.add("rb-warn");
+        $("rbEta").textContent = "";
+        $("rbPct").textContent = "";
+        const fill = $("rbFill");
+        fill.classList.remove("indet");
+        fill.style.width = "100%";
+        renderSteps(null, false, true);       // every pass ran: show all done
+        const detail = rx.message.slice("partial".length).replace(/^[:\s]+/, "").trim();
+        $("rbHeading").textContent = "Finished, with some folders skipped";
+        $("rbSub").textContent = detail
+          ? (detail.charAt(0).toUpperCase() + detail.slice(1) +
+             ". Reconnect any unplugged drive (or fix the clip) and Try again to finish them; the folders that updated are ready to search now.")
+          : "Some folders could not be fully indexed. Try again to finish them.";
+        rxTrack = { stage: null, startT: 0, startDone: 0 };
       } else {
         $("reindex").disabled = false;
         $("count").innerHTML = "<b>" + s.indexed_clips + "</b> clips indexed";
         bar.hidden = true;
         bar.classList.remove("rb-error");
+        bar.classList.remove("rb-warn");
         rxTrack = { stage: null, startT: 0, startDone: 0 };
       }
       return rx.running;
