@@ -5356,6 +5356,9 @@ def test_run_reindex_runs_enrichment_when_one_folder_fails(monkeypatch, tmp_path
     from unittest.mock import MagicMock
     from webui import app as webui_app
 
+    # _run_reindex now reads the sidecar (skip-long bookkeeping), so isolate
+    # BROLL_DATA to a tmp dir; without it the run would touch the real library.
+    monkeypatch.setenv("BROLL_DATA", str(tmp_path / "data"))
     good = tmp_path / "good"; good.mkdir()
     bad = tmp_path / "bad"; bad.mkdir()
     monkeypatch.setattr(webui_app, "FOOTAGE_ROOTS", [good, bad])
@@ -5399,6 +5402,7 @@ def test_run_reindex_reports_error_when_no_folder_connected(monkeypatch, tmp_pat
     from unittest.mock import MagicMock
     from webui import app as webui_app
 
+    monkeypatch.setenv("BROLL_DATA", str(tmp_path / "data"))
     missing = tmp_path / "unplugged"   # never created, so not a directory
     monkeypatch.setattr(webui_app, "FOOTAGE_ROOTS", [missing])
     monkeypatch.setattr(webui_app.state, "embedder", MagicMock())
@@ -5435,3 +5439,179 @@ def test_reindex_endpoint_refuses_a_second_concurrent_run(app_module, client, mo
 
     # Don't leak the running flag into other tests sharing the reloaded module.
     app_module.state.reindex_status["running"] = False
+
+
+# ---------------------------------------------------------------------------
+# webui.indexer_extra._length_blocked: pure unit test, no FastAPI involved.
+# Importing indexer_extra pulls in heavy optional deps (insightface, etc.), so
+# this is guarded with importorskip rather than a bare import, matching how
+# test_shelf.py skips when an optional dependency is unavailable.
+# ---------------------------------------------------------------------------
+
+
+def test_length_blocked():
+    indexer_extra = pytest.importorskip("webui.indexer_extra")
+
+    # Over the limit, not force-listed: blocked.
+    assert indexer_extra._length_blocked(400, "/x", 180, None) is True
+    # Under the limit: never blocked.
+    assert indexer_extra._length_blocked(100, "/x", 180, None) is False
+    # No limit set (max_seconds falsy): never blocked.
+    assert indexer_extra._length_blocked(400, "/x", 0, None) is False
+    # Duration unknown (0, probe failed): never blocked.
+    assert indexer_extra._length_blocked(0, "/x", 180, None) is False
+    # Over the limit but the user force-added this exact path: not blocked.
+    assert indexer_extra._length_blocked(400, "/x", 180, {"/x"}) is False
+
+
+# ---------------------------------------------------------------------------
+# /api/index_settings: skip-long-videos settings (GET default, POST + clamp)
+# ---------------------------------------------------------------------------
+
+
+class TestApiIndexSettings:
+    def test_get_returns_default_on_fresh_data_dir(self, app_module, isolated_data_dir, client):
+        resp = client.get("/api/index_settings")
+
+        assert resp.status_code == 200
+        assert resp.json() == {"skip_long": True, "max_minutes": 3.0}
+
+    def test_post_then_get_round_trips_a_value(self, app_module, isolated_data_dir, client):
+        post_resp = client.post(
+            "/api/index_settings", json={"skip_long": False, "max_minutes": 10}
+        )
+
+        assert post_resp.status_code == 200
+        post_data = post_resp.json()
+        assert post_data["skip_long"] is False
+        assert post_data["max_minutes"] == 10.0
+        assert post_data["persisted"] is True
+
+        get_resp = client.get("/api/index_settings")
+
+        assert get_resp.status_code == 200
+        assert get_resp.json() == {"skip_long": False, "max_minutes": 10.0}
+
+    def test_post_clamps_max_minutes_below_floor_to_half_a_minute(
+        self, app_module, isolated_data_dir, client
+    ):
+        resp = client.post(
+            "/api/index_settings", json={"skip_long": True, "max_minutes": 0}
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["max_minutes"] == 0.5
+
+    def test_post_clamps_negative_max_minutes_to_half_a_minute(
+        self, app_module, isolated_data_dir, client
+    ):
+        resp = client.post(
+            "/api/index_settings", json={"skip_long": True, "max_minutes": -3}
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["max_minutes"] == 0.5
+
+
+# ---------------------------------------------------------------------------
+# /api/skipped: videos discovered but not indexed for exceeding the length
+# limit
+# ---------------------------------------------------------------------------
+
+
+class TestApiSkipped:
+    def test_empty_when_nothing_skipped(self, app_module, isolated_data_dir, client):
+        resp = client.get("/api/skipped")
+
+        assert resp.status_code == 200
+        assert resp.json() == {"skipped": []}
+
+    def test_skipped_row_appears_with_basename_as_name(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        sidecar.record_skipped("/videos/shoot-a/long_interview.mp4", "shoot-a", 900.0)
+
+        resp = client.get("/api/skipped")
+
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "skipped": [
+                {
+                    "path": "/videos/shoot-a/long_interview.mp4",
+                    "name": "long_interview.mp4",
+                    "folder": "shoot-a",
+                    "duration": 900.0,
+                }
+            ]
+        }
+
+
+# ---------------------------------------------------------------------------
+# /api/index_one: force-add a single over-length clip from the skipped list
+# ---------------------------------------------------------------------------
+
+
+class TestApiIndexOne:
+    def test_empty_path_returns_400(self, app_module, footage_root, client):
+        resp = client.post("/api/index_one", json={"path": ""})
+
+        assert resp.status_code == 400
+
+    def test_path_outside_footage_root_returns_403(
+        self, app_module, footage_root, tmp_path, client
+    ):
+        outside = tmp_path / "not_tracked"
+        outside.mkdir()
+        a_file = outside / "clip.mp4"
+        a_file.write_bytes(b"fake video bytes")
+
+        resp = client.post("/api/index_one", json={"path": str(a_file)})
+
+        assert resp.status_code == 403
+
+    def test_bogus_nonexistent_path_returns_404(self, app_module, footage_root, client):
+        missing = footage_root / "does_not_exist.mp4"
+
+        resp = client.post("/api/index_one", json={"path": str(missing)})
+
+        assert resp.status_code == 404
+
+    def test_valid_path_inside_tracked_root_force_indexes(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """A real file inside a tracked footage root is force-indexed and a
+        re-index is kicked off. _run_reindex is stubbed to a no-op (an
+        allowed test technique used elsewhere in this file, e.g.
+        test_reindex_endpoint_refuses_a_second_concurrent_run) so the test
+        never runs the real heavy indexer thread."""
+        monkeypatch.setattr(app_module, "_run_reindex", lambda: None)
+        clip = footage_root / "long_clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post("/api/index_one", json={"path": str(clip)})
+
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True}
+
+        # Don't leak the running flag into other tests sharing the reloaded
+        # module (same precaution as test_reindex_endpoint_refuses_a_second_concurrent_run).
+        app_module.state.reindex_status["running"] = False
+
+    def test_returns_ok_false_when_a_reindex_is_already_running(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        monkeypatch.setattr(app_module, "_run_reindex", lambda: None)
+        clip = footage_root / "another_clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        app_module.state.reindex_status["running"] = True
+
+        try:
+            resp = client.post("/api/index_one", json={"path": str(clip)})
+        finally:
+            app_module.state.reindex_status["running"] = False
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is False
+        assert "message" in data

@@ -1588,3 +1588,181 @@ class TestAllPersonReferences:
         sidecar.init_db()
         sidecar.create_person("Empty Shell")
         assert sidecar.all_person_references() == []
+
+
+# ---------------------------------------------------------------------------
+# Skipped files and force-index (length-limit handling)
+# ---------------------------------------------------------------------------
+
+
+class TestRecordAndListSkipped:
+    def test_record_then_is_skipped_true(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.record_skipped("/videos/huge.mp4", "shoot-a", 999.0)
+        assert sidecar.is_skipped("/videos/huge.mp4") is True
+
+    def test_list_skipped_returns_folder_and_float_duration(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.record_skipped("/videos/huge.mp4", "shoot-a", 999.0)
+        rows = sidecar.list_skipped()
+        assert len(rows) == 1
+        assert rows[0]["path"] == "/videos/huge.mp4"
+        assert rows[0]["folder"] == "shoot-a"
+        assert rows[0]["duration"] == 999.0
+        assert isinstance(rows[0]["duration"], float)
+
+    def test_unrecord_skipped_clears_is_skipped_and_list(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.record_skipped("/videos/huge.mp4", "shoot-a", 999.0)
+        sidecar.unrecord_skipped("/videos/huge.mp4")
+        assert sidecar.is_skipped("/videos/huge.mp4") is False
+        assert sidecar.list_skipped() == []
+
+    def test_unrecord_skipped_on_absent_path_does_not_raise(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.unrecord_skipped("/videos/never-recorded.mp4")  # must not raise
+
+    def test_record_skipped_twice_updates_not_duplicates(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.record_skipped("/videos/huge.mp4", "shoot-a", 999.0)
+        sidecar.record_skipped("/videos/huge.mp4", "shoot-b", 1200.0)
+        rows = sidecar.list_skipped()
+        assert len(rows) == 1
+        assert rows[0]["folder"] == "shoot-b"
+        assert rows[0]["duration"] == 1200.0
+
+    def test_list_skipped_ordered_by_path(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.record_skipped("/videos/zeta.mp4", "shoot-a", 500.0)
+        sidecar.record_skipped("/videos/alpha.mp4", "shoot-a", 600.0)
+        sidecar.record_skipped("/videos/mid.mp4", "shoot-a", 700.0)
+        paths = [row["path"] for row in sidecar.list_skipped()]
+        assert paths == ["/videos/alpha.mp4", "/videos/mid.mp4", "/videos/zeta.mp4"]
+
+
+class TestForceIndex:
+    def test_add_makes_is_force_index_true_and_listed(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_force_index("/videos/huge.mp4")
+        assert sidecar.is_force_index("/videos/huge.mp4") is True
+        assert sidecar.list_force_index() == ["/videos/huge.mp4"]
+
+    def test_remove_force_index_reverses_add(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_force_index("/videos/huge.mp4")
+        sidecar.remove_force_index("/videos/huge.mp4")
+        assert sidecar.is_force_index("/videos/huge.mp4") is False
+        assert sidecar.list_force_index() == []
+
+    def test_remove_force_index_on_absent_path_does_not_raise(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.remove_force_index("/videos/never-added.mp4")  # must not raise
+
+    def test_list_force_index_ordered_by_path(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_force_index("/videos/zeta.mp4")
+        sidecar.add_force_index("/videos/alpha.mp4")
+        sidecar.add_force_index("/videos/mid.mp4")
+        assert sidecar.list_force_index() == [
+            "/videos/alpha.mp4",
+            "/videos/mid.mp4",
+            "/videos/zeta.mp4",
+        ]
+
+    def test_add_force_index_twice_is_idempotent(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.add_force_index("/videos/huge.mp4")
+        sidecar.add_force_index("/videos/huge.mp4")
+        assert sidecar.list_force_index() == ["/videos/huge.mp4"]
+
+
+class TestRemoveFile:
+    def test_remove_file_drops_files_row(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4", duration=5.0)
+        sidecar.remove_file("/videos/a.mp4")
+        assert sidecar.has_file("/videos/a.mp4") is False
+
+    def test_remove_file_drops_related_segment_and_favorite(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4", duration=5.0)
+        sidecar.add_segment("/videos/a.mp4", start=0.0, end=1.0, source="ocr", text="hello")
+        sidecar.add_favorite("/videos/a.mp4")
+        sidecar.remove_file("/videos/a.mp4")
+        assert sidecar.has_file("/videos/a.mp4") is False
+        assert sidecar.search_segments("hello") == []
+        assert sidecar.is_favorite("/videos/a.mp4") is False
+
+    def test_remove_file_does_not_touch_skipped_or_force_index_for_same_path(
+        self, isolated_data_dir
+    ):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4", duration=5.0)
+        sidecar.record_skipped("/videos/a.mp4", "shoot-a", 900.0)
+        sidecar.add_force_index("/videos/a.mp4")
+        sidecar.remove_file("/videos/a.mp4")
+        assert sidecar.has_file("/videos/a.mp4") is False
+        assert sidecar.is_skipped("/videos/a.mp4") is True
+        assert sidecar.is_force_index("/videos/a.mp4") is True
+
+    def test_remove_file_does_not_touch_skipped_or_force_index_for_other_path(
+        self, isolated_data_dir
+    ):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4", duration=5.0)
+        sidecar.upsert_file("/videos/b.mp4", duration=5.0)
+        sidecar.record_skipped("/videos/b.mp4", "shoot-a", 900.0)
+        sidecar.add_force_index("/videos/b.mp4")
+        sidecar.remove_file("/videos/a.mp4")
+        assert sidecar.has_file("/videos/a.mp4") is False
+        assert sidecar.has_file("/videos/b.mp4") is True
+        assert sidecar.is_skipped("/videos/b.mp4") is True
+        assert sidecar.is_force_index("/videos/b.mp4") is True
+
+
+class TestFilesOverDuration:
+    def test_returns_only_files_strictly_over_the_limit(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/short.mp4", folder="shoot-a", duration=30.0)
+        sidecar.upsert_file("/videos/mid.mp4", folder="shoot-a", duration=120.0)
+        sidecar.upsert_file("/videos/long.mp4", folder="shoot-b", duration=400.0)
+        sidecar.upsert_file("/videos/unprobed.mp4", folder="shoot-a", duration=None)
+        rows = sidecar.files_over_duration(180)
+        assert len(rows) == 1
+        assert rows[0]["path"] == "/videos/long.mp4"
+        assert rows[0]["folder"] == "shoot-b"
+        assert rows[0]["duration"] == 400.0
+        assert isinstance(rows[0]["duration"], float)
+
+    def test_zero_threshold_returns_all_non_null_duration_files(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/short.mp4", folder="shoot-a", duration=30.0)
+        sidecar.upsert_file("/videos/mid.mp4", folder="shoot-a", duration=120.0)
+        sidecar.upsert_file("/videos/long.mp4", folder="shoot-b", duration=400.0)
+        sidecar.upsert_file("/videos/unprobed.mp4", folder="shoot-a", duration=None)
+        paths = {row["path"] for row in sidecar.files_over_duration(0)}
+        assert paths == {"/videos/short.mp4", "/videos/mid.mp4", "/videos/long.mp4"}
+
+    def test_null_duration_file_never_returned(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/unprobed.mp4", folder="shoot-a", duration=None)
+        assert sidecar.files_over_duration(0) == []
+        assert sidecar.files_over_duration(-1) == []

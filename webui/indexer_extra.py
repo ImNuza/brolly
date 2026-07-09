@@ -411,6 +411,25 @@ def _iter_video_files(root: Path):
     return files
 
 
+def _length_blocked(
+    duration: float, resolved: str, max_seconds: float, force_paths
+) -> bool:
+    """Return whether a clip should be skipped for being too long.
+
+    A clip is blocked when a length limit is set (*max_seconds* > 0), the
+    clip's *duration* exceeds it, and the user has NOT force-added this exact
+    path. *force_paths* is the set of paths the user chose to "add anyway"
+    despite the limit (or None when there are none). A duration of 0 (probe
+    could not report one) is never blocked: we only skip clips we can prove
+    are over the limit, never ones we simply failed to measure.
+    """
+    if not max_seconds or duration <= 0:
+        return False
+    if duration <= max_seconds:
+        return False
+    return resolved not in (force_paths or ())
+
+
 def _folder_for(path: Path, root: Path) -> str:
     """Return the file's immediate parent, relative to *root*.
 
@@ -424,7 +443,13 @@ def _folder_for(path: Path, root: Path) -> str:
     return str(rel_parent)
 
 
-def run(root: str | Path, progress_cb=None) -> dict:
+def run(
+    root: str | Path,
+    progress_cb=None,
+    *,
+    max_seconds: float = 0.0,
+    force_paths: set[str] | None = None,
+) -> dict:
     """Walk *root* and record metadata and a perceptual hash for new files.
 
     Skips any file already present in the sidecar (incremental), so this is
@@ -432,6 +457,15 @@ def run(root: str | Path, progress_cb=None) -> dict:
     *progress_cb*, if given, is called with stage="metadata", done, total on
     every file processed (including skips and failures), so a caller can
     report progress without polling.
+
+    *max_seconds* (0 = no limit) is the "skip long videos" length limit: a new
+    clip longer than it, unless its path is in *force_paths* (the user's "add
+    anyway" set), is recorded in the sidecar's skipped_files list and not
+    indexed. As the authoritative walk, this stage is the one that maintains
+    that list: a clip it decides to index is cleared from skipped_files, so a
+    file that drops back under the limit (limit raised, or force-added) stops
+    being reported as skipped. The vectors stage and the other extra stages
+    honor the same limit but do not touch the list.
 
     A file that fails to probe (e.g. a truncated download, a renamed
     non-video file, or a 0-byte file with a video extension) is skipped
@@ -450,6 +484,19 @@ def run(root: str | Path, progress_cb=None) -> dict:
         resolved = str(path.resolve())
         if not sidecar.has_file(resolved):
             try:
+                # A cheap duration probe first, so an over-limit clip is
+                # recorded as skipped without paying for the phash frame
+                # extraction that the full probe_metadata() also does.
+                duration = _extract_duration(_ffprobe_json(path))
+                if _length_blocked(duration, resolved, max_seconds, force_paths):
+                    sidecar.record_skipped(
+                        resolved, _folder_for(path, root), duration
+                    )
+                    done += 1
+                    if progress_cb is not None:
+                        progress_cb(stage="metadata", done=done, total=total)
+                    continue
+                sidecar.unrecord_skipped(resolved)
                 meta = probe_metadata(path)
                 sidecar.upsert_file(
                     resolved,
@@ -475,7 +522,13 @@ def run(root: str | Path, progress_cb=None) -> dict:
     return {"done": done, "total": total, "failed": failed}
 
 
-def run_ocr(root: str | Path, progress_cb=None) -> dict:
+def run_ocr(
+    root: str | Path,
+    progress_cb=None,
+    *,
+    max_seconds: float = 0.0,
+    force_paths: set[str] | None = None,
+) -> dict:
     """Walk *root* and record on-screen text (with timestamps) for files not
     yet marked ocr_done in the sidecar.
 
@@ -512,6 +565,15 @@ def run_ocr(root: str | Path, progress_cb=None) -> dict:
         if not sidecar.is_ocr_done(resolved):
             try:
                 duration = _extract_duration(_ffprobe_json(path))
+                if _length_blocked(duration, resolved, max_seconds, force_paths):
+                    # Too long for the current limit (and not force-added):
+                    # leave it unmarked so raising the limit later still lets
+                    # this stage pick it up. The metadata stage owns the
+                    # user-visible skipped list.
+                    done += 1
+                    if progress_cb is not None:
+                        progress_cb(stage="ocr", done=done, total=total)
+                    continue
                 _ocr_file(path, duration)
                 if not sidecar.has_file(resolved):
                     # Bare row so mark_ocr_done (an UPDATE) has something to
@@ -630,7 +692,13 @@ def _transcribe_file(model, path: Path, resolved: str) -> None:
             wav_path.unlink(missing_ok=True)
 
 
-def run_speech(root: str | Path, progress_cb=None) -> dict:
+def run_speech(
+    root: str | Path,
+    progress_cb=None,
+    *,
+    max_seconds: float = 0.0,
+    force_paths: set[str] | None = None,
+) -> dict:
     """Walk *root* and record transcript segments (with timestamps) for
     files not yet marked speech_done in the sidecar.
 
@@ -670,6 +738,16 @@ def run_speech(root: str | Path, progress_cb=None) -> dict:
         resolved = str(path.resolve())
         if not sidecar.is_speech_done(resolved):
             try:
+                if max_seconds and _length_blocked(
+                    _extract_duration(_ffprobe_json(path)),
+                    resolved, max_seconds, force_paths,
+                ):
+                    # Over the length limit: skip without loading Whisper or
+                    # marking done, so a later limit change can revisit it.
+                    done += 1
+                    if progress_cb is not None:
+                        progress_cb(stage="speech", done=done, total=total)
+                    continue
                 if model is None:
                     model = Model(_whisper_model_name())
                 _transcribe_file(model, path, resolved)
@@ -801,7 +879,13 @@ def _faces_file(analyzer, path: Path, duration: float, resolved: str) -> None:
                 )
 
 
-def run_faces(root: str | Path, progress_cb=None) -> dict:
+def run_faces(
+    root: str | Path,
+    progress_cb=None,
+    *,
+    max_seconds: float = 0.0,
+    force_paths: set[str] | None = None,
+) -> dict:
     """Walk *root* and record face detections (with timestamps and boxes)
     for files not yet marked faces_done in the sidecar.
 
@@ -839,9 +923,17 @@ def run_faces(root: str | Path, progress_cb=None) -> dict:
         resolved = str(path.resolve())
         if not sidecar.is_faces_done(resolved):
             try:
+                duration = _extract_duration(_ffprobe_json(path))
+                if _length_blocked(duration, resolved, max_seconds, force_paths):
+                    # Over the length limit: skip without loading the face
+                    # analyzer or marking done, so a later limit change can
+                    # revisit it.
+                    done += 1
+                    if progress_cb is not None:
+                        progress_cb(stage="faces", done=done, total=total)
+                    continue
                 if analyzer is None:
                     analyzer = load_face_analyzer()
-                duration = _extract_duration(_ffprobe_json(path))
                 _faces_file(analyzer, path, duration, resolved)
                 if not sidecar.has_file(resolved):
                     # Bare row so mark_faces_done (an UPDATE) has something

@@ -452,7 +452,7 @@
   .enroll-acts { display: flex; gap: 10px; justify-content: flex-end; }
 
   /* Settings: footage-folder picker (reuses .enroll-overlay backdrop) */
-  .set-card { width: min(560px, calc(100vw - 40px)); }
+  .set-card { width: min(560px, calc(100vw - 40px)); max-height: calc(100vh - 80px); overflow-y: auto; }
   .set-current { font-family: var(--mono); font-size: 12px; color: var(--muted); word-break: break-all; }
   .set-current b { color: var(--text); font-weight: 500; }
   .set-crumb {
@@ -515,6 +515,35 @@
     font-family: var(--mono); font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase;
     color: var(--faint); margin-top: 4px;
   }
+
+  /* Skip-long-videos toggle row: a checkbox inline with a sentence that
+     embeds the minutes number, so it reads like plain English rather than
+     a form. The minutes input greys out (not just disabled-looking, but a
+     real disabled input) when the toggle is off. */
+  .set-skip-toggle { display: flex; align-items: center; gap: 8px; font-size: 13.5px; color: var(--text); cursor: pointer; line-height: 1.5; }
+  .set-skip-toggle input[type="checkbox"] { accent-color: var(--accent); flex: none; }
+  .skip-minutes-input {
+    width: 4rem; font-family: var(--sans); font-size: 13px; color: var(--text); background: var(--bg-3);
+    border: 1px solid var(--line-2); border-radius: 6px; padding: 4px 6px; text-align: center;
+    outline: none; transition: border-color 0.2s ease, opacity 0.2s ease;
+  }
+  .skip-minutes-input:focus { border-color: var(--accent); }
+  .skip-minutes-input:disabled { opacity: 0.45; cursor: default; }
+
+  /* "Not added yet" list: one row per skipped video, same visual grammar as
+     .set-folder-row so it reads as part of the same panel. */
+  .skip-row {
+    display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-radius: 8px;
+    font-size: 13.5px; color: var(--text); transition: background 0.12s ease;
+  }
+  .skip-row:hover { background: var(--accent-soft); }
+  .skip-row .skip-info { flex: 1; min-width: 0; }
+  .skip-row .skip-name {
+    font-family: var(--mono); font-size: 12.5px; color: var(--text); font-weight: 500;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .skip-row .skip-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .skip-add { flex: none; padding: 6px 12px; font-size: 12px; }
 
   /* Unavailable clips: the file/drive isn't reachable right now, so the card
      is dimmed, its thumb desaturated, and file-dependent actions are blocked
@@ -1247,6 +1276,16 @@
         <button class="btn" id="setCancel" type="button">Cancel</button>
         <button class="btn primary" id="setUse" type="button" disabled>Add this folder</button>
       </div>
+
+      <p class="set-section-label">Skip long videos</p>
+      <label class="set-skip-toggle" id="skipLongRow">
+        <input id="skipLongToggle" type="checkbox" />
+        <span>Don't add videos longer than <input id="skipLongMinutes" type="number" min="0.5" step="0.5" value="3" class="skip-minutes-input" /> minutes</span>
+      </label>
+      <p class="set-hint">Long clips like interviews or full recordings are skipped so your library stays fast and full of short, usable B-roll. Your video files are never changed. Turning this on and re-indexing will also remove any long clips already in your library.</p>
+
+      <p class="set-section-label">Not added yet (too long)</p>
+      <div class="set-folders" id="skippedList"></div>
     </div>
   </div>
 
@@ -1359,6 +1398,16 @@
     s = Math.round(s || 0);
     const m = Math.floor(s / 60), r = s % 60;
     return m + ":" + String(r).padStart(2, "0");
+  }
+
+  // Plain-English duration for the "skipped, too long" list, e.g.
+  // "2 min 30 sec", "5 min", "45 sec" — never bare seconds/minutes math.
+  function fmtDurHuman(s) {
+    s = Math.max(0, Math.round(s || 0));
+    const m = Math.floor(s / 60), r = s % 60;
+    if (m === 0) return r + " sec";
+    if (r === 0) return m + " min";
+    return m + " min " + r + " sec";
   }
 
   // HH:MM:SS.mmm, the standard timecode format copy-timecode places on the
@@ -3510,8 +3559,104 @@
     await loadFootageList();
     $("settingsOverlay").classList.add("open");
     await browseTo(null);
+    await loadIndexSettings();
+    await loadSkippedList();
   }
   function closeSettings() { $("settingsOverlay").classList.remove("open"); }
+
+  // --- Settings: skip long videos + the "too long, not added yet" list ---
+  // Loads the current skip-long setting from GET /api/index_settings and
+  // paints the toggle + minutes input. Falls back to whatever is already on
+  // screen (the HTML defaults) if the fetch fails, same pattern as
+  // loadFootageList's try/catch.
+  async function loadIndexSettings() {
+    try {
+      const r = await fetch("/api/index_settings");
+      const data = await r.json();
+      $("skipLongToggle").checked = !!data.skip_long;
+      if (data.max_minutes) $("skipLongMinutes").value = data.max_minutes;
+    } catch (e) { /* leave the defaults already in the markup */ }
+    syncSkipLongMinutesState();
+  }
+
+  // Grey out the minutes input whenever the toggle is off, so it visually
+  // reads as "not in effect" without a separate disabled-looking style.
+  function syncSkipLongMinutesState() {
+    $("skipLongMinutes").disabled = !$("skipLongToggle").checked;
+  }
+
+  // POST the current toggle + minutes to the server. Minutes is coerced to
+  // at least 0.5 (and the input corrected to match) so an empty or garbage
+  // value never reaches the backend. Fires on 'change' of either control.
+  async function saveIndexSettings() {
+    let minutes = parseFloat($("skipLongMinutes").value);
+    if (!minutes || minutes < 0.5) minutes = 0.5;
+    $("skipLongMinutes").value = minutes;
+    const skipLong = $("skipLongToggle").checked;
+    try {
+      const r = await fetch("/api/index_settings", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ skip_long: skipLong, max_minutes: minutes }),
+      });
+      const res = await r.json().catch(() => ({}));
+      if (!r.ok || !res.ok) throw new Error(res.detail || "Could not save that setting");
+      toast("Saved. Re-index to apply.");
+    } catch (e) { toast(e.message || "Could not save that setting"); }
+  }
+
+  // (Re)load the list of videos skipped for being too long from
+  // GET /api/skipped and paint it into #skippedList.
+  async function loadSkippedList() {
+    let skipped = [];
+    try {
+      const r = await fetch("/api/skipped");
+      const data = await r.json();
+      skipped = Array.isArray(data.skipped) ? data.skipped : [];
+    } catch (e) { /* renders the empty state below */ }
+    renderSkippedList(skipped);
+  }
+
+  // Build one row per skipped video: name, folder + human duration, and an
+  // "Add anyway" button that indexes just that file. Empty state matches the
+  // other Settings hints (.set-hint) rather than the bordered-list empty copy.
+  function renderSkippedList(list) {
+    const host = $("skippedList");
+    host.innerHTML = "";
+    if (!list.length) {
+      host.innerHTML = '<p class="set-hint">Nothing skipped. Any videos longer than your limit will show up here so you can add them one by one whenever you want.</p>';
+      return;
+    }
+    list.forEach((item) => {
+      const row = document.createElement("div");
+      row.className = "skip-row";
+      row.innerHTML =
+        '<span class="skip-info">' +
+          '<span class="skip-name" title="' + escapeHtml(item.name || "") + '">' + escapeHtml(item.name || "") + '</span>' +
+          '<span class="skip-meta">' + escapeHtml(item.folder || "") + ' &middot; ' + fmtDurHuman(item.duration) + '</span>' +
+        '</span>' +
+        '<button class="btn skip-add" type="button">Add anyway</button>';
+      row.querySelector(".skip-add").onclick = () => addSkippedAnyway(item.path);
+      host.appendChild(row);
+    });
+  }
+
+  // "Add anyway": index just this one file. On success it kicks off a
+  // re-index server-side, so start the progress-bar poll and refresh the
+  // list (the file should no longer come back from /api/skipped once it's
+  // been indexed, or at least is being processed).
+  async function addSkippedAnyway(path) {
+    try {
+      const r = await fetch("/api/index_one", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path }),
+      });
+      const res = await r.json().catch(() => ({}));
+      if (!res.ok) { toast(res.message || "Couldn't add that video right now"); return; }
+      toast("Adding it now — re-indexing…");
+      startReindexPoll();
+      await loadSkippedList();
+    } catch (e) { toast(e.message || "Couldn't add that video right now"); }
+  }
 
   // (Re)load the set of tracked folders from GET /api/footage and paint the
   // list at the top of the Settings card. `roots` is the source of truth; the
@@ -3656,6 +3801,11 @@
       }
     } catch (e) { toast(e.message || "Could not add folder"); }
   };
+
+  // Skip-long-videos toggle + minutes both save on 'change', not every
+  // keystroke, so a save fires once the user is done editing.
+  $("skipLongToggle").addEventListener("change", () => { syncSkipLongMinutesState(); saveIndexSettings(); });
+  $("skipLongMinutes").addEventListener("change", saveIndexSettings);
 
   $("selectModeBtn").onclick = toggleSelectMode;
   $("etFolder").onclick = () => triggerExport();
