@@ -163,6 +163,29 @@ CREATE TABLE IF NOT EXISTS person_photos (
 )
 """
 
+# Videos discovered during indexing but skipped because they exceed the
+# user's configured length limit. Kept separate from files (which is only
+# ever populated for clips that were actually indexed) so the UI can tell
+# the user what was left out and offer to index it anyway.
+_SCHEMA_SKIPPED_FILES = """
+CREATE TABLE IF NOT EXISTS skipped_files (
+    path TEXT PRIMARY KEY,
+    folder TEXT,
+    duration REAL,
+    updated_at TEXT
+)
+"""
+
+# Paths the user explicitly opted to index despite exceeding the length
+# limit ("index anyway"). Checked by the indexer alongside the length limit
+# so a force-indexed file is no longer skipped on future runs.
+_SCHEMA_FORCE_INDEX = """
+CREATE TABLE IF NOT EXISTS force_index (
+    path TEXT PRIMARY KEY,
+    added_at TEXT
+)
+"""
+
 
 _PER_PASS_TRACKING_COLUMNS = ("ocr_done", "speech_done", "faces_done")
 
@@ -236,6 +259,8 @@ def init_db() -> None:
         con.execute(_SCHEMA_PERSONS)
         _migrate_persons_folder_column(con)
         con.execute(_SCHEMA_PERSON_PHOTOS)
+        con.execute(_SCHEMA_SKIPPED_FILES)
+        con.execute(_SCHEMA_FORCE_INDEX)
         con.commit()
     finally:
         con.close()
@@ -947,6 +972,188 @@ def remove_folder(root: str) -> list[str]:
     finally:
         con.close()
     return removed
+
+
+def remove_file(path: str) -> None:
+    """Delete *path*'s indexed clip from all footage-derived tables.
+
+    Mirrors remove_folder but for a single exact path rather than everything
+    under a root, so removing one clip leaves every other clip (in the same
+    or a different folder), the person library, and collection names intact.
+    Deliberately leaves skipped_files and force_index untouched: those track
+    a path's length-limit status independent of whether it is (or ever was)
+    indexed.
+    """
+    con = connect()
+    try:
+        con.execute("DELETE FROM files WHERE path = ?", (path,))
+        for table, column in (
+            ("segments", "file"),
+            ("faces", "file"),
+            ("favorites", "file"),
+            ("collection_members", "file"),
+        ):
+            try:
+                con.execute(f"DELETE FROM {table} WHERE {column} = ?", (path,))
+            except sqlite3.OperationalError:
+                # A table an older DB has not migrated to yet; nothing to clear.
+                pass
+        con.commit()
+    finally:
+        con.close()
+
+
+# --- Skipped files and force-index (length-limit handling) ------------------
+#
+# skipped_files tracks videos the indexer discovered but did not index
+# because they exceed the user's configured length limit, so the UI can show
+# what was left out. force_index tracks paths the user explicitly chose to
+# "index anyway" despite that limit, so a re-run indexes them instead of
+# skipping them again. The two tables are independent of files/segments/etc:
+# neither remove_folder nor remove_file touches them, since a path's
+# length-limit status is a property of the path, not of whatever clip data
+# happens to be indexed for it right now.
+
+
+def record_skipped(path: str, folder: str | None, duration: float) -> None:
+    """Record that *path* was discovered but skipped for exceeding the
+    length limit. Upserts: re-recording an already-skipped path refreshes
+    its folder, duration, and updated_at rather than creating a duplicate
+    row, since skipped_files has path as its PRIMARY KEY.
+    """
+    con = connect()
+    try:
+        con.execute(
+            "INSERT INTO skipped_files (path, folder, duration, updated_at) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(path) DO UPDATE SET "
+            "folder = excluded.folder, duration = excluded.duration, "
+            "updated_at = excluded.updated_at",
+            (path, folder, duration, _now_iso()),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def unrecord_skipped(path: str) -> None:
+    """Remove *path* from skipped_files. A no-op if it was never recorded
+    (e.g. it has since been indexed or force-indexed)."""
+    con = connect()
+    try:
+        con.execute("DELETE FROM skipped_files WHERE path = ?", (path,))
+        con.commit()
+    finally:
+        con.close()
+
+
+def is_skipped(path: str) -> bool:
+    """Return whether *path* is currently recorded as skipped."""
+    con = connect()
+    try:
+        row = con.execute("SELECT 1 FROM skipped_files WHERE path = ?", (path,)).fetchone()
+        return row is not None
+    finally:
+        con.close()
+
+
+def list_skipped() -> list[dict]:
+    """Return every skipped file as {path, folder, duration}, ordered by
+    path. duration is coerced to float (0.0 when NULL) so callers never have
+    to guard against None arithmetic."""
+    con = connect()
+    try:
+        rows = con.execute(
+            "SELECT path, folder, duration FROM skipped_files ORDER BY path"
+        ).fetchall()
+        return [
+            {
+                "path": row["path"],
+                "folder": row["folder"],
+                "duration": float(row["duration"]) if row["duration"] is not None else 0.0,
+            }
+            for row in rows
+        ]
+    finally:
+        con.close()
+
+
+def files_over_duration(max_seconds: float) -> list[dict]:
+    """Return already-indexed files longer than *max_seconds* as
+    {path, folder, duration}, ordered by path.
+
+    Used by the re-index retroactive cleanup: when the length limit is turned
+    on (or lowered), clips already in the library that now exceed it must be
+    dropped from search. Only rows with a recorded duration greater than the
+    limit are returned; a NULL/0 duration (never probed) is never swept, the
+    same "only skip clips we can prove are over the limit" rule the indexer's
+    _length_blocked uses.
+    """
+    con = connect()
+    try:
+        rows = con.execute(
+            "SELECT path, folder, duration FROM files "
+            "WHERE duration IS NOT NULL AND duration > ? ORDER BY path",
+            (max_seconds,),
+        ).fetchall()
+        return [
+            {
+                "path": row["path"],
+                "folder": row["folder"],
+                "duration": float(row["duration"]),
+            }
+            for row in rows
+        ]
+    finally:
+        con.close()
+
+
+def add_force_index(path: str) -> None:
+    """Record that the user chose to index *path* anyway, despite exceeding
+    the length limit. Upserts: re-adding an already-force-indexed path
+    refreshes added_at rather than creating a duplicate row, since
+    force_index has path as its PRIMARY KEY.
+    """
+    con = connect()
+    try:
+        con.execute(
+            "INSERT INTO force_index (path, added_at) VALUES (?, ?) "
+            "ON CONFLICT(path) DO UPDATE SET added_at = excluded.added_at",
+            (path, _now_iso()),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def remove_force_index(path: str) -> None:
+    """Remove *path* from force_index. A no-op if it was never added."""
+    con = connect()
+    try:
+        con.execute("DELETE FROM force_index WHERE path = ?", (path,))
+        con.commit()
+    finally:
+        con.close()
+
+
+def is_force_index(path: str) -> bool:
+    """Return whether *path* is currently marked to be indexed anyway."""
+    con = connect()
+    try:
+        row = con.execute("SELECT 1 FROM force_index WHERE path = ?", (path,)).fetchone()
+        return row is not None
+    finally:
+        con.close()
+
+
+def list_force_index() -> list[str]:
+    """Return every force-indexed path, ordered by path."""
+    con = connect()
+    try:
+        rows = con.execute("SELECT path FROM force_index ORDER BY path").fetchall()
+        return [row["path"] for row in rows]
+    finally:
+        con.close()
 
 
 def reroot_folders(root: str) -> int:

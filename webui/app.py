@@ -99,6 +99,60 @@ FOOTAGE_ROOTS = _load_footage_roots()
 # Back-compat alias: a few call sites (and tests) still name a single root; it
 # always mirrors the first tracked folder and is kept in sync on every change.
 FOOTAGE_ROOT = FOOTAGE_ROOTS[0]
+
+# --- Indexing length limit ("skip long videos") --------------------------
+# The user can tell Brolly not to index anything longer than N minutes (long
+# interviews, full recordings, ...) so the library stays full of short, usable
+# B-roll. Persisted as JSON next to the sidecar DB, the same place the folder
+# list lives, so the choice survives a restart. Defaults to ON at 3 minutes.
+# A clip the user later chooses to "add anyway" is force-indexed regardless of
+# this limit (tracked in the sidecar's force_index table).
+INDEX_SETTINGS_FILE = ROOTS_FILE.parent / "index_settings.json"
+_DEFAULT_INDEX_SETTINGS = {"skip_long": True, "max_minutes": 3.0}
+
+
+def _load_index_settings() -> dict:
+    """Read the skip-long-videos settings, tolerant of a missing/corrupt file.
+
+    Any parse failure or out-of-range value falls back to the default (ON,
+    3 minutes) rather than wedging startup, matching _load_footage_roots.
+    """
+    settings = dict(_DEFAULT_INDEX_SETTINGS)
+    try:
+        raw = json.loads(INDEX_SETTINGS_FILE.read_text())
+        if isinstance(raw, dict):
+            if isinstance(raw.get("skip_long"), bool):
+                settings["skip_long"] = raw["skip_long"]
+            mm = raw.get("max_minutes")
+            if isinstance(mm, (int, float)) and not isinstance(mm, bool) and mm > 0:
+                settings["max_minutes"] = float(mm)
+    except (OSError, ValueError, TypeError):
+        pass
+    return settings
+
+
+def _save_index_settings(settings: dict) -> bool:
+    try:
+        INDEX_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        INDEX_SETTINGS_FILE.write_text(json.dumps(settings, indent=2))
+        return True
+    except OSError:
+        return False
+
+
+INDEX_SETTINGS = _load_index_settings()
+
+
+def _max_index_seconds() -> float:
+    """The active length limit in seconds, or 0.0 when the feature is off.
+
+    0.0 is the "no limit" sentinel every indexer stage (and the sentrysearch
+    CLI's --max-duration) already understands, so callers can pass it straight
+    through without a separate on/off flag.
+    """
+    if not INDEX_SETTINGS.get("skip_long"):
+        return 0.0
+    return float(INDEX_SETTINGS.get("max_minutes", 0) or 0) * 60.0
 CACHE_DIR = Path(
     os.environ.get("BROLL_CACHE", str(Path.home() / ".sentrysearch" / "webui_cache"))
 )
@@ -880,6 +934,95 @@ def remove_footage(body: FootageBody) -> dict:
         "removed_clips": len(removed_paths),
         "roots": _roots_payload(),
     }
+
+
+# --- Skip-long-videos: settings, skipped list, add-anyway ----------------
+
+
+class IndexSettingsBody(BaseModel):
+    skip_long: bool
+    max_minutes: float
+
+
+@app.get("/api/index_settings")
+def get_index_settings() -> dict:
+    """Current skip-long-videos settings: {skip_long, max_minutes}."""
+    return dict(INDEX_SETTINGS)
+
+
+@app.post("/api/index_settings")
+def set_index_settings(body: IndexSettingsBody) -> dict:
+    """Save the skip-long-videos settings. Takes effect on the next re-index.
+
+    max_minutes is clamped to a sane floor (0.5 min) so a stray 0 or negative
+    value can never mean "skip everything"; there is no hard ceiling since a
+    very large value simply behaves like the feature being off.
+    """
+    global INDEX_SETTINGS
+    minutes = body.max_minutes
+    if not isinstance(minutes, (int, float)) or minutes < 0.5:
+        minutes = 0.5
+    INDEX_SETTINGS = {"skip_long": bool(body.skip_long), "max_minutes": float(minutes)}
+    persisted = _save_index_settings(INDEX_SETTINGS)
+    return {**INDEX_SETTINGS, "persisted": persisted}
+
+
+@app.get("/api/skipped")
+def get_skipped() -> dict:
+    """Videos discovered but not indexed because they exceed the length limit.
+
+    Each entry carries the file's basename (for display), its folder, and its
+    duration in seconds, so the UI can show a human length and offer an
+    "add anyway" button per clip.
+    """
+    skipped = [
+        {
+            "path": row["path"],
+            "name": Path(row["path"]).name,
+            "folder": row.get("folder"),
+            "duration": row.get("duration", 0.0),
+        }
+        for row in sidecar.list_skipped()
+    ]
+    return {"skipped": skipped}
+
+
+class IndexOneBody(BaseModel):
+    path: str
+
+
+@app.post("/api/index_one")
+def index_one(body: IndexOneBody) -> dict:
+    """Force-add one over-length clip the user picked from the skipped list.
+
+    Marks the path as force-indexed (so every stage, and a targeted vectors
+    pass, will process it despite the length limit), drops it from the skipped
+    list, then kicks off a re-index to actually pull it in. Refuses if a
+    re-index is already running.
+    """
+    raw = (body.path or "").strip()
+    if not raw or "\x00" in raw:
+        raise HTTPException(status_code=400, detail="No clip chosen")
+    target = Path(raw).expanduser()
+    try:
+        target = target.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise HTTPException(status_code=404, detail="That clip is not there (is the drive connected?)")
+    if not _under_any_footage_root(target):
+        raise HTTPException(status_code=403, detail="That clip is outside your footage folders")
+
+    resolved = str(target)
+    sidecar.add_force_index(resolved)
+    sidecar.unrecord_skipped(resolved)
+
+    with state.reindex_start_lock:
+        if state.reindex_status["running"]:
+            # The clip is queued (force-indexed); it will be pulled in by the
+            # run already in progress or the next one, so this is not an error.
+            return {"ok": False, "message": "Indexing is already running; this clip will be added on the next run."}
+        state.reindex_status["running"] = True
+    threading.Thread(target=_run_reindex, daemon=True).start()
+    return {"ok": True}
 
 
 def _grouped_search(
@@ -2530,13 +2673,17 @@ def status() -> dict:
     }
 
 
-def _run_metadata_stage() -> None:
+def _run_metadata_stage(max_seconds: float = 0.0, force_paths: set[str] | None = None) -> None:
     """Run the incremental metadata/phash pass and report it in reindex_status.
 
     A separate stage from the vector index above: it shells out to ffprobe
     and ffmpeg only and never loads the Qwen model, so it is safe to run
     right after the vector index without stacking a second model on the
     resident one.
+
+    *max_seconds*/*force_paths* carry the skip-long-videos limit: this stage
+    is the authoritative walk that records over-limit clips into the skipped
+    list (and clears them when they drop back under the limit).
     """
     state.reindex_status.update(stage="metadata", done=0, total=0, message="metadata")
 
@@ -2544,10 +2691,13 @@ def _run_metadata_stage() -> None:
         state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
 
     for root in _connected_roots():
-        indexer_extra.run(root, progress_cb=_on_progress)
+        indexer_extra.run(
+            root, progress_cb=_on_progress,
+            max_seconds=max_seconds, force_paths=force_paths,
+        )
 
 
-def _run_ocr_stage() -> None:
+def _run_ocr_stage(max_seconds: float = 0.0, force_paths: set[str] | None = None) -> None:
     """Run the incremental OCR pass and report it in reindex_status.
 
     Runs after the metadata stage: on-screen text search wants a clip's
@@ -2561,10 +2711,13 @@ def _run_ocr_stage() -> None:
         state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
 
     for root in _connected_roots():
-        indexer_extra.run_ocr(root, progress_cb=_on_progress)
+        indexer_extra.run_ocr(
+            root, progress_cb=_on_progress,
+            max_seconds=max_seconds, force_paths=force_paths,
+        )
 
 
-def _run_speech_stage() -> None:
+def _run_speech_stage(max_seconds: float = 0.0, force_paths: set[str] | None = None) -> None:
     """Run the incremental transcript pass and report it in reindex_status.
 
     Runs after the OCR stage: spoken-word search wants a clip's
@@ -2579,10 +2732,13 @@ def _run_speech_stage() -> None:
         state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
 
     for root in _connected_roots():
-        indexer_extra.run_speech(root, progress_cb=_on_progress)
+        indexer_extra.run_speech(
+            root, progress_cb=_on_progress,
+            max_seconds=max_seconds, force_paths=force_paths,
+        )
 
 
-def _run_faces_stage() -> None:
+def _run_faces_stage(max_seconds: float = 0.0, force_paths: set[str] | None = None) -> None:
     """Run the incremental faces pass and report it in reindex_status.
 
     Runs after the speech stage (final stage in the reindex sequence):
@@ -2597,7 +2753,10 @@ def _run_faces_stage() -> None:
         state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
 
     for root in _connected_roots():
-        indexer_extra.run_faces(root, progress_cb=_on_progress)
+        indexer_extra.run_faces(
+            root, progress_cb=_on_progress,
+            max_seconds=max_seconds, force_paths=force_paths,
+        )
 
 
 def _run_reindex() -> None:
@@ -2615,6 +2774,41 @@ def _run_reindex() -> None:
             except Exception:  # noqa: BLE001 - freeing the model must not block indexing
                 pass
         try:
+            # Ensure the sidecar schema exists before this function reads the
+            # skipped/force-index tables (the per-stage passes call init_db too,
+            # but the length-limit bookkeeping below runs before any of them).
+            sidecar.init_db()
+            # The "skip long videos" limit (0 = off) and the user's "add
+            # anyway" set, read once for the whole run. Every stage below honors
+            # them: the vectors pass via --max-duration, the extra passes via
+            # their own gate, and a force-added clip is indexed regardless.
+            max_seconds = _max_index_seconds()
+            force_paths = set(sidecar.list_force_index())
+
+            # Retroactive cleanup: if the limit is on, drop clips already in the
+            # library that now exceed it (limit just turned on, or lowered), so
+            # the limit is honored everywhere and not just for new clips. A clip
+            # the user force-added is exempt. The video files on disk are never
+            # touched — only the search index and the sidecar rows.
+            if max_seconds:
+                state.reindex_status.update(
+                    stage="vectors", done=0, total=0, message="tidying long clips"
+                )
+                for row in sidecar.files_over_duration(max_seconds):
+                    path = row["path"]
+                    if path in force_paths:
+                        continue
+                    if state.store is not None:
+                        try:
+                            state.store.remove_file(path)
+                        except Exception:  # noqa: BLE001 - a stale id must not wedge the run
+                            pass
+                    try:
+                        sidecar.remove_file(path)
+                        sidecar.record_skipped(path, row["folder"], row["duration"])
+                    except Exception:  # noqa: BLE001
+                        pass
+
             # Index every tracked folder in turn. Disconnected folders (drive
             # unplugged) are skipped rather than indexed: the CLI's directory
             # argument requires the folder to exist, so pointing it at a missing
@@ -2635,6 +2829,10 @@ def _run_reindex() -> None:
                     "sentrysearch", "index", str(root),
                     "--model", MODEL, "--retry-failed",
                 ]
+                # --max-duration skips long clips (interviews, full recordings)
+                # in the expensive scene-embedding pass. 0/off omits the flag.
+                if max_seconds:
+                    cmd += ["--max-duration", str(max_seconds)]
                 proc = subprocess.Popen(
                     cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
                 )
@@ -2650,6 +2848,26 @@ def _run_reindex() -> None:
                 proc.wait()
                 if proc.returncode == 0:
                     ok_count += 1
+
+            # Force-add pass: clips the user chose to index despite the length
+            # limit are embedded one by one WITHOUT --max-duration, so the bulk
+            # pass above skipped them but this pulls them in. Only files that
+            # exist under a connected folder are attempted; the call is
+            # incremental, so an already-indexed forced clip is a cheap no-op.
+            if n > 0 and force_paths:
+                state.reindex_status.update(
+                    stage="vectors", done=0, total=0, message="adding chosen clips"
+                )
+                for fp in sorted(force_paths):
+                    fpath = Path(fp)
+                    if not fpath.is_file() or not _under_any_footage_root(fpath):
+                        continue
+                    proc = subprocess.Popen(
+                        ["sentrysearch", "index", fp, "--model", MODEL, "--retry-failed"],
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                    )
+                    proc.wait()
+
             if n == 0:
                 # Nothing to do: every tracked folder is on an unplugged drive.
                 # Surface it as a stop so the user knows to reconnect a drive,
