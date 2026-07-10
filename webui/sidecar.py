@@ -1003,6 +1003,17 @@ def remove_file(path: str) -> None:
         con.close()
 
 
+def list_paths() -> list[str]:
+    """Every indexed clip's path (the files table's path column), so a caller
+    can check which ones still exist on disk and prune the ones that don't."""
+    con = connect()
+    try:
+        rows = con.execute("SELECT path FROM files").fetchall()
+    finally:
+        con.close()
+    return [row["path"] for row in rows]
+
+
 # --- Skipped files and force-index (length-limit handling) ------------------
 #
 # skipped_files tracks videos the indexer discovered but did not index

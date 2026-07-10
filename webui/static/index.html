@@ -2168,14 +2168,23 @@
       // Treat a missing field as available so pre-`available` result shapes
       // (or endpoints that don't set it) keep working unchanged.
       const unavailable = res.available === false;
+      // Distinguish the two "unavailable" reasons: an offline drive comes back
+      // when it's reconnected; a moved/deleted file never resolves at this path
+      // and is cleared on the next index. Default to "offline" for older result
+      // shapes that don't carry `missing`.
+      const movedAway = unavailable && res.missing === "moved";
+      const badgeText = movedAway ? "file moved" : "drive not connected";
+      const thumbTitle = !unavailable
+        ? "Drag into CapCut or Finder; a small chip finishes the drop"
+        : movedAway
+          ? "File moved or deleted. Re-index to clear this card."
+          : "Drive not connected. Reconnect it to play or export";
       const card = document.createElement("div");
       card.className = "card" + (selectMode ? " selectable" : "") +
         (isSelected ? " selected" : "") + (unavailable ? " unavailable" : "");
       card.style.animationDelay = (i * 45) + "ms";
       card.innerHTML =
-        '<div class="thumb" title="' + (unavailable
-          ? "Drive not connected. Reconnect it to play or export"
-          : "Drag into CapCut or Finder; a small chip finishes the drop") + '">' +
+        '<div class="thumb" title="' + thumbTitle + '">' +
           '<img loading="lazy" alt="' + res.filename + '" src="' + res.thumb + '" />' +
           '<div class="select-check" data-act="select">' +
             '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>' +
@@ -2183,7 +2192,7 @@
           // Score sits top-left; the offline badge takes that spot instead
           // when the clip is unavailable, so the two never overlap.
           (unavailable
-            ? '<div class="offline-badge">drive not connected</div>'
+            ? '<div class="offline-badge">' + badgeText + '</div>'
             : '<div class="score ' + scoreClass + '">' + res.score.toFixed(2) + '</div>') +
           (takeCount > 1
             ? '<div class="takes-badge" data-act="toggle-takes">' + takeCount + ' takes</div>'
