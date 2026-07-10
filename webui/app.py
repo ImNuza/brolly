@@ -236,6 +236,28 @@ def _under_any_footage_root(p: Path) -> bool:
     return any(_is_within(p, r) for r in FOOTAGE_ROOTS)
 
 
+def _clip_availability(file: str) -> tuple[bool, str | None]:
+    """Whether *file* can be played/exported right now, and if not, why.
+
+    Returns ``(available, reason)``. ``reason`` is None when available,
+    ``"offline"`` when the file is gone because its footage drive is
+    unplugged (it comes back when the drive is reconnected), or ``"moved"``
+    when the drive IS connected but nothing is at that path anymore -- the
+    file was moved, renamed, or deleted after indexing, so it is a stale index
+    entry that will never resolve here. The UI shows the two differently, and
+    only "moved" clips get pruned on the next index.
+    """
+    if os.path.exists(file):
+        return True, None
+    p = Path(file)
+    for r in FOOTAGE_ROOTS:
+        if _is_within(p, r):
+            # Root mounted but file gone -> moved; root unplugged -> offline.
+            return (False, "moved") if r.is_dir() else (False, "offline")
+    # Under no tracked folder: nothing will bring it back at this path.
+    return False, "moved"
+
+
 def _connected_roots() -> list[Path]:
     """The tracked folders whose drive is reachable right now.
 
@@ -244,6 +266,40 @@ def _connected_roots() -> list[Path]:
     was indexed before, ready to reappear when the drive is back.
     """
     return [r for r in FOOTAGE_ROOTS if r.is_dir()]
+
+
+def _prune_missing_files() -> int:
+    """Drop indexed clips whose file has vanished while its footage folder is
+    still connected -- it was moved, renamed, or deleted after indexing, so the
+    old path is a stale "ghost" entry that shows a dead, ungreyable card.
+    Returns the number pruned.
+
+    Only clips under a *connected* root are considered, so a clip on an
+    unplugged drive is never touched -- it comes back when the drive is. The
+    video files on disk are never touched either; only the search index and the
+    sidecar rows for paths that no longer exist are removed.
+    """
+    connected = _connected_roots()
+    if not connected:
+        return 0
+    pruned = 0
+    for path in sidecar.list_paths():
+        p = Path(path)
+        if not any(_is_within(p, r) for r in connected):
+            continue  # under a disconnected root (or none) -- leave it be
+        if os.path.exists(path):
+            continue
+        if state.store is not None:
+            try:
+                state.store.remove_file(path)
+            except Exception:  # noqa: BLE001 - a stale id must not wedge the sweep
+                pass
+        try:
+            sidecar.remove_file(path)
+        except Exception:  # noqa: BLE001
+            pass
+        pruned += 1
+    return pruned
 
 
 def _add_footage_root(candidate: Path) -> tuple[str, bool]:
@@ -398,6 +454,15 @@ async def lifespan(app: FastAPI):
     sidecar.init_db()
     state.embedder = LocalEmbedder(MODEL)
     state.store = SentryStore(backend="local", model=MODEL)
+    # Clear out "ghost" clips whose file was moved/renamed/deleted while their
+    # drive stayed connected, so a restart tidies stale cards without waiting
+    # for a full re-index. Clips on an unplugged drive are left alone.
+    try:
+        gone = _prune_missing_files()
+        if gone:
+            print(f"[webui] pruned {gone} moved/deleted clip(s) from the index")
+    except Exception as exc:  # noqa: BLE001 - never block startup on cleanup
+        print(f"[webui] prune-missing skipped: {exc}")
     # Warm the model so the first user search is instant, not a cold start.
     try:
         state.embedder.embed_query("warmup")
@@ -602,6 +667,13 @@ def _build_result(file: str, ranges: list[dict]) -> dict:
     start = best["start"]
     end = best["end"]
     mid = start + max(0.0, end - start) / 2
+    # `available` is False when the clip's file is not reachable right now; when
+    # so, `missing` says why -- "offline" (its drive is unplugged; comes back on
+    # reconnect) vs "moved" (drive connected but the file was moved/deleted).
+    # The UI greys the card either way but labels the two differently, and only
+    # a "moved" clip is a stale entry pruned on the next index. A handful of
+    # os.path.exists calls per result page is cheap.
+    available, missing = _clip_availability(file)
     return {
         "file": file,
         "filename": os.path.basename(file),
@@ -612,10 +684,8 @@ def _build_result(file: str, ranges: list[dict]) -> dict:
         "thumb": f"/api/thumb?file={quote(file)}&t={mid:.2f}",
         "preview": f"/api/preview?file={quote(file)}",
         "ranges": ranges,
-        # False when the clip's file is not reachable right now (its drive is
-        # unplugged), so the UI can grey the card and block play/export until
-        # the drive is back. os.path.exists over a handful of results is cheap.
-        "available": os.path.exists(file),
+        "available": available,
+        "missing": missing,
     }
 
 
@@ -669,8 +739,10 @@ def _take_dict(result: dict) -> dict:
         "preview": result["preview"],
         # Each take is a distinct file whose drive may be connected or not,
         # independent of the representative clip, so it carries its own flag for
-        # the UI to gate play/drag the same way it does for a primary result.
+        # the UI to gate play/drag the same way it does for a primary result,
+        # plus the same offline/moved reason.
         "available": result.get("available", True),
+        "missing": result.get("missing"),
     }
 
 
@@ -2784,6 +2856,18 @@ def _run_reindex() -> None:
             # their own gate, and a force-added clip is indexed regardless.
             max_seconds = _max_index_seconds()
             force_paths = set(sidecar.list_force_index())
+
+            # Prune ghosts first: clips whose file was moved/renamed/deleted
+            # while their drive stayed connected. They can never resolve at the
+            # old path, so drop them before re-indexing pulls the file in at its
+            # new location. Offline-drive clips are untouched.
+            state.reindex_status.update(
+                stage="vectors", done=0, total=0, message="clearing moved clips"
+            )
+            try:
+                _prune_missing_files()
+            except Exception:  # noqa: BLE001 - cleanup must not wedge the run
+                pass
 
             # Retroactive cleanup: if the limit is on, drop clips already in the
             # library that now exceed it (limit just turned on, or lowered), so

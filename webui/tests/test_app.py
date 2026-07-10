@@ -639,6 +639,89 @@ class TestApiSearchAvailability:
         assert result["file"] == str(missing)
         assert result["available"] is False
 
+    def test_missing_reason_moved_when_root_connected(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        """A missing file whose footage folder is still connected is flagged
+        `missing == "moved"`: the drive is fine, the file just isn't there
+        anymore, so the UI says "file moved" not "drive not connected"."""
+        sidecar = isolated_data_dir
+        gone = footage_root / "gone.mp4"  # under a connected root, never created
+        sidecar.upsert_file(str(gone), folder=".", duration=3.0)
+        _install_fakes(app_module, monkeypatch, [_hit(str(gone), 0.0, 3.0, 0.9)])
+
+        result = client.get("/api/search", params={"q": "q"}).json()["results"][0]
+
+        assert result["available"] is False
+        assert result["missing"] == "moved"
+
+    def test_missing_reason_offline_when_root_disconnected(
+        self, app_module, isolated_data_dir, tmp_path, client, monkeypatch
+    ):
+        """A missing file under a footage folder whose drive is unplugged is
+        flagged `missing == "offline"`, so the UI keeps saying "drive not
+        connected" and the clip is never pruned."""
+        sidecar = isolated_data_dir
+        offline_root = tmp_path / "unplugged_drive"  # never created on disk
+        monkeypatch.setattr(app_module, "FOOTAGE_ROOTS", [offline_root])
+        clip = offline_root / "clip.mp4"
+        sidecar.upsert_file(str(clip), folder=".", duration=3.0)
+        _install_fakes(app_module, monkeypatch, [_hit(str(clip), 0.0, 3.0, 0.9)])
+
+        result = client.get("/api/search", params={"q": "q"}).json()["results"][0]
+
+        assert result["available"] is False
+        assert result["missing"] == "offline"
+
+
+class TestPruneMissingFiles:
+    def test_prunes_moved_clip_under_connected_root(
+        self, app_module, isolated_data_dir, footage_root, monkeypatch
+    ):
+        """A clip whose file is gone while its folder is connected is dropped
+        from both the vector store and the sidecar; a clip that still exists is
+        left alone."""
+        from webui.tests.test_app import FakeStore  # local FakeStore
+
+        sidecar = isolated_data_dir
+        real = footage_root / "here.mp4"
+        real.write_bytes(b"bytes")
+        ghost = footage_root / "moved_away.mp4"  # never created
+        sidecar.upsert_file(str(real), folder=".", duration=3.0)
+        sidecar.upsert_file(str(ghost), folder=".", duration=3.0)
+        store = FakeStore([])
+        monkeypatch.setattr(app_module.state, "store", store)
+
+        pruned = app_module._prune_missing_files()
+
+        assert pruned == 1
+        assert store.removed_files == [str(ghost)]
+        remaining = set(sidecar.list_paths())
+        assert str(real) in remaining
+        assert str(ghost) not in remaining
+
+    def test_keeps_clips_on_a_disconnected_drive(
+        self, app_module, isolated_data_dir, tmp_path, monkeypatch
+    ):
+        """When the only footage folder's drive is unplugged, nothing is
+        pruned even though every file is unreachable: an offline clip must come
+        back when the drive returns."""
+        from webui.tests.test_app import FakeStore
+
+        sidecar = isolated_data_dir
+        offline_root = tmp_path / "unplugged"  # never created
+        monkeypatch.setattr(app_module, "FOOTAGE_ROOTS", [offline_root])
+        clip = offline_root / "clip.mp4"
+        sidecar.upsert_file(str(clip), folder=".", duration=3.0)
+        store = FakeStore([])
+        monkeypatch.setattr(app_module.state, "store", store)
+
+        pruned = app_module._prune_missing_files()
+
+        assert pruned == 0
+        assert store.removed_files == []
+        assert str(clip) in set(sidecar.list_paths())
+
 
 # ---------------------------------------------------------------------------
 # /api/search: default (unfiltered, unscoped) behavior must not change
@@ -672,7 +755,7 @@ class TestApiSearchDefaultBehaviorUnchanged:
         result = data["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
-            "ranges", "available",
+            "ranges", "available", "missing",
         }
         assert result["file"] == "/videos/a.mp4"
         assert result["filename"] == "a.mp4"
@@ -1570,7 +1653,7 @@ class TestApiSearchImage:
         result = data["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
-            "ranges", "available",
+            "ranges", "available", "missing",
         }
         assert result["file"] == "/videos/a.mp4"
         assert result["score"] == 0.77
@@ -1791,7 +1874,7 @@ class TestApiSimilar:
         result = resp.json()["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
-            "ranges", "available",
+            "ranges", "available", "missing",
         }
 
     def test_query_field_notes_it_is_a_similarity_search(
@@ -1925,7 +2008,7 @@ class TestApiHighlights:
         result = data["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
-            "ranges", "available",
+            "ranges", "available", "missing",
         }
         assert result["file"] == "/videos/a.mp4"
         assert result["filename"] == "a.mp4"
