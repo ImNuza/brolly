@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from shutil import which
 from urllib.parse import quote, urlparse
@@ -268,6 +269,38 @@ def _connected_roots() -> list[Path]:
     return [r for r in FOOTAGE_ROOTS if r.is_dir()]
 
 
+def _root_readable(root: Path) -> bool:
+    """Whether *root* is not just present but actually READABLE right now -- we
+    can enumerate it. A drive that mounted slowly, half-mounted, or whose Full
+    Disk Access hasn't been granted to this process can leave the mount point
+    as a directory (is_dir True) whose contents we still can't list; treating
+    that as "connected" is what lets a raw exists() check mistake every clip on
+    it for deleted. Requiring a successful listing is positive proof the files
+    we can't see really aren't there."""
+    try:
+        os.listdir(root)
+        return True
+    except OSError:
+        return False
+
+
+def _file_truly_gone(path: str) -> bool:
+    """Whether *path* is genuinely absent (checked only for files under a root
+    already proven readable by `_root_readable`). Uses lexists, not exists, so
+    a broken symlink -- one whose target lives on an unplugged drive -- counts
+    as still-present and is never pruned as a ghost."""
+    return not os.path.lexists(path)
+
+
+# A sweep that would delete more than this fraction of a single connected
+# root's indexed clips is treated as a mount/permission glitch, not a real
+# batch of moved files, and is refused for that root -- the whole point being
+# that "the entire folder vanished at once" is far likelier a drive that came
+# up unreadable (yet still listable-but-empty) than the user hand-moving
+# hundreds of clips.
+_PRUNE_MAX_FRACTION = 0.5
+
+
 def _prune_missing_files() -> int:
     """Drop indexed clips whose file has vanished while its footage folder is
     still connected -- it was moved, renamed, or deleted after indexing, so the
@@ -278,28 +311,81 @@ def _prune_missing_files() -> int:
     unplugged drive is never touched -- it comes back when the drive is. The
     video files on disk are never touched either; only the search index and the
     sidecar rows for paths that no longer exist are removed.
+
+    Safety valves, because this runs unattended on every startup and re-index:
+    a path is pruned only when `_file_truly_gone` can PROVE it is absent (a
+    readable parent that doesn't contain it), and a root that would lose more
+    than `_PRUNE_MAX_FRACTION` of its clips in one sweep is skipped wholesale --
+    a whole folder reading as empty is almost always a drive that mounted
+    unreadable (slow spin-up, Full Disk Access not yet granted), not hundreds
+    of hand-moved files. Every prune is logged to prune.log so a wrong sweep is
+    diagnosable and the removed favorites/collections are recoverable by hand.
     """
     connected = _connected_roots()
     if not connected:
         return 0
-    pruned = 0
+
+    # Bucket every indexed path under the connected root it belongs to, so the
+    # per-root "too much at once" guard can reason about each root separately.
+    by_root: dict[Path, list[str]] = {r: [] for r in connected}
     for path in sidecar.list_paths():
         p = Path(path)
-        if not any(_is_within(p, r) for r in connected):
-            continue  # under a disconnected root (or none) -- leave it be
-        if os.path.exists(path):
+        for r in connected:
+            if _is_within(p, r):
+                by_root[r].append(path)
+                break
+
+    pruned_paths: list[str] = []
+    for root, paths in by_root.items():
+        if not paths:
             continue
-        if state.store is not None:
+        # Positive proof the drive is readable before deleting anything under
+        # it. If we can't list the root, every file "missing" underneath is
+        # untrustworthy -- keep them all and wait for the drive to come up.
+        if not _root_readable(root):
+            print(f"[webui] prune skipped for {root}: folder not readable yet")
+            continue
+        gone = [path for path in paths if _file_truly_gone(path)]
+        if not gone:
+            continue
+        # Refuse a sweep that empties (most of) a root in one go: that reads as
+        # an unreadable mount, not a real batch of moved clips. Keep everything
+        # and let the user sort out the drive.
+        if len(gone) > max(1, int(len(paths) * _PRUNE_MAX_FRACTION)):
+            print(
+                f"[webui] prune skipped for {root}: {len(gone)}/{len(paths)} clips "
+                f"look missing -- likely an unreadable drive, not moved files"
+            )
+            continue
+        for path in gone:
+            if state.store is not None:
+                try:
+                    state.store.remove_file(path)
+                except Exception:  # noqa: BLE001 - a stale id must not wedge the sweep
+                    pass
             try:
-                state.store.remove_file(path)
-            except Exception:  # noqa: BLE001 - a stale id must not wedge the sweep
+                sidecar.remove_file(path)
+            except Exception:  # noqa: BLE001
                 pass
-        try:
-            sidecar.remove_file(path)
-        except Exception:  # noqa: BLE001
-            pass
-        pruned += 1
-    return pruned
+            pruned_paths.append(path)
+
+    if pruned_paths:
+        _log_pruned(pruned_paths)
+    return len(pruned_paths)
+
+
+def _log_pruned(paths: list[str]) -> None:
+    """Append the paths a prune removed to prune.log next to the sidecar DB, so
+    an over-eager sweep leaves a trail: the user can see exactly what was
+    dropped and re-index (or re-favorite) from it. Best-effort; never raises."""
+    try:
+        log = sidecar.data_dir() / "prune.log"
+        stamp = datetime.now().isoformat(timespec="seconds")
+        with log.open("a", encoding="utf-8") as fh:
+            for path in paths:
+                fh.write(f"{stamp}\t{path}\n")
+    except Exception:  # noqa: BLE001 - logging must never block the prune
+        pass
 
 
 def _add_footage_root(candidate: Path) -> tuple[str, bool]:
@@ -1108,6 +1194,7 @@ def _grouped_search(
     before: str | None,
     min_res: int | None,
     group: bool,
+    min_score: float | None = None,
     exclude_file: str | None = None,
 ) -> list[dict]:
     """Run the shared search-and-grouping pipeline for any query embedding
@@ -1118,6 +1205,11 @@ def _grouped_search(
     grouping. Find-similar uses this to keep the query clip's own file out
     of its own results, since embedding a chunk and searching for it would
     otherwise always return that same clip as the trivial top hit.
+
+    *min_score*, when given, drops results whose best-chunk similarity is
+    below it, so the caller can hide low-confidence (weak) matches. Applied
+    after grouping (so it compares each clip's best chunk) and before the
+    trim to n, so the n slots fill with confident matches only.
     """
     folder = (folder or "").strip() or None
     filters_active = bool(
@@ -1148,7 +1240,13 @@ def _grouped_search(
     # Group by file (one result per clip, ranked by that clip's best chunk),
     # then trim to n FILES, not n chunks, so a clip that matched several
     # times still only takes one of the n result slots.
-    results = _group_hits_by_file(passing_hits)[:n]
+    grouped = _group_hits_by_file(passing_hits)
+    if min_score is not None:
+        # Hide low-confidence (weak) matches: keep only clips whose best chunk
+        # scored at or above the threshold. Done before the trim so the n slots
+        # fill with confident matches rather than being spent on weak ones.
+        grouped = [r for r in grouped if r["score"] >= min_score]
+    results = grouped[:n]
     if group:
         results = _cluster_duplicate_takes(results)
     return results
@@ -1164,6 +1262,7 @@ def search(
     after: str | None = None,
     before: str | None = None,
     min_res: int | None = None,
+    min_score: float | None = None,
     group: bool = False,
 ) -> dict:
     q = (q or "").strip()
@@ -1173,7 +1272,8 @@ def search(
     embedding = state.embedder.embed_query(q)
     results = _grouped_search(
         embedding, n=n, folder=folder, min_dur=min_dur, max_dur=max_dur,
-        after=after, before=before, min_res=min_res, group=group,
+        after=after, before=before, min_res=min_res, min_score=min_score,
+        group=group,
     )
     return {"query": q, "results": results}
 
@@ -1207,6 +1307,7 @@ async def search_image(
     after: str | None = Form(None),
     before: str | None = Form(None),
     min_res: int | None = Form(None),
+    min_score: float | None = Form(None),
     group: bool = Form(False),
 ) -> dict:
     """Search by a reference image: embed the upload locally into the same
@@ -1234,7 +1335,8 @@ async def search_image(
 
     results = _grouped_search(
         embedding, n=n, folder=folder, min_dur=min_dur, max_dur=max_dur,
-        after=after, before=before, min_res=min_res, group=group,
+        after=after, before=before, min_res=min_res, min_score=min_score,
+        group=group,
     )
     return {"query": file.filename or "image", "results": results}
 
@@ -1250,6 +1352,7 @@ def similar(
     after: str | None = None,
     before: str | None = None,
     min_res: int | None = None,
+    min_score: float | None = None,
     group: bool = False,
 ) -> dict:
     """Find clips visually similar to an existing result's matched chunk.
@@ -1265,8 +1368,8 @@ def similar(
 
     results = _grouped_search(
         embedding, n=n, folder=folder, min_dur=min_dur, max_dur=max_dur,
-        after=after, before=before, min_res=min_res, group=group,
-        exclude_file=str(p),
+        after=after, before=before, min_res=min_res, min_score=min_score,
+        group=group, exclude_file=str(p),
     )
     return {"query": f"similar to {os.path.basename(file)}", "results": results}
 

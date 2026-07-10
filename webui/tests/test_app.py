@@ -722,6 +722,120 @@ class TestPruneMissingFiles:
         assert store.removed_files == []
         assert str(clip) in set(sidecar.list_paths())
 
+    def test_refuses_to_prune_when_most_of_a_root_vanishes(
+        self, app_module, isolated_data_dir, footage_root, monkeypatch
+    ):
+        """The safety valve: if most of a connected root's clips read as
+        missing at once, that looks like an unreadable drive (mounted but not
+        yet listable / Full Disk Access not granted), not a batch of hand-moved
+        files -- so nothing is pruned rather than wiping the whole library."""
+        from webui.tests.test_app import FakeStore
+
+        sidecar = isolated_data_dir
+        real = footage_root / "still_here.mp4"
+        real.write_bytes(b"bytes")
+        # Three of four clips are gone -> 75% > the 50% ceiling -> refuse.
+        ghosts = [footage_root / f"gone{i}.mp4" for i in range(3)]
+        sidecar.upsert_file(str(real), folder=".", duration=3.0)
+        for g in ghosts:
+            sidecar.upsert_file(str(g), folder=".", duration=3.0)
+        store = FakeStore([])
+        monkeypatch.setattr(app_module.state, "store", store)
+
+        pruned = app_module._prune_missing_files()
+
+        assert pruned == 0
+        assert store.removed_files == []
+        assert len(set(sidecar.list_paths())) == 4  # nothing dropped
+
+    def test_keeps_clips_when_root_present_but_unreadable(
+        self, app_module, isolated_data_dir, footage_root, monkeypatch
+    ):
+        """A root that exists (is_dir True) but can't be listed -- a drive that
+        mounted without read access yet -- must never have its clips pruned,
+        even a single missing one."""
+        from webui.tests.test_app import FakeStore
+
+        sidecar = isolated_data_dir
+        ghost = footage_root / "gone.mp4"  # never created
+        sidecar.upsert_file(str(ghost), folder=".", duration=3.0)
+        # Simulate an unreadable-but-present root.
+        monkeypatch.setattr(app_module, "_root_readable", lambda r: False)
+        store = FakeStore([])
+        monkeypatch.setattr(app_module.state, "store", store)
+
+        pruned = app_module._prune_missing_files()
+
+        assert pruned == 0
+        assert store.removed_files == []
+        assert str(ghost) in set(sidecar.list_paths())
+
+    def test_keeps_a_broken_symlink_whose_target_drive_is_offline(
+        self, app_module, isolated_data_dir, footage_root, monkeypatch
+    ):
+        """A clip that is a symlink under a connected root, pointing at a target
+        on an unplugged drive, is offline (comes back with the drive), not
+        moved -- lexists sees the link, so it is never pruned as a ghost."""
+        from webui.tests.test_app import FakeStore
+
+        sidecar = isolated_data_dir
+        link = footage_root / "link.mp4"
+        link.symlink_to(footage_root / "nonexistent_target_on_other_drive.mp4")
+        sidecar.upsert_file(str(link), folder=".", duration=3.0)
+        store = FakeStore([])
+        monkeypatch.setattr(app_module.state, "store", store)
+
+        pruned = app_module._prune_missing_files()
+
+        assert pruned == 0
+        assert store.removed_files == []
+        assert str(link) in set(sidecar.list_paths())
+
+
+# ---------------------------------------------------------------------------
+# /api/search: min_score (hide low-confidence matches) filter
+# ---------------------------------------------------------------------------
+
+
+class TestApiSearchMinScore:
+    def test_min_score_hides_weak_matches(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        """With min_score set, clips whose best chunk scores below it are
+        dropped, so the grid shows only confident matches."""
+        sidecar = isolated_data_dir
+        strong = footage_root / "strong.mp4"
+        weak = footage_root / "weak.mp4"
+        for f in (strong, weak):
+            f.write_bytes(b"bytes")
+        sidecar.upsert_file(str(strong), folder=".", duration=3.0)
+        sidecar.upsert_file(str(weak), folder=".", duration=3.0)
+        _install_fakes(app_module, monkeypatch, [
+            _hit(str(strong), 0.0, 3.0, 0.72),
+            _hit(str(weak), 0.0, 3.0, 0.31),
+        ])
+
+        resp = client.get("/api/search", params={"q": "q", "min_score": "0.4"})
+
+        files = [r["file"] for r in resp.json()["results"]]
+        assert str(strong) in files
+        assert str(weak) not in files
+
+    def test_no_min_score_keeps_every_match(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        """Without min_score the weak match is still returned, so the filter is
+        strictly opt-in and default behavior is unchanged."""
+        sidecar = isolated_data_dir
+        weak = footage_root / "weak.mp4"
+        weak.write_bytes(b"bytes")
+        sidecar.upsert_file(str(weak), folder=".", duration=3.0)
+        _install_fakes(app_module, monkeypatch, [_hit(str(weak), 0.0, 3.0, 0.31)])
+
+        resp = client.get("/api/search", params={"q": "q"})
+
+        assert [r["file"] for r in resp.json()["results"]] == [str(weak)]
+
 
 # ---------------------------------------------------------------------------
 # /api/search: default (unfiltered, unscoped) behavior must not change

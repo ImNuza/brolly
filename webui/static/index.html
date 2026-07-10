@@ -1132,6 +1132,15 @@
         </select>
       </div>
       <div class="sep"></div>
+      <div class="grp">
+        <span class="lbl">Confidence</span>
+        <select id="fMinScore" title="Hide weak matches that probably don't fit what you searched for">
+          <option value="">Show all</option>
+          <option value="0.4">Medium &amp; up</option>
+          <option value="0.5">High only</option>
+        </select>
+      </div>
+      <div class="sep"></div>
       <label class="grp group-toggle">
         <input id="fGroup" type="checkbox" />
         <span class="lbl">Group takes</span>
@@ -1621,6 +1630,7 @@
     $("fAfter").value = "";
     $("fBefore").value = "";
     $("fMinRes").value = "";
+    $("fMinScore").value = "";
     if ($("q").value.trim()) run();
   }
 
@@ -1647,6 +1657,8 @@
     if (before) params.before = before;
     const minRes = $("fMinRes").value;
     if (minRes) params.min_res = minRes;
+    const minScore = $("fMinScore").value;
+    if (minScore) params.min_score = minScore;
     return params;
   }
 
@@ -2258,7 +2270,9 @@
         // isn't reachable. Block both paths (play and select-toggle) with the
         // same guidance instead of silently doing nothing.
         if (unavailable) {
-          toast("That clip's drive isn't connected. Reconnect it to play or export.");
+          toast(movedAway
+            ? "That clip's file was moved or deleted. Re-index to clear this card."
+            : "That clip's drive isn't connected. Reconnect it to play or export.");
           return;
         }
         if (selectMode) { toggleSelected(res, card); return; }
@@ -2411,7 +2425,9 @@
     // the timecode chips, the matched-text snippets, and the take rows), so a
     // single check covers them all instead of each caller re-checking.
     if (res && res.available === false) {
-      toast("That clip's drive isn't connected. Reconnect it to play or export.");
+      toast(res.missing === "moved"
+        ? "That clip's file was moved or deleted. Re-index to clear this card."
+        : "That clip's drive isn't connected. Reconnect it to play or export.");
       return;
     }
     // The modal covers the pointer without firing pointerleave on the card,
@@ -3450,7 +3466,7 @@
   });
   $("highlightsBtn").onclick = runHighlights;
   $("clearFilters").onclick = clearFilters;
-  ["fFolder", "fMinDur", "fMaxDur", "fAfter", "fBefore", "fMinRes", "fGroup"].forEach((id) => {
+  ["fFolder", "fMinDur", "fMaxDur", "fAfter", "fBefore", "fMinRes", "fMinScore", "fGroup"].forEach((id) => {
     $(id).addEventListener("change", () => {
       // In People mode a filter change re-runs whatever face search is on
       // screen (person or photo), matching the strictness control; the
