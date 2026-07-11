@@ -1280,7 +1280,7 @@
         <span id="setPath">Pick a drive or folder</span>
       </div>
       <div class="set-list" id="setList"></div>
-      <p class="set-hint" id="setHint">Open a folder, then add it. Adding keeps the folders you already index, so a sibling folder or a second drive stacks on. Adding a parent folder that contains one you already track replaces it with the parent.</p>
+      <p class="set-hint" id="setHint">Open a folder, then add it. Adding keeps the folders you already index, so a sibling folder or a second drive stacks on. Adding a parent folder that contains one you already track replaces it with the parent. Adding a folder that's already in your library just checks it for new clips instead.</p>
       <div class="enroll-acts">
         <button class="btn" id="setCancel" type="button">Cancel</button>
         <button class="btn primary" id="setUse" type="button" disabled>Add this folder</button>
@@ -3776,9 +3776,15 @@
     $("setUp").dataset.parent = data.parent || "";
     $("setPath").textContent = data.path || "Pick a drive or folder";
     $("setUse").disabled = !data.path;            // can only add a real folder
-    $("setUse").textContent = data.path
-      ? "Add this folder" + (data.video_count ? " (" + data.video_count + " videos here)" : "")
-      : "Add this folder";
+    // A folder already inside the library can't be added again, so the same
+    // button becomes a scan for new clips. That state drops the video count:
+    // the count is everything on disk (mostly already indexed), and next to
+    // "new clips" it would read as the number of NEW ones, which it isn't.
+    $("setUse").textContent = !data.path
+      ? "Add this folder"
+      : data.covered
+        ? "Check for new clips"
+        : "Add this folder" + (data.video_count ? " (" + data.video_count + " videos here)" : "");
 
     if (!data.entries.length) {
       list.innerHTML = '<div class="set-empty">' + (data.path ? "No sub-folders here; you can still use this folder." : "No drives found.") + "</div>";
@@ -3799,8 +3805,11 @@
   $("setUp").onclick = () => browseTo($("setUp").dataset.parent || null);
   // Add (never replace) the browsed folder. Adding stacks onto the tracked
   // set, so there is no destructive confirm. A folder already covered by one
-  // you track is a no-op (toast + refresh, no re-index); a genuine add
-  // refreshes the list in place and kicks off a re-index of every folder.
+  // you track adds nothing to the list, but still kicks off the incremental
+  // re-index: whoever presses the button on a covered folder (a new shoot-day
+  // dropped inside an indexed drive) wants its new clips in the library, not
+  // a lecture that the folder is already tracked. A genuine add refreshes the
+  // list in place and kicks off the same re-index of every folder.
   $("setUse").onclick = async () => {
     if (!browseOpen) return;
     try {
@@ -3814,7 +3823,10 @@
       // covered) state is visible without closing the modal.
       renderFootageList(Array.isArray(res.roots) ? res.roots : []);
       if (res.already) {
-        toast("That folder is already covered by one you index.");
+        toast("Already in your library — checking for new clips…");
+        rxTrack = { stage: null, startT: 0, startDone: 0 };
+        await fetch("/api/reindex", { method: "POST" });
+        startReindexPoll();
         return;
       }
       if (res.added) {

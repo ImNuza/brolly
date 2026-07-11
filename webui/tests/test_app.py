@@ -224,6 +224,83 @@ class TestApiFolders:
 
 
 # ---------------------------------------------------------------------------
+# /api/browse: the Settings folder picker
+# ---------------------------------------------------------------------------
+
+
+class TestApiBrowse:
+    """First coverage for /api/browse, added with the `covered` flag: the
+    picker uses it to offer "check for new clips" on folders that are already
+    inside a tracked root, instead of letting Add dead-end on "already"."""
+
+    def test_untracked_folder_is_not_covered(self, app_module, tmp_path, client):
+        outside = tmp_path / "somewhere_else"
+        outside.mkdir()
+
+        resp = client.get("/api/browse", params={"path": str(outside)})
+
+        assert resp.status_code == 200
+        assert resp.json()["covered"] is False
+
+    def test_tracked_root_itself_is_covered(self, app_module, footage_root, client):
+        resp = client.get("/api/browse", params={"path": str(footage_root)})
+
+        assert resp.status_code == 200
+        assert resp.json()["covered"] is True
+
+    def test_subfolder_of_tracked_root_is_covered(self, app_module, footage_root, client):
+        """The bug report: a brand-new shoot-day folder dropped inside an
+        indexed drive must browse as covered, so the picker offers a scan for
+        its new clips rather than a dead-end Add."""
+        day4 = footage_root / "day 4"
+        day4.mkdir()
+
+        resp = client.get("/api/browse", params={"path": str(day4)})
+
+        assert resp.status_code == 200
+        assert resp.json()["covered"] is True
+
+    def test_sibling_sharing_a_name_prefix_is_not_covered(
+        self, app_module, footage_root, tmp_path, client
+    ):
+        """Coverage is judged per path component, never by string prefix: a
+        sibling whose name merely starts with the tracked root's name is a
+        different folder and must still offer a genuine Add."""
+        sibling = tmp_path / (footage_root.name + "2")
+        sibling.mkdir()
+
+        resp = client.get("/api/browse", params={"path": str(sibling)})
+
+        assert resp.status_code == 200
+        assert resp.json()["covered"] is False
+
+    def test_covered_under_any_tracked_root_not_just_the_first(
+        self, app_module, footage_root, tmp_path, client
+    ):
+        second = tmp_path / "second_drive"
+        second.mkdir()
+        added = client.post("/api/footage", json={"path": str(second)})
+        assert added.status_code == 200
+        inside = second / "day 1"
+        inside.mkdir()
+
+        resp = client.get("/api/browse", params={"path": str(inside)})
+
+        assert resp.status_code == 200
+        assert resp.json()["covered"] is True
+
+    def test_drives_screen_reports_not_covered(self, app_module, client):
+        """The no-path starting screen has no browsed folder to judge, and the
+        Add button is disabled there anyway."""
+        resp = client.get("/api/browse")
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["path"] is None
+        assert data["covered"] is False
+
+
+# ---------------------------------------------------------------------------
 # /api/footage: the tracked footage folder set (GET)
 # ---------------------------------------------------------------------------
 
