@@ -921,6 +921,10 @@ def browse(path: str | None = None) -> dict:
     (this picker chooses a folder to index); hidden dot-folders and any child
     that raises on stat are skipped. This is a localhost, single-user tool, so
     walking the machine's own filesystem here is intended, not a leak.
+
+    ``covered`` reports whether the browsed folder is already inside a tracked
+    root, so the picker can offer "check for new clips" up front instead of
+    letting an Add dead-end on the server's "already" answer.
     """
     if not path:
         entries = []
@@ -934,7 +938,7 @@ def browse(path: str | None = None) -> dict:
                         entries.append({"name": child.name, "path": str(child)})
                 except OSError:
                     continue
-        return {"path": None, "parent": None, "entries": entries, "video_count": 0}
+        return {"path": None, "parent": None, "entries": entries, "video_count": 0, "covered": False}
 
     target = Path(path).expanduser()
     try:
@@ -961,7 +965,13 @@ def browse(path: str | None = None) -> dict:
         raise HTTPException(status_code=403, detail="No permission to open that folder")
 
     parent = str(target.parent) if target.parent != target else None
-    return {"path": str(target), "parent": parent, "entries": entries, "video_count": video_count}
+    return {
+        "path": str(target),
+        "parent": parent,
+        "entries": entries,
+        "video_count": video_count,
+        "covered": _under_any_footage_root(target),
+    }
 
 
 def _roots_payload() -> list[dict]:
