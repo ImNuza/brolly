@@ -1766,3 +1766,171 @@ class TestFilesOverDuration:
         sidecar.upsert_file("/videos/unprobed.mp4", folder="shoot-a", duration=None)
         assert sidecar.files_over_duration(0) == []
         assert sidecar.files_over_duration(-1) == []
+
+
+class TestRenameFile:
+    """rename_file re-points one clip across every path-bearing table,
+    preserving all derived data -- the sidecar half of rename recovery."""
+
+    def _seed_clip(self, sidecar, path: str) -> None:
+        sidecar.upsert_file(
+            path, folder="day 4", duration=12.0, captured_at="2026-07-01T10:00:00",
+            width=1920, height=1080, phash="abcd1234abcd1234",
+        )
+        sidecar.add_segment(path, start=0.0, end=4.0, source="ocr", text="ATTN HSE")
+        sidecar.add_face(
+            path, t=1.0, x=0.1, y=0.1, w=0.2, h=0.2, det_score=0.9,
+            embedding=b"\x00" * 8,
+        )
+        sidecar.add_favorite(path)
+        cid = sidecar.create_collection("picks")
+        sidecar.add_to_collection(cid, path, timecode=2.0)
+        sidecar.mark_ocr_done(path)
+        sidecar.add_force_index(path)
+
+    def test_every_table_follows_the_rename(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        old, new = "/vids/day 4/C1.MP4", "/vids/day4 final/C1.MP4"
+        self._seed_clip(sidecar, old)
+
+        assert sidecar.rename_file(old, new, "day4 final") is True
+
+        assert not sidecar.has_file(old)
+        row = sidecar.get_file(new)
+        assert row is not None
+        assert row["folder"] == "day4 final"
+        assert row["duration"] == 12.0
+        assert row["phash"] == "abcd1234abcd1234"
+        # Per-pass done flags survive, so no pass re-runs on the moved clip.
+        assert sidecar.is_ocr_done(new)
+        # Segments (FTS5), faces, favorites, collections all follow.
+        assert any(s["file"] == new for s in sidecar.search_segments("ATTN"))
+        assert [f["file"] for f in sidecar.faces_for_files([new])] == [new]
+        assert [f["file"] for f in sidecar.list_favorites()] == [new]
+        assert new in sidecar.list_force_index()
+
+    def test_skipped_row_follows_even_without_files_row(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        old, new = "/vids/day 4/LONG.MP4", "/vids/day4 final/LONG.MP4"
+        sidecar.record_skipped(old, "day 4", 1800.0)
+
+        sidecar.rename_file(old, new, "day4 final")
+
+        skipped = {s["path"]: s for s in sidecar.list_skipped()}
+        assert old not in skipped
+        assert skipped[new]["folder"] == "day4 final"
+
+    def test_collision_keeps_existing_row_and_drops_stale_one(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        old, new = "/vids/a.mp4", "/vids/b.mp4"
+        sidecar.upsert_file(old, folder=".", duration=1.0)
+        sidecar.upsert_file(new, folder=".", duration=2.0)
+
+        assert sidecar.rename_file(old, new) is False
+
+        assert not sidecar.has_file(old)
+        assert sidecar.get_file(new)["duration"] == 2.0
+
+
+class TestRenameUnderRoot:
+    def test_prefix_rewrite_across_tables(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/vol/shootA/day1/C1.MP4", folder="day1", duration=1.0)
+        sidecar.upsert_file("/vol/shootA/C2.MP4", folder=".", duration=2.0)
+        sidecar.upsert_file("/vol/other/C3.MP4", folder=".", duration=3.0)
+        sidecar.add_favorite("/vol/shootA/day1/C1.MP4")
+        sidecar.record_skipped("/vol/shootA/day1/LONG.MP4", "day1", 999.0)
+
+        pairs = sidecar.rename_under_root("/vol/shootA", "/vol/shootB")
+
+        assert sorted(pairs) == [
+            ("/vol/shootA/C2.MP4", "/vol/shootB/C2.MP4"),
+            ("/vol/shootA/day1/C1.MP4", "/vol/shootB/day1/C1.MP4"),
+        ]
+        assert sidecar.has_file("/vol/shootB/day1/C1.MP4")
+        assert not sidecar.has_file("/vol/shootA/day1/C1.MP4")
+        # Folder labels are relative to the root, so they must not change.
+        assert sidecar.get_file("/vol/shootB/day1/C1.MP4")["folder"] == "day1"
+        # A sibling root that merely shares the name prefix is untouched.
+        assert sidecar.has_file("/vol/other/C3.MP4")
+        assert [f["file"] for f in sidecar.list_favorites()] == ["/vol/shootB/day1/C1.MP4"]
+        assert {s["path"] for s in sidecar.list_skipped()} == {"/vol/shootB/day1/LONG.MP4"}
+
+    def test_name_prefix_sibling_root_not_swallowed(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/vol/shootA plus/C9.MP4", folder=".", duration=9.0)
+
+        pairs = sidecar.rename_under_root("/vol/shootA", "/vol/shootB")
+
+        assert pairs == []
+        assert sidecar.has_file("/vol/shootA plus/C9.MP4")
+
+
+class TestRemapPersonFolders:
+    def test_exact_labels_follow_a_folder_rename(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        pid = sidecar.create_person("Aiman", folder="day 4")
+        other = sidecar.create_person("Ben", folder="day 5")
+
+        changed = sidecar.remap_person_folders({"day 4": "day4 final"})
+
+        assert changed == 1
+        assert sidecar.get_person(pid)["folder"] == "day4 final"
+        assert sidecar.get_person(other)["folder"] == "day 5"
+
+
+class TestRenameCollisionMerging:
+    def test_colliding_rename_never_duplicates_derived_rows(self, isolated_data_dir):
+        """Renaming onto a path that already got indexed on its own must not
+        double its OCR text, faces, or collection memberships -- the
+        target's rows win, favorites and memberships merge."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        old, new = "/vol/shootA/C1.MP4", "/vol/shootB/C1.MP4"
+        sidecar.upsert_file(old, folder=".", duration=1.0)
+        sidecar.add_segment(old, start=0.0, end=2.0, source="ocr", text="OLD PASS")
+        sidecar.add_face(
+            old, t=1.0, x=0.1, y=0.1, w=0.2, h=0.2, det_score=0.9,
+            embedding=b"\x00" * 8,
+        )
+        sidecar.add_favorite(old)
+        cid = sidecar.create_collection("picks")
+        sidecar.add_to_collection(cid, old, timecode=1.0)
+        # The target got indexed independently, with its own derived rows.
+        sidecar.upsert_file(new, folder=".", duration=1.0)
+        sidecar.add_segment(new, start=0.0, end=2.0, source="ocr", text="NEW PASS")
+        sidecar.add_face(
+            new, t=1.0, x=0.3, y=0.3, w=0.2, h=0.2, det_score=0.8,
+            embedding=b"\x01" * 8,
+        )
+        sidecar.add_to_collection(cid, new, timecode=2.0)
+
+        sidecar.rename_file(old, new)
+
+        assert not sidecar.has_file(old)
+        # Exactly the target's own rows survive -- no doubling.
+        segs = [s for s in sidecar.search_segments("PASS") if s["file"] == new]
+        assert [s["text"] for s in segs] == ["NEW PASS"]
+        assert len(sidecar.faces_for_files([new])) == 1
+        members = sidecar.get_collection_members(cid)
+        assert [m["file"] for m in members] == [new]
+        # The old clip's favorite merged in rather than vanishing.
+        assert [f["file"] for f in sidecar.list_favorites()] == [new]
+
+    def test_shift_rename_of_person_scopes_never_cascades(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        p1 = sidecar.create_person("A", folder="day1")
+        p2 = sidecar.create_person("B", folder="day2")
+
+        changed = sidecar.remap_person_folders({"day1": "day2", "day2": "day3"})
+
+        assert changed == 2
+        assert sidecar.get_person(p1)["folder"] == "day2"
+        assert sidecar.get_person(p2)["folder"] == "day3"

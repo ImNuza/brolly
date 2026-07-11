@@ -1496,9 +1496,29 @@
     return m + ":" + (r < 10 ? "0" : "") + r.toFixed(1);
   }
 
+  // One toast per followed folder rename, per tab: the server remembers the
+  // renames it followed for its whole lifetime (so a reload still learns of
+  // them), and sessionStorage keeps the repeat polls from re-toasting.
+  function noticeRenamedRoots(list) {
+    (list || []).forEach((rr) => {
+      try {
+        const key = "renamedRootSeen:" + rr.from + "->" + rr.to;
+        if (sessionStorage.getItem(key)) return;
+        sessionStorage.setItem(key, "1");
+      } catch (e) { /* storage blocked: worst case the toast repeats */ }
+      const base = (p) => {
+        const t = String(p || "").replace(/\/+$/, "");
+        const i = t.lastIndexOf("/");
+        return i >= 0 ? t.slice(i + 1) : t;
+      };
+      toast("Found your renamed folder: " + base(rr.from) + " → " + base(rr.to));
+    });
+  }
+
   async function refreshStatus() {
     try {
       const r = await fetch("/api/status"); const s = await r.json();
+      noticeRenamedRoots(s.renamed_roots);
       const rx = s.reindex || {};
       const bar = $("reindexBar");
       const isError = !rx.running && typeof rx.message === "string"
@@ -1540,9 +1560,15 @@
           }
         } else {
           // Stage just started, count not known yet (or model still loading).
+          // Multi-word messages are real narration from the server ("finding
+          // moved clips", "tidying long clips"); single code words (a bare
+          // stage name, "starting") fall back to the generic line.
           fill.classList.add("indet");
           $("rbPct").textContent = "";
-          $("rbSub").textContent = "getting ready…";
+          const phrase = (typeof rx.message === "string" && rx.message.indexOf(" ") > 0)
+            ? rx.message + "…"
+            : "getting ready…";
+          $("rbSub").textContent = phrase;
           $("rbEta").textContent = "";
         }
         $("rbHeading").innerHTML = "Step <b>" + info.n + "</b> of " + RX_TOTAL_STAGES + " · " + info.label;
@@ -2189,7 +2215,7 @@
       const thumbTitle = !unavailable
         ? "Drag into CapCut or Finder; a small chip finishes the drop"
         : movedAway
-          ? "File moved or deleted. Re-index to clear this card."
+          ? "File renamed, moved, or deleted. Re-index to reconnect it (favorites kept) — or clear it if it's really gone."
           : "Drive not connected. Reconnect it to play or export";
       const card = document.createElement("div");
       card.className = "card" + (selectMode ? " selectable" : "") +
@@ -2271,7 +2297,7 @@
         // same guidance instead of silently doing nothing.
         if (unavailable) {
           toast(movedAway
-            ? "That clip's file was moved or deleted. Re-index to clear this card."
+            ? "That clip's file was renamed, moved, or deleted. Re-index to fix this card."
             : "That clip's drive isn't connected. Reconnect it to play or export.");
           return;
         }
@@ -2426,7 +2452,7 @@
     // single check covers them all instead of each caller re-checking.
     if (res && res.available === false) {
       toast(res.missing === "moved"
-        ? "That clip's file was moved or deleted. Re-index to clear this card."
+        ? "That clip's file was renamed, moved, or deleted. Re-index to fix this card."
         : "That clip's drive isn't connected. Reconnect it to play or export.");
       return;
     }
@@ -3734,7 +3760,8 @@
 
   async function removeFootageFolder(path) {
     if (!confirm("Remove this folder from Brolly?\n\n" + path +
-      "\n\nIts clips leave search. The video files on disk are NOT touched.")) return;
+      "\n\nIts clips leave search. The video files on disk are NOT touched." +
+      "\n\nIf you renamed or moved this folder, press Cancel and use Re-index instead — Brolly finds it again and keeps everything.")) return;
     try {
       const r = await fetch("/api/footage/remove", {
         method: "POST", headers: { "Content-Type": "application/json" },

@@ -162,6 +162,14 @@ def is_supported_video_file(name: str) -> bool:
     return name.lower().endswith(VIDEO_EXTENSIONS)
 
 
+# A healthy probe or single-frame extract finishes in well under a second;
+# only a stalling drive (slow spin-up, a TCC-blocked mount that hangs reads
+# at 0% CPU) keeps one alive for minutes. The timeout turns that hang into an
+# ordinary per-file failure -- crucial now that rename recovery probes files
+# during startup, which must never block indefinitely.
+_PROBE_TIMEOUT_SECONDS = 30
+
+
 def _ffprobe_json(path: Path) -> dict:
     """Run ffprobe on *path* and return its parsed JSON format/streams output."""
     proc = subprocess.run(
@@ -178,6 +186,7 @@ def _ffprobe_json(path: Path) -> dict:
         capture_output=True,
         text=True,
         check=True,
+        timeout=_PROBE_TIMEOUT_SECONDS,
     )
     return json.loads(proc.stdout)
 
@@ -224,22 +233,26 @@ def _extract_mid_frame(path: Path, out_path: Path, duration: float) -> bool:
     so a corrupt-metadata clip can still get a hash.
     """
     midpoint = max(0.0, duration / 2)
-    subprocess.run(
-        [
-            _ffmpeg_bin(),
-            "-y",
-            "-ss",
-            str(midpoint),
-            "-i",
-            str(path),
-            "-frames:v",
-            "1",
-            "-vf",
-            f"scale={_HASH_SIZE + 1}:{_HASH_SIZE}",
-            str(out_path),
-        ],
-        capture_output=True,
-    )
+    try:
+        subprocess.run(
+            [
+                _ffmpeg_bin(),
+                "-y",
+                "-ss",
+                str(midpoint),
+                "-i",
+                str(path),
+                "-frames:v",
+                "1",
+                "-vf",
+                f"scale={_HASH_SIZE + 1}:{_HASH_SIZE}",
+                str(out_path),
+            ],
+            capture_output=True,
+            timeout=_PROBE_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return False
     return out_path.exists()
 
 

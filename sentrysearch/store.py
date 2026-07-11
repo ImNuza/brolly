@@ -306,6 +306,42 @@ class SentryStore:
             self._collection.delete(ids=ids)
         return len(ids)
 
+    def rename_file(self, old_path: str, new_path: str) -> int:
+        """Re-point every stored chunk of *old_path* at *new_path*, keeping the
+        embeddings. Returns the number of chunks moved.
+
+        Chunk IDs are derived from the path, so a renamed/moved file needs its
+        chunks re-keyed: each is re-added under the ID the indexer would
+        compute for *new_path* (with source_file updated), then the old IDs
+        are deleted. The expensive embedding vectors are copied verbatim --
+        the file's content didn't change, only its address.
+        """
+        results = self._collection.get(
+            where={"source_file": old_path},
+            include=["embeddings", "metadatas"],
+        )
+        old_ids = results["ids"]
+        if not old_ids:
+            return 0
+        new_ids = []
+        embeddings = []
+        metadatas = []
+        for i in range(len(old_ids)):
+            meta = dict(results["metadatas"][i])
+            meta["source_file"] = new_path
+            emb = results["embeddings"][i]
+            embeddings.append(emb.tolist() if hasattr(emb, "tolist") else list(emb))
+            metadatas.append(meta)
+            new_ids.append(_make_chunk_id(new_path, meta["start_time"]))
+        self._collection.upsert(ids=new_ids, embeddings=embeddings, metadatas=metadatas)
+        # Only delete old IDs the upsert didn't just (re)write: an id can
+        # coincide only if old and new hash alike, and deleting it then would
+        # drop the freshly moved chunk.
+        stale = list(set(old_ids) - set(new_ids))
+        if stale:
+            self._collection.delete(ids=stale)
+        return len(new_ids)
+
     def get_stats(self) -> dict:
         """Return store statistics."""
         total = self._collection.count()
