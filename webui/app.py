@@ -36,7 +36,7 @@ from sentrysearch.highlights import SCORING_METHODS, rank_highlights
 from sentrysearch.local_embedder import LocalEmbedder
 from sentrysearch.store import SentryStore
 
-from webui import indexer_extra, sidecar
+from webui import indexer_extra, relink, sidecar
 from webui.faces import CLUSTER_THRESHOLDS, FACE_CLUSTER_THRESHOLD, cluster_faces
 
 
@@ -301,7 +301,7 @@ def _file_truly_gone(path: str) -> bool:
 _PRUNE_MAX_FRACTION = 0.5
 
 
-def _prune_missing_files() -> int:
+def _prune_missing_files(hold_probable_renames: bool = False) -> int:
     """Drop indexed clips whose file has vanished while its footage folder is
     still connected -- it was moved, renamed, or deleted after indexing, so the
     old path is a stale "ghost" entry that shows a dead, ungreyable card.
@@ -320,6 +320,14 @@ def _prune_missing_files() -> int:
     unreadable (slow spin-up, Full Disk Access not yet granted), not hundreds
     of hand-moved files. Every prune is logged to prune.log so a wrong sweep is
     diagnosable and the removed favorites/collections are recoverable by hand.
+
+    *hold_probable_renames* (startup) keeps any missing clip whose basename
+    still exists among not-yet-indexed files on disk: that pattern is a
+    renamed folder, and the clip's expensive derived data must survive until
+    the next re-index gets the chance to reconnect it. The re-index itself
+    passes False -- it runs the reconnect first, so whatever is still missing
+    afterwards really is gone (or was too ambiguous to trust) and pruning is
+    the correct end state.
     """
     connected = _connected_roots()
     if not connected:
@@ -335,6 +343,10 @@ def _prune_missing_files() -> int:
                 by_root[r].append(path)
                 break
 
+    # Built lazily on the first missing file: the disk walk costs nothing on
+    # the overwhelmingly common startup where nothing has moved.
+    unindexed_basenames: set[str] | None = None
+
     pruned_paths: list[str] = []
     for root, paths in by_root.items():
         if not paths:
@@ -346,6 +358,22 @@ def _prune_missing_files() -> int:
             print(f"[webui] prune skipped for {root}: folder not readable yet")
             continue
         gone = [path for path in paths if _file_truly_gone(path)]
+        if gone and hold_probable_renames:
+            if unindexed_basenames is None:
+                unindexed_basenames = {
+                    p.name.casefold() for p in relink.find_unindexed_files(connected)
+                }
+            held = [
+                path for path in gone
+                if Path(path).name.casefold() in unindexed_basenames
+            ]
+            if held:
+                print(
+                    f"[webui] prune held back {len(held)} clip(s) under {root}: "
+                    f"same-named files exist unindexed -- likely a renamed "
+                    f"folder; re-index will reconnect them"
+                )
+                gone = [path for path in gone if path not in set(held)]
         if not gone:
             continue
         # Refuse a sweep that empties (most of) a root in one go: that reads as
@@ -386,6 +414,117 @@ def _log_pruned(paths: list[str]) -> None:
                 fh.write(f"{stamp}\t{path}\n")
     except Exception:  # noqa: BLE001 - logging must never block the prune
         pass
+
+
+# Renamed roots this process auto-followed, oldest first, exposed via
+# /api/status so the page can tell the user their folder path updated itself.
+RENAMED_ROOTS: list[dict] = []
+
+# A tracked folder directly under /Volumes IS a drive: when it goes missing,
+# an unplugged drive and a renamed drive look identical from here (both leave
+# /Volumes readable), and a mounted backup clone could then pass validation
+# and hijack the whole library onto the wrong disk. Folders deeper than one
+# level are safe: their drive is still mounted, so a missing path really was
+# renamed or moved.
+_VOLUMES_DIR = Path("/Volumes")
+
+
+def _relocation_sample(root: Path, k: int = 8) -> list[tuple[str, Path]]:
+    """Up to *k* indexed (path, relative-path) samples spread across *root*,
+    used to test whether a candidate folder holds the same files."""
+    under = sorted(p for p in sidecar.list_paths() if _is_within(Path(p), root))
+    if not under:
+        return []
+    step = max(1, len(under) // k)
+    picked = under[::step][:k]
+    return [(p, Path(p).relative_to(root)) for p in picked]
+
+
+def _relocation_content_ok(samples: list[tuple[str, Path]], candidate: Path) -> bool:
+    """Content-verify a candidate folder against up to two sampled clips: the
+    file at the same relative spot must probe to the same duration and
+    fingerprint the library recorded. Structure alone (same names in the same
+    places) could be a different shoot with the same card layout."""
+    checked = 0
+    for old_path, rel in samples:
+        if checked >= 2:
+            break
+        row = sidecar.get_file(old_path)
+        if not row:
+            continue
+        try:
+            meta = indexer_extra.probe_metadata(candidate / rel)
+        except Exception:  # noqa: BLE001 - unreadable candidate file: not a match
+            return False
+        if not relink._fingerprints_match(row, meta, allow_date_fallback=True):
+            return False
+        checked += 1
+    return checked > 0
+
+
+def _relocate_missing_roots() -> list[tuple[str, str]]:
+    """Follow tracked footage folders that were renamed or moved on the same
+    drive, re-pointing the folder list and every stored record -- so a rename
+    never strands the library. Returns the (old, new) pairs followed.
+
+    A root qualifies only when its own path is gone but the folder holding it
+    is still readable (the drive is mounted; an unplugged drive fails this and
+    is left alone, exactly like before). The new location must be the ONE
+    sibling folder that contains the indexed files at their same relative
+    paths, with sampled clips content-verified -- anything ambiguous is left
+    for the user, and behaves exactly as it does today.
+    """
+    global FOOTAGE_ROOTS, FOOTAGE_ROOT
+    followed: list[tuple[str, str]] = []
+    for root in list(FOOTAGE_ROOTS):
+        try:
+            if root.is_dir():
+                continue
+            parent = root.parent
+            if parent == root or parent == _VOLUMES_DIR:
+                continue
+            if not parent.is_dir() or not _root_readable(parent):
+                continue
+            samples = _relocation_sample(root)
+            if not samples:
+                # Nothing indexed under it: nothing to preserve, and nothing
+                # to validate a candidate against.
+                continue
+            candidates = []
+            for sib in sorted(parent.iterdir()):
+                try:
+                    if not sib.is_dir():
+                        continue
+                except OSError:
+                    continue
+                if all((sib / rel).is_file() for _, rel in samples):
+                    candidates.append(sib)
+            if len(candidates) != 1:
+                continue
+            new_root = candidates[0]
+            if not _relocation_content_ok(samples, new_root):
+                continue
+            pairs = sidecar.rename_under_root(str(root), str(new_root))
+            if state.store is not None:
+                for old, new in pairs:
+                    try:
+                        state.store.rename_file(old, new)
+                    except Exception:  # noqa: BLE001 - vectors best-effort per file
+                        pass
+            # The new location may already be tracked (the user re-added the
+            # renamed folder by hand): swapping then deduping collapses the
+            # two entries instead of listing the folder twice.
+            kept = [new_root if r == root else r for r in FOOTAGE_ROOTS]
+            FOOTAGE_ROOTS = _dedupe_roots(kept)
+            FOOTAGE_ROOT = FOOTAGE_ROOTS[0]
+            _save_footage_roots(FOOTAGE_ROOTS)
+            followed.append((str(root), str(new_root)))
+            print(f"[webui] followed renamed folder: {root} -> {new_root}")
+        except Exception as exc:  # noqa: BLE001 - one root must not wedge the rest
+            print(f"[webui] rename-follow skipped for {root}: {exc}")
+    if followed:
+        RENAMED_ROOTS.extend({"from": a, "to": b} for a, b in followed)
+    return followed
 
 
 def _add_footage_root(candidate: Path) -> tuple[str, bool]:
@@ -540,11 +679,20 @@ async def lifespan(app: FastAPI):
     sidecar.init_db()
     state.embedder = LocalEmbedder(MODEL)
     state.store = SentryStore(backend="local", model=MODEL)
+    # Follow tracked folders that were renamed/moved on a still-mounted drive
+    # BEFORE the prune below can see their clips as missing: the whole library
+    # under a renamed root re-points in seconds, nothing re-processes.
+    try:
+        _relocate_missing_roots()
+    except Exception as exc:  # noqa: BLE001 - never block startup on cleanup
+        print(f"[webui] rename-follow skipped: {exc}")
     # Clear out "ghost" clips whose file was moved/renamed/deleted while their
     # drive stayed connected, so a restart tidies stale cards without waiting
-    # for a full re-index. Clips on an unplugged drive are left alone.
+    # for a full re-index. Clips on an unplugged drive are left alone, and so
+    # is anything that looks like a renamed folder (same names still on disk,
+    # unindexed) -- the next re-index reconnects those instead of losing them.
     try:
-        gone = _prune_missing_files()
+        gone = _prune_missing_files(hold_probable_renames=True)
         if gone:
             print(f"[webui] pruned {gone} moved/deleted clip(s) from the index")
     except Exception as exc:  # noqa: BLE001 - never block startup on cleanup
@@ -2855,6 +3003,9 @@ def status() -> dict:
         "sidecar": sidecar.counts(),
         "faces": sidecar.face_counts(),
         "reindex": state.reindex_status,
+        # Folder renames this server followed automatically, so the page can
+        # mention it once -- the user's one chance to notice a wrong guess.
+        "renamed_roots": RENAMED_ROOTS,
     }
 
 
@@ -2970,10 +3121,46 @@ def _run_reindex() -> None:
             max_seconds = _max_index_seconds()
             force_paths = set(sidecar.list_force_index())
 
-            # Prune ghosts first: clips whose file was moved/renamed/deleted
-            # while their drive stayed connected. They can never resolve at the
-            # old path, so drop them before re-indexing pulls the file in at its
-            # new location. Offline-drive clips are untouched.
+            # Reconnect before cleaning: a renamed root is followed whole, then
+            # renamed/moved clips are matched back to their records, and only
+            # what still can't be found gets pruned. Order matters -- pruning
+            # first would destroy the derived data a reconnect preserves, and
+            # the scene pass after would re-embed everything from scratch.
+            state.reindex_status.update(
+                stage="vectors", done=0, total=0, message="finding renamed folders"
+            )
+            try:
+                _relocate_missing_roots()
+            except Exception:  # noqa: BLE001 - reconnects are best-effort
+                pass
+            state.reindex_status.update(
+                stage="vectors", done=0, total=0, message="finding moved clips"
+            )
+            try:
+                def _relink_progress(done: int, total: int) -> None:
+                    state.reindex_status.update(
+                        stage="vectors", done=done, total=total,
+                        message="finding moved clips",
+                    )
+
+                # Readable roots only: a half-mounted drive's clips all look
+                # missing, and relinking them onto same-content copies under
+                # another root would strand the real files when it recovers.
+                readable = [r for r in _connected_roots() if _root_readable(r)]
+                moved = relink.relink_moved_files(
+                    state.store, readable,
+                    file_gone=_file_truly_gone, progress_cb=_relink_progress,
+                )
+                if moved:
+                    print(f"[webui] reconnected {moved} moved/renamed clip(s)")
+            except Exception:  # noqa: BLE001 - reconnects are best-effort
+                pass
+
+            # Prune ghosts: clips whose file was moved/renamed/deleted while
+            # their drive stayed connected and that the reconnect above could
+            # not (safely) match. They can never resolve at the old path, so
+            # drop them before re-indexing pulls the file in at its new
+            # location. Offline-drive clips are untouched.
             state.reindex_status.update(
                 stage="vectors", done=0, total=0, message="clearing moved clips"
             )

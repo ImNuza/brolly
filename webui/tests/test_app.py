@@ -17,6 +17,8 @@ seeded here never touch the real ~/.sentrysearch/broll_data.
 from __future__ import annotations
 
 import importlib
+import json
+import os
 from pathlib import Path
 
 import pytest
@@ -60,12 +62,19 @@ class FakeStore:
         # tests can assert which clips the endpoint dropped from the vector
         # store. The real SentryStore.remove_file deletes a file's vectors.
         self.removed_files: list[str] = []
+        self.renamed_files: list[tuple[str, str]] = []
 
     def search(self, query_embedding: list[float], n_results: int = 5) -> list[dict]:
         return self._hits[:n_results]
 
     def remove_file(self, source_file: str) -> int:
         self.removed_files.append(source_file)
+        return 1
+
+    def rename_file(self, old_path: str, new_path: str) -> int:
+        # Records every (old, new) pair, so rename-recovery tests can assert
+        # which clips' vectors the code re-pointed.
+        self.renamed_files.append((old_path, new_path))
         return 1
 
     def get_chunk_embedding(self, source_file: str, start_time: float) -> list[float] | None:
@@ -5889,3 +5898,193 @@ class TestApiIndexOne:
         data = resp.json()
         assert data["ok"] is False
         assert "message" in data
+
+
+# ---------------------------------------------------------------------------
+# Rename recovery: following renamed roots, holding back probable renames
+# ---------------------------------------------------------------------------
+
+
+def _fake_probe_ok(monkeypatch, app_module, fingerprint=None):
+    """Make every content probe report the fingerprint the tests seed rows
+    with, standing in for ffprobe/ffmpeg on files that are empty stubs."""
+    meta = {"duration": 12.0, "width": 1920, "height": 1080,
+            "captured_at": "2026-07-01T10:00:00", "captured_approx": 0,
+            "phash": "aaaa111122223333"}
+    meta.update(fingerprint or {})
+    monkeypatch.setattr(
+        app_module.indexer_extra, "probe_metadata", lambda path: dict(meta)
+    )
+
+
+def _seed_indexed(sidecar, path, folder):
+    sidecar.upsert_file(
+        str(path), folder=folder, duration=12.0,
+        captured_at="2026-07-01T10:00:00", width=1920, height=1080,
+        phash="aaaa111122223333",
+    )
+
+
+class TestRelocateMissingRoots:
+    def _second_root(self, app_module, tmp_path, isolated_data_dir):
+        """Add a second tracked root with two indexed clips on disk."""
+        shoot = tmp_path / "shootA"
+        (shoot / "day1").mkdir(parents=True)
+        (shoot / "day1" / "C1.MP4").write_bytes(b"")
+        (shoot / "C2.MP4").write_bytes(b"")
+        assert app_module._add_footage_root(shoot)[0] == "added"
+        _seed_indexed(isolated_data_dir, shoot / "day1" / "C1.MP4", "day1")
+        _seed_indexed(isolated_data_dir, shoot / "C2.MP4", ".")
+        return shoot
+
+    def test_renamed_root_is_followed_whole(
+        self, app_module, isolated_data_dir, tmp_path, monkeypatch
+    ):
+        shoot = self._second_root(app_module, tmp_path, isolated_data_dir)
+        store = FakeStore([])
+        monkeypatch.setattr(app_module.state, "store", store)
+        _fake_probe_ok(monkeypatch, app_module)
+        new = tmp_path / "shootB"
+        os.rename(shoot, new)
+
+        followed = app_module._relocate_missing_roots()
+
+        assert followed == [(str(shoot), str(new))]
+        assert new in app_module.FOOTAGE_ROOTS
+        assert shoot not in app_module.FOOTAGE_ROOTS
+        # Every stored record moved; folder labels stayed relative.
+        assert isolated_data_dir.has_file(str(new / "day1" / "C1.MP4"))
+        assert not isolated_data_dir.has_file(str(shoot / "day1" / "C1.MP4"))
+        assert isolated_data_dir.get_file(str(new / "day1" / "C1.MP4"))["folder"] == "day1"
+        assert sorted(store.renamed_files) == [
+            (str(shoot / "C2.MP4"), str(new / "C2.MP4")),
+            (str(shoot / "day1" / "C1.MP4"), str(new / "day1" / "C1.MP4")),
+        ]
+        # The follow is persisted and reported for the one-time page notice.
+        assert app_module.RENAMED_ROOTS[-1] == {"from": str(shoot), "to": str(new)}
+        saved = json.loads(app_module.ROOTS_FILE.read_text())
+        assert str(new) in saved and str(shoot) not in saved
+
+    def test_status_reports_followed_renames(
+        self, app_module, isolated_data_dir, tmp_path, monkeypatch, client
+    ):
+        shoot = self._second_root(app_module, tmp_path, isolated_data_dir)
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+        _fake_probe_ok(monkeypatch, app_module)
+        new = tmp_path / "shootB"
+        os.rename(shoot, new)
+        app_module._relocate_missing_roots()
+
+        resp = client.get("/api/status")
+
+        assert resp.status_code == 200
+        assert {"from": str(shoot), "to": str(new)} in resp.json()["renamed_roots"]
+
+    def test_unplugged_drive_is_left_alone(
+        self, app_module, isolated_data_dir, tmp_path, monkeypatch
+    ):
+        """A root whose parent folder is gone too is an unplugged drive, not
+        a rename: nothing moves, nothing is dropped."""
+        gone_parent = tmp_path / "drive" / "shootA"
+        gone_parent.mkdir(parents=True)
+        assert app_module._add_footage_root(gone_parent)[0] == "added"
+        _seed_indexed(isolated_data_dir, gone_parent / "C1.MP4", ".")
+        import shutil as _sh
+        _sh.rmtree(tmp_path / "drive")
+
+        assert app_module._relocate_missing_roots() == []
+        assert gone_parent in app_module.FOOTAGE_ROOTS
+        assert isolated_data_dir.has_file(str(gone_parent / "C1.MP4"))
+
+    def test_volume_roots_never_auto_follow(
+        self, app_module, isolated_data_dir, tmp_path, monkeypatch
+    ):
+        """A tracked folder directly under /Volumes IS a drive: unplugged and
+        renamed look identical there, and a mounted backup clone could pass
+        validation -- so it is deliberately left for the user."""
+        volumes = tmp_path / "Volumes"
+        drive = volumes / "ShootDrive"
+        drive.mkdir(parents=True)
+        (drive / "C1.MP4").write_bytes(b"")
+        assert app_module._add_footage_root(drive)[0] == "added"
+        _seed_indexed(isolated_data_dir, drive / "C1.MP4", ".")
+        monkeypatch.setattr(app_module, "_VOLUMES_DIR", volumes)
+        _fake_probe_ok(monkeypatch, app_module)
+        os.rename(drive, volumes / "RenamedDrive")
+
+        assert app_module._relocate_missing_roots() == []
+        assert drive in app_module.FOOTAGE_ROOTS
+
+    def test_two_matching_siblings_are_ambiguous(
+        self, app_module, isolated_data_dir, tmp_path, monkeypatch
+    ):
+        shoot = self._second_root(app_module, tmp_path, isolated_data_dir)
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+        _fake_probe_ok(monkeypatch, app_module)
+        new = tmp_path / "shootB"
+        os.rename(shoot, new)
+        # A second sibling with the same relative layout (a hand copy).
+        twin = tmp_path / "shootC"
+        (twin / "day1").mkdir(parents=True)
+        (twin / "day1" / "C1.MP4").write_bytes(b"")
+        (twin / "C2.MP4").write_bytes(b"")
+
+        assert app_module._relocate_missing_roots() == []
+        assert shoot in app_module.FOOTAGE_ROOTS
+
+    def test_follow_dedupes_when_user_already_added_new_path(
+        self, app_module, isolated_data_dir, tmp_path, monkeypatch
+    ):
+        shoot = self._second_root(app_module, tmp_path, isolated_data_dir)
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+        _fake_probe_ok(monkeypatch, app_module)
+        new = tmp_path / "shootB"
+        os.rename(shoot, new)
+        assert app_module._add_footage_root(new)[0] == "added"
+
+        app_module._relocate_missing_roots()
+
+        assert app_module.FOOTAGE_ROOTS.count(new) == 1
+        assert shoot not in app_module.FOOTAGE_ROOTS
+
+
+class TestPruneHoldsProbableRenames:
+    def test_startup_prune_spares_renamed_looking_clips(
+        self, app_module, isolated_data_dir, footage_root, monkeypatch
+    ):
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+        old = footage_root / "day 4" / "C1.MP4"
+        _seed_indexed(isolated_data_dir, old, "day 4")
+        moved = footage_root / "day4 final" / "C1.MP4"
+        moved.parent.mkdir(parents=True)
+        moved.write_bytes(b"")
+
+        assert app_module._prune_missing_files(hold_probable_renames=True) == 0
+        assert isolated_data_dir.has_file(str(old))
+
+    def test_reindex_prune_still_clears_them(
+        self, app_module, isolated_data_dir, footage_root, monkeypatch
+    ):
+        """The re-index runs the reconnect first, so its prune pass (the
+        default, no hold) may clear what the reconnect chose not to touch."""
+        store = FakeStore([])
+        monkeypatch.setattr(app_module.state, "store", store)
+        old = footage_root / "day 4" / "C1.MP4"
+        _seed_indexed(isolated_data_dir, old, "day 4")
+        moved = footage_root / "day4 final" / "C1.MP4"
+        moved.parent.mkdir(parents=True)
+        moved.write_bytes(b"")
+
+        assert app_module._prune_missing_files() == 1
+        assert not isolated_data_dir.has_file(str(old))
+        assert store.removed_files == [str(old)]
+
+    def test_truly_deleted_clips_still_prune_at_startup(
+        self, app_module, isolated_data_dir, footage_root, monkeypatch
+    ):
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+        gone = footage_root / "day 4" / "C1.MP4"
+        _seed_indexed(isolated_data_dir, gone, "day 4")
+
+        assert app_module._prune_missing_files(hold_probable_renames=True) == 1
+        assert not isolated_data_dir.has_file(str(gone))
