@@ -21,11 +21,24 @@ import pytest
 
 pytest.importorskip("AppKit")
 
-os.environ.setdefault("SHELF_FILE", "/tmp/shelf-test-placeholder.mp4")
-os.environ.setdefault("SHELF_X", "100")
-os.environ.setdefault("SHELF_Y", "100")
+# Satisfy the import-time contract, then remove whatever this module added:
+# pytest collection imports every test file into ONE process, so a leftover
+# SHELF_FILE here would leak into os.environ and poison test_app.py's spawn-env
+# assertions (the /api/shelf handler builds the child env from os.environ).
+_placeholder_keys = []
+for _key, _val in (
+    ("SHELF_FILE", "/tmp/shelf-test-placeholder.mp4"),
+    ("SHELF_X", "100"),
+    ("SHELF_Y", "100"),
+):
+    if _key not in os.environ:
+        os.environ[_key] = _val
+        _placeholder_keys.append(_key)
 
 from webui import shelf  # noqa: E402 - needs the env contract above
+
+for _key in _placeholder_keys:
+    del os.environ[_key]
 
 
 # The real two-display arrangement this feature was debugged on: a laptop

@@ -17,6 +17,7 @@ seeded here never touch the real ~/.sentrysearch/broll_data.
 from __future__ import annotations
 
 import importlib
+import json
 import math
 from pathlib import Path
 
@@ -2990,6 +2991,492 @@ class TestApiShelf:
         assert resp.status_code == 422
         assert spawned == []
 
+    # -- batch hand-off: a `files` list drags several selected cards at once --
+
+    def test_files_list_carries_exactly_the_validated_list(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """A batch drag sends SHELF_FILES (a JSON array of the resolved, footage-
+        validated paths) and no SHELF_FILE, so shelf.py hands off the whole set
+        on one dragging session."""
+        c1 = footage_root / "a.mp4"
+        c2 = footage_root / "b.mp4"
+        for c in (c1, c2):
+            c.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+
+        resp = client.post(
+            "/api/shelf",
+            json={"files": [str(c1), str(c2)], "x": 10.0, "y": 20.0},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["ok"] is True
+        assert len(spawned) == 1
+        env = spawned[0]["env"]
+        assert json.loads(env["SHELF_FILES"]) == [str(c1.resolve()), str(c2.resolve())]
+        # The single-file env vars are absent: the batch path is chosen wholesale.
+        assert "SHELF_FILE" not in env
+        assert env["SHELF_X"] == "10.0"
+        assert env["SHELF_Y"] == "20.0"
+
+    def test_files_wins_over_file_when_both_present(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """When a body carries both `file` and a non-empty `files`, `files`
+        wins (shelf.py's SHELF_FILES-over-SHELF_FILE precedence), so the legacy
+        field is ignored rather than sent alongside."""
+        legacy = footage_root / "legacy.mp4"
+        batch = footage_root / "batch.mp4"
+        for c in (legacy, batch):
+            c.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+
+        resp = client.post(
+            "/api/shelf",
+            json={"file": str(legacy), "files": [str(batch)], "x": 1.0, "y": 2.0},
+        )
+
+        assert resp.status_code == 200
+        env = spawned[0]["env"]
+        assert json.loads(env["SHELF_FILES"]) == [str(batch.resolve())]
+        assert "SHELF_FILE" not in env
+
+    def test_empty_files_falls_back_to_the_single_file(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """An empty (or all-blank) `files` list is not a batch, so the handler
+        falls back to the legacy single `file` and sends SHELF_FILE as before."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+
+        resp = client.post(
+            "/api/shelf",
+            json={"file": str(clip), "files": [], "x": 1.0, "y": 2.0},
+        )
+
+        assert resp.status_code == 200
+        env = spawned[0]["env"]
+        assert env["SHELF_FILE"] == str(clip.resolve())
+        assert env["SHELF_LABEL"] == "clip.mp4"
+        assert "SHELF_FILES" not in env
+
+    def test_neither_file_nor_files_returns_400_and_spawns_nothing(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """A body with no usable path in either field is a bad request, refused
+        before any process spawns."""
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+
+        resp = client.post("/api/shelf", json={"x": 1.0, "y": 2.0})
+
+        assert resp.status_code == 400
+        assert spawned == []
+
+    def test_mixed_valid_and_outside_root_files_rejected_wholesale(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """One clip outside the footage folder fails the WHOLE batch (403),
+        exactly as the single-file guard does, and nothing spawns: a batch is
+        all-or-nothing, never a partial hand-off."""
+        good = footage_root / "good.mp4"
+        good.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+
+        resp = client.post(
+            "/api/shelf",
+            json={"files": [str(good), "/etc/passwd"], "x": 1.0, "y": 2.0},
+        )
+
+        assert resp.status_code == 403
+        assert spawned == []
+
+    def test_mixed_valid_and_missing_files_rejected_wholesale(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """A missing clip under the footage root fails the whole batch (404),
+        the same 404 the single-file drag returned, and nothing spawns."""
+        good = footage_root / "good.mp4"
+        good.write_bytes(b"fake video bytes")
+        missing = footage_root / "gone.mp4"  # never created
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+
+        resp = client.post(
+            "/api/shelf",
+            json={"files": [str(good), str(missing)], "x": 1.0, "y": 2.0},
+        )
+
+        assert resp.status_code == 404
+        assert spawned == []
+
+    def test_batch_cross_origin_request_is_refused(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """The cross-origin guard runs before the file-set is even chosen, so a
+        batch drag from a foreign Origin is refused just like a single one."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+
+        resp = client.post(
+            "/api/shelf",
+            json={"files": [str(clip)], "x": 1.0, "y": 2.0},
+            headers={"Origin": "https://evil.example"},
+        )
+
+        assert resp.status_code == 403
+        assert spawned == []
+
+
+# ---------------------------------------------------------------------------
+# /api/capcut: hand an explicit clip selection to a closed CapCut project's
+# media panel (webui/capcut.py). The engine is unit-tested in test_capcut.py;
+# here we cover only the HTTP wiring: draft/path validation, error mapping, and
+# the cross-origin guard. capcut.list_projects / send_clips / restore_last_backup
+# are monkeypatched so no real CapCut library on the machine is ever touched.
+# ---------------------------------------------------------------------------
+
+
+def _fake_capcut_projects(*paths):
+    """A capcut.list_projects() return value for the given draft paths, shaped
+    like the real one (name, path, open, modified)."""
+    return [
+        {"name": Path(p).name, "path": p, "open": False, "modified": 0.0}
+        for p in paths
+    ]
+
+
+class TestApiCapcutProjects:
+    def test_lists_projects(self, app_module, client, monkeypatch):
+        projects = _fake_capcut_projects("/drafts/One", "/drafts/Two")
+        monkeypatch.setattr(app_module.capcut, "list_projects", lambda: projects)
+
+        resp = client.get("/api/capcut/projects")
+
+        assert resp.status_code == 200
+        assert resp.json() == {"projects": projects}
+
+    def test_capcut_error_becomes_500(self, app_module, client, monkeypatch):
+        """A missing/unreadable CapCut library (CapCutError) surfaces as a 500
+        whose detail the UI shows verbatim."""
+        def boom():
+            raise app_module.capcut.CapCutError("CapCut is not installed")
+        monkeypatch.setattr(app_module.capcut, "list_projects", boom)
+
+        resp = client.get("/api/capcut/projects")
+
+        assert resp.status_code == 500
+        assert "not installed" in resp.json()["detail"]
+
+    def test_cross_origin_refused(self, app_module, client, monkeypatch):
+        monkeypatch.setattr(app_module.capcut, "list_projects", lambda: [])
+
+        resp = client.get(
+            "/api/capcut/projects", headers={"Origin": "https://evil.example"}
+        )
+
+        assert resp.status_code == 403
+
+
+class TestApiCapcutSend:
+    def _clip(self, footage_root, name="clip.mp4"):
+        clip = footage_root / name
+        clip.write_bytes(b"fake video bytes")
+        return clip
+
+    def _guard_send(self, app_module, monkeypatch):
+        """Install a send_clips that fails if called, for the tests that must
+        reject before anything is written."""
+        called = []
+        def must_not_send(*a, **k):
+            called.append((a, k))
+            raise AssertionError("send_clips must not be called")
+        monkeypatch.setattr(app_module.capcut, "send_clips", must_not_send)
+        return called
+
+    def test_success_returns_send_clips_result_verbatim(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        clip = self._clip(footage_root)
+        draft = "/drafts/My Project"
+        monkeypatch.setattr(
+            app_module.capcut, "list_projects",
+            lambda: _fake_capcut_projects(draft),
+        )
+        result = {
+            "added": [str(clip.resolve())], "skipped": [],
+            "backup": "/data/capcut_backups/My Project/x", "panel_count": 3,
+        }
+        seen = {}
+        def fake_send(d, files):
+            seen["draft"], seen["files"] = d, files
+            return result
+        monkeypatch.setattr(app_module.capcut, "send_clips", fake_send)
+
+        resp = client.post(
+            "/api/capcut/send", json={"draft": draft, "files": [str(clip)]}
+        )
+
+        assert resp.status_code == 200
+        assert resp.json() == result
+        # The engine is handed the validated draft and the resolved footage path.
+        assert seen["draft"] == draft
+        assert seen["files"] == [str(clip.resolve())]
+
+    def test_draft_not_in_list_returns_404(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """A draft path CapCut does not list is refused with 404 (this also
+        blocks a hand-crafted path from steering a write), and nothing is
+        sent."""
+        clip = self._clip(footage_root)
+        monkeypatch.setattr(
+            app_module.capcut, "list_projects",
+            lambda: _fake_capcut_projects("/drafts/Other"),
+        )
+        called = self._guard_send(app_module, monkeypatch)
+
+        resp = client.post(
+            "/api/capcut/send", json={"draft": "/drafts/Nope", "files": [str(clip)]}
+        )
+
+        assert resp.status_code == 404
+        assert "not there" in resp.json()["detail"]
+        assert called == []
+
+    def test_open_draft_returns_409(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        clip = self._clip(footage_root)
+        draft = "/drafts/Open One"
+        monkeypatch.setattr(
+            app_module.capcut, "list_projects",
+            lambda: _fake_capcut_projects(draft),
+        )
+        def boom(d, files):
+            raise app_module.capcut.DraftOpenError("open in the editor")
+        monkeypatch.setattr(app_module.capcut, "send_clips", boom)
+
+        resp = client.post(
+            "/api/capcut/send", json={"draft": draft, "files": [str(clip)]}
+        )
+
+        assert resp.status_code == 409
+        assert "open in CapCut" in resp.json()["detail"]
+
+    def test_value_error_returns_400(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        clip = self._clip(footage_root)
+        draft = "/drafts/One"
+        monkeypatch.setattr(
+            app_module.capcut, "list_projects",
+            lambda: _fake_capcut_projects(draft),
+        )
+        def boom(d, files):
+            raise ValueError("Clip file does not exist: whatever.mp4")
+        monkeypatch.setattr(app_module.capcut, "send_clips", boom)
+
+        resp = client.post(
+            "/api/capcut/send", json={"draft": draft, "files": [str(clip)]}
+        )
+
+        assert resp.status_code == 400
+        assert "does not exist" in resp.json()["detail"]
+
+    def test_capcut_error_returns_500(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        clip = self._clip(footage_root)
+        draft = "/drafts/One"
+        monkeypatch.setattr(
+            app_module.capcut, "list_projects",
+            lambda: _fake_capcut_projects(draft),
+        )
+        def boom(d, files):
+            raise app_module.capcut.CapCutError("This CapCut version stores projects differently")
+        monkeypatch.setattr(app_module.capcut, "send_clips", boom)
+
+        resp = client.post(
+            "/api/capcut/send", json={"draft": draft, "files": [str(clip)]}
+        )
+
+        assert resp.status_code == 500
+        assert "differently" in resp.json()["detail"]
+
+    def test_empty_files_returns_400(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        called = self._guard_send(app_module, monkeypatch)
+        monkeypatch.setattr(
+            app_module.capcut, "list_projects",
+            lambda: _fake_capcut_projects("/drafts/One"),
+        )
+
+        resp = client.post(
+            "/api/capcut/send", json={"draft": "/drafts/One", "files": []}
+        )
+
+        assert resp.status_code == 400
+        assert called == []
+
+    def test_file_outside_footage_returns_403(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """Every clip path goes through _safe_media_path first; one outside the
+        footage folder fails the request (403) before the draft is resolved or
+        anything is sent."""
+        called = self._guard_send(app_module, monkeypatch)
+        monkeypatch.setattr(
+            app_module.capcut, "list_projects",
+            lambda: _fake_capcut_projects("/drafts/One"),
+        )
+
+        resp = client.post(
+            "/api/capcut/send", json={"draft": "/drafts/One", "files": ["/etc/passwd"]}
+        )
+
+        assert resp.status_code == 403
+        assert called == []
+
+    def test_missing_file_under_root_returns_404(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        called = self._guard_send(app_module, monkeypatch)
+        monkeypatch.setattr(
+            app_module.capcut, "list_projects",
+            lambda: _fake_capcut_projects("/drafts/One"),
+        )
+        missing = footage_root / "gone.mp4"  # never created
+
+        resp = client.post(
+            "/api/capcut/send", json={"draft": "/drafts/One", "files": [str(missing)]}
+        )
+
+        assert resp.status_code == 404
+        assert called == []
+
+    def test_mixed_valid_and_invalid_files_rejected_wholesale(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """A batch with one bad path fails entirely (403), never a partial
+        send, mirroring /api/export."""
+        good = self._clip(footage_root, "good.mp4")
+        called = self._guard_send(app_module, monkeypatch)
+        monkeypatch.setattr(
+            app_module.capcut, "list_projects",
+            lambda: _fake_capcut_projects("/drafts/One"),
+        )
+
+        resp = client.post(
+            "/api/capcut/send",
+            json={"draft": "/drafts/One", "files": [str(good), "/etc/passwd"]},
+        )
+
+        assert resp.status_code == 403
+        assert called == []
+
+    def test_cross_origin_refused(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        clip = self._clip(footage_root)
+        called = self._guard_send(app_module, monkeypatch)
+        monkeypatch.setattr(
+            app_module.capcut, "list_projects",
+            lambda: _fake_capcut_projects("/drafts/One"),
+        )
+
+        resp = client.post(
+            "/api/capcut/send",
+            json={"draft": "/drafts/One", "files": [str(clip)]},
+            headers={"Origin": "https://evil.example"},
+        )
+
+        assert resp.status_code == 403
+        assert called == []
+
+
+class TestApiCapcutUndo:
+    def test_success_returns_restore_result_verbatim(
+        self, app_module, client, monkeypatch
+    ):
+        draft = "/drafts/One"
+        monkeypatch.setattr(
+            app_module.capcut, "list_projects",
+            lambda: _fake_capcut_projects(draft),
+        )
+        result = {"restored": True, "backup": "/b/x", "restored_files": ["draft_meta_info.json"]}
+        seen = {}
+        def fake_restore(d):
+            seen["draft"] = d
+            return result
+        monkeypatch.setattr(app_module.capcut, "restore_last_backup", fake_restore)
+
+        resp = client.post("/api/capcut/undo", json={"draft": draft})
+
+        assert resp.status_code == 200
+        assert resp.json() == result
+        assert seen["draft"] == draft
+
+    def test_draft_not_in_list_returns_404(self, app_module, client, monkeypatch):
+        monkeypatch.setattr(
+            app_module.capcut, "list_projects",
+            lambda: _fake_capcut_projects("/drafts/Other"),
+        )
+        called = []
+        monkeypatch.setattr(
+            app_module.capcut, "restore_last_backup",
+            lambda *a, **k: called.append(1),
+        )
+
+        resp = client.post("/api/capcut/undo", json={"draft": "/drafts/Nope"})
+
+        assert resp.status_code == 404
+        assert called == []
+
+    def test_open_draft_returns_409(self, app_module, client, monkeypatch):
+        draft = "/drafts/Open"
+        monkeypatch.setattr(
+            app_module.capcut, "list_projects",
+            lambda: _fake_capcut_projects(draft),
+        )
+        def boom(d):
+            raise app_module.capcut.DraftOpenError("open in the editor")
+        monkeypatch.setattr(app_module.capcut, "restore_last_backup", boom)
+
+        resp = client.post("/api/capcut/undo", json={"draft": draft})
+
+        assert resp.status_code == 409
+        assert "open in CapCut" in resp.json()["detail"]
+
+    def test_cross_origin_refused(self, app_module, client, monkeypatch):
+        monkeypatch.setattr(
+            app_module.capcut, "list_projects",
+            lambda: _fake_capcut_projects("/drafts/One"),
+        )
+        called = []
+        monkeypatch.setattr(
+            app_module.capcut, "restore_last_backup",
+            lambda *a, **k: called.append(1),
+        )
+
+        resp = client.post(
+            "/api/capcut/undo",
+            json={"draft": "/drafts/One"},
+            headers={"Origin": "https://evil.example"},
+        )
+
+        assert resp.status_code == 403
+        assert called == []
+
 
 # ---------------------------------------------------------------------------
 # /api/collections: create, list, delete (M4.1)
@@ -5528,6 +6015,27 @@ class TestNullByteRejection:
         app_module._reject_null_byte("perfectly/ordinary/name.mp4")
 
 
+# ---------------------------------------------------------------------------
+# _run_reindex: the background re-index worker. The heal stage (re-linking
+# moved clips) runs BEFORE the vector pass; the tests below that aren't about
+# heal stub it via _stub_heal_moves so they stay hermetic, and the dedicated
+# heal tests further down exercise the stage itself.
+# ---------------------------------------------------------------------------
+
+
+def _stub_heal_moves(*args, **kwargs):
+    """An empty heal_moves result (nothing moved), matching heal.heal_moves's
+    return shape, so a reindex test that is not about heal can stand in for the
+    stage without scanning footage or reading the sidecar."""
+    return {
+        "healed": [],
+        "ambiguous": [],
+        "vanished_unmatched": [],
+        "scanned_candidates": 0,
+        "errors": [],
+    }
+
+
 def test_run_reindex_unloads_resident_model_before_indexing(monkeypatch):
     """The web server's resident search model is idle during a re-index (which
     spawns its own indexer process), so _run_reindex drops it first to avoid
@@ -5537,6 +6045,9 @@ def test_run_reindex_unloads_resident_model_before_indexing(monkeypatch):
 
     fake_embedder = MagicMock()
     monkeypatch.setattr(webui_app.state, "embedder", fake_embedder)
+    # The heal stage is covered by its own tests below; stub it so this reindex
+    # test never scans the real footage roots or reads the real sidecar.
+    monkeypatch.setattr(webui_app.heal, "heal_moves", _stub_heal_moves)
 
     # A subprocess that exits nonzero so the metadata/ocr/speech/faces stages
     # are skipped, keeping the test fast and offline.
@@ -5562,6 +6073,10 @@ def test_run_reindex_reopens_store_so_new_vectors_are_visible(monkeypatch):
     new_store = MagicMock()
     monkeypatch.setattr(webui_app.state, "store", old_store)
     monkeypatch.setattr(webui_app.state, "embedder", MagicMock())
+    # The heal stage is covered by its own tests below; stub it (state.store is
+    # a live mock here, so the real heal would otherwise run) to keep this test
+    # hermetic.
+    monkeypatch.setattr(webui_app.heal, "heal_moves", _stub_heal_moves)
 
     fake_proc = MagicMock()
     fake_proc.stdout = iter([])
@@ -5589,6 +6104,9 @@ def test_run_reindex_runs_enrichment_when_one_folder_fails(monkeypatch, tmp_path
     monkeypatch.setattr(webui_app, "FOOTAGE_ROOTS", [good, bad])
     monkeypatch.setattr(webui_app.state, "embedder", MagicMock())
     monkeypatch.setattr(webui_app, "SentryStore", lambda *a, **k: MagicMock())
+    # Heal has its own tests below; stub it so this one only exercises the
+    # enrichment-gating behavior it is about.
+    monkeypatch.setattr(webui_app.heal, "heal_moves", _stub_heal_moves)
 
     # First folder succeeds, second fails.
     returncodes = iter([0, 1])
@@ -5631,6 +6149,9 @@ def test_run_reindex_reports_error_when_no_folder_connected(monkeypatch, tmp_pat
     monkeypatch.setattr(webui_app, "FOOTAGE_ROOTS", [missing])
     monkeypatch.setattr(webui_app.state, "embedder", MagicMock())
     monkeypatch.setattr(webui_app, "SentryStore", lambda *a, **k: MagicMock())
+    # Heal has its own tests below; stub it here (it is not what this test is
+    # about, and with no connected folders it would no-op anyway).
+    monkeypatch.setattr(webui_app.heal, "heal_moves", _stub_heal_moves)
 
     def boom(*a, **k):
         raise AssertionError("the indexer must not run with no connected folders")
@@ -5640,6 +6161,155 @@ def test_run_reindex_reports_error_when_no_folder_connected(monkeypatch, tmp_pat
     webui_app._run_reindex()
 
     assert webui_app.state.reindex_status["message"].startswith("error")
+
+
+def _reindex_heal_harness(monkeypatch, webui_app, tmp_path, *, store):
+    """Wire a hermetic _run_reindex for the heal tests: one connected footage
+    root, a mock embedder, a *store* the caller chooses (a mock to run heal, or
+    None to skip it), a subprocess that "indexes" one folder cleanly, and
+    no-op enrichment stages. The caller installs its own heal.heal_moves and
+    subprocess.Popen where it needs to observe them."""
+    from unittest.mock import MagicMock
+
+    root = tmp_path / "footage"; root.mkdir()
+    monkeypatch.setattr(webui_app, "FOOTAGE_ROOTS", [root])
+    monkeypatch.setattr(webui_app.state, "embedder", MagicMock())
+    monkeypatch.setattr(webui_app.state, "store", store)
+    monkeypatch.setattr(webui_app, "SentryStore", lambda *a, **k: MagicMock())
+    for stage in ("_run_metadata_stage", "_run_ocr_stage", "_run_speech_stage", "_run_faces_stage"):
+        monkeypatch.setattr(webui_app, stage, lambda: None)
+
+
+def test_run_reindex_heals_moves_before_the_vector_stage(monkeypatch, tmp_path):
+    """The heal stage runs BEFORE the vector pass, so a moved clip is re-keyed
+    in place instead of re-embedded as new; its summary counts land in
+    reindex_status["heal"] in the agreed shape for /api/status to carry."""
+    from unittest.mock import MagicMock
+    from webui import app as webui_app
+
+    _reindex_heal_harness(monkeypatch, webui_app, tmp_path, store=MagicMock())
+
+    order = []
+
+    def fake_heal(store, sidecar, roots, progress_cb=None):
+        order.append("heal")
+        return {
+            "healed": [{"old": "/a.mp4", "new": "/b.mp4"}, {"old": "/c.mp4", "new": "/d.mp4"}],
+            "ambiguous": [{"old": "/e.mp4", "candidates": ["/f.mp4", "/g.mp4"]}],
+            "vanished_unmatched": ["/h.mp4"],
+            "scanned_candidates": 7,
+            "errors": [],
+        }
+    monkeypatch.setattr(webui_app.heal, "heal_moves", fake_heal)
+
+    def fake_popen(*a, **k):
+        order.append("vectors")
+        proc = MagicMock()
+        proc.stdout = iter([])
+        proc.returncode = 0
+        return proc
+    monkeypatch.setattr(webui_app.subprocess, "Popen", fake_popen)
+
+    try:
+        webui_app._run_reindex()
+
+        # Heal ran first, then the vector pass (the whole point of the ordering).
+        assert order and order[0] == "heal"
+        assert "vectors" in order
+        assert order.index("heal") < order.index("vectors")
+        # Counts are stored in the agreed shape (list lengths, not the lists).
+        assert webui_app.state.reindex_status["heal"] == {
+            "healed": 2, "ambiguous": 1, "vanished_unmatched": 1, "errors": 0,
+        }
+    finally:
+        webui_app.state.reindex_status.pop("heal", None)
+
+
+def test_run_reindex_survives_a_heal_failure(monkeypatch, tmp_path):
+    """A heal exception must not abort the reindex: the vector and enrichment
+    passes still run, the run finishes "done", and no heal summary is left."""
+    from unittest.mock import MagicMock
+    from webui import app as webui_app
+
+    root = tmp_path / "footage"; root.mkdir()
+    monkeypatch.setattr(webui_app, "FOOTAGE_ROOTS", [root])
+    monkeypatch.setattr(webui_app.state, "embedder", MagicMock())
+    monkeypatch.setattr(webui_app.state, "store", MagicMock())
+    monkeypatch.setattr(webui_app, "SentryStore", lambda *a, **k: MagicMock())
+    ran = []
+    for stage in ("_run_metadata_stage", "_run_ocr_stage", "_run_speech_stage", "_run_faces_stage"):
+        monkeypatch.setattr(webui_app, stage, lambda s=stage: ran.append(s))
+
+    def boom_heal(*a, **k):
+        raise RuntimeError("heal blew up")
+    monkeypatch.setattr(webui_app.heal, "heal_moves", boom_heal)
+
+    fake_proc = MagicMock(); fake_proc.stdout = iter([]); fake_proc.returncode = 0
+    monkeypatch.setattr(webui_app.subprocess, "Popen", lambda *a, **k: fake_proc)
+
+    try:
+        webui_app._run_reindex()
+
+        assert webui_app.state.reindex_status["message"] == "done"
+        assert ran == [
+            "_run_metadata_stage", "_run_ocr_stage", "_run_speech_stage", "_run_faces_stage",
+        ]
+        # A failed heal records no summary (the key was cleared at start).
+        assert "heal" not in webui_app.state.reindex_status
+    finally:
+        webui_app.state.reindex_status.pop("heal", None)
+
+
+def test_run_reindex_clears_a_stale_heal_summary_at_start(monkeypatch, tmp_path):
+    """A heal summary from a previous run must not linger. Reindex clears it at
+    the start, so this run's (empty) heal replaces the stale count rather than
+    /api/status showing yesterday's numbers."""
+    from unittest.mock import MagicMock
+    from webui import app as webui_app
+
+    _reindex_heal_harness(monkeypatch, webui_app, tmp_path, store=MagicMock())
+    monkeypatch.setattr(webui_app.heal, "heal_moves", _stub_heal_moves)
+
+    fake_proc = MagicMock(); fake_proc.stdout = iter([]); fake_proc.returncode = 0
+    monkeypatch.setattr(webui_app.subprocess, "Popen", lambda *a, **k: fake_proc)
+
+    # Seed a stale summary as if a previous run had healed 99 moves.
+    webui_app.state.reindex_status["heal"] = {
+        "healed": 99, "ambiguous": 5, "vanished_unmatched": 3, "errors": 1,
+    }
+
+    try:
+        webui_app._run_reindex()
+
+        assert webui_app.state.reindex_status["heal"] == {
+            "healed": 0, "ambiguous": 0, "vanished_unmatched": 0, "errors": 0,
+        }
+    finally:
+        webui_app.state.reindex_status.pop("heal", None)
+
+
+def test_run_reindex_skips_heal_when_store_is_none(monkeypatch, tmp_path):
+    """With no open store there is nothing to re-key against, so the heal stage
+    is skipped silently: heal_moves is never called and no summary is recorded,
+    while the rest of the reindex proceeds."""
+    from unittest.mock import MagicMock
+    from webui import app as webui_app
+
+    _reindex_heal_harness(monkeypatch, webui_app, tmp_path, store=None)
+
+    called = []
+    monkeypatch.setattr(webui_app.heal, "heal_moves", lambda *a, **k: called.append(1))
+
+    fake_proc = MagicMock(); fake_proc.stdout = iter([]); fake_proc.returncode = 0
+    monkeypatch.setattr(webui_app.subprocess, "Popen", lambda *a, **k: fake_proc)
+
+    try:
+        webui_app._run_reindex()
+
+        assert called == []  # skipped: no store to heal against
+        assert "heal" not in webui_app.state.reindex_status
+    finally:
+        webui_app.state.reindex_status.pop("heal", None)
 
 
 def test_reindex_endpoint_refuses_a_second_concurrent_run(app_module, client, monkeypatch):

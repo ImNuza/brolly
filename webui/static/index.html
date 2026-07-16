@@ -796,7 +796,7 @@
   .export-tray {
     position: fixed; left: 50%; bottom: 24px; z-index: 45;
     transform: translateX(-50%) translateY(120%);
-    display: flex; align-items: center; gap: 14px;
+    display: flex; align-items: center; flex-wrap: wrap; justify-content: center; gap: 14px;
     background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 14px;
     padding: 14px 18px; box-shadow: 0 30px 80px -30px rgba(0,0,0,0.9);
     transition: transform 0.28s cubic-bezier(0.2,0.7,0.2,1);
@@ -827,6 +827,40 @@
     cursor: pointer; transition: all 0.16s ease; flex: none;
   }
   .export-tray .et-clear:hover { color: var(--text); border-color: var(--accent); }
+
+  /* Drag-all handle: grab the whole staged selection and drag it out the same
+     native way a single card does (wireDragAll's dragend posts every staged
+     path to /api/shelf). Sits at the tray's left as a grab grip. */
+  .export-tray .et-drag-all {
+    flex: none; width: 34px; height: 34px; border-radius: 9px;
+    display: grid; place-items: center;
+    background: var(--bg-3); border: 1px solid var(--line-2); color: var(--muted);
+    cursor: grab; transition: all 0.16s ease;
+  }
+  .export-tray .et-drag-all:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+  .export-tray .et-drag-all:active { cursor: grabbing; }
+  .export-tray .et-drag-all.dragging { opacity: 0.55; }
+
+  /* Send-to-CapCut picker: reuses the enroll-overlay backdrop/card. Project
+     rows follow the collection-row grammar (rounded, accent hover); an open
+     draft is dimmed and inert with a close-it-first hint, since CapCut holds
+     the file and it can't be written safely underneath it. */
+  .capcut-list { display: flex; flex-direction: column; gap: 6px; max-height: 320px; overflow-y: auto; }
+  .capcut-empty { padding: 16px 12px; font-size: 12.5px; color: var(--muted); text-align: center; }
+  .capcut-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    width: 100%; text-align: left; font-family: var(--sans);
+    background: var(--bg-3); border: 1px solid var(--line); border-radius: 10px;
+    padding: 11px 14px; cursor: pointer; transition: all 0.16s ease;
+  }
+  .capcut-row:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .capcut-row .cc-info { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+  .capcut-row .cc-name { font-size: 14px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .capcut-row .cc-sub { font-family: var(--mono); font-size: 11px; color: var(--faint); }
+  .capcut-row .cc-state { font-family: var(--mono); font-size: 11px; color: var(--faint); flex: none; white-space: nowrap; }
+  .capcut-row.cc-open { cursor: default; opacity: 0.55; }
+  .capcut-row.cc-open:hover { border-color: var(--line); background: var(--bg-3); }
+  .capcut-row.cc-open .cc-state { color: var(--accent-2); }
 
   /* Collections sidebar: a slide-in panel listing Favorites + user collections */
   .sidebar-overlay {
@@ -1026,6 +1060,18 @@
     z-index: 60; opacity: 0; transition: all 0.28s ease; pointer-events: none;
   }
   .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  /* One inline action on a toast (the undo after a CapCut send). The toast is
+     pointer-events:none so it never blocks the page; the button re-enables
+     clicks on itself only (a none parent still lets an auto child be the
+     target). */
+  .toast-action {
+    pointer-events: auto; vertical-align: middle; margin-left: 14px;
+    font-family: var(--mono); font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase;
+    color: var(--accent-2); background: transparent;
+    border: 1px solid var(--line-2); border-radius: 7px; padding: 4px 10px;
+    cursor: pointer; transition: all 0.16s ease;
+  }
+  .toast-action:hover { color: var(--text); border-color: var(--accent); }
 
   ::selection { background: var(--accent); color: #1a0d05; }
   ::-webkit-scrollbar { width: 12px; }
@@ -1218,6 +1264,9 @@
   </div>
 
   <div class="export-tray" id="exportTray">
+    <div class="et-drag-all" id="etDragAll" draggable="true" title="Drag all staged clips into CapCut or Finder; a small chip finishes the drop">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="5" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="9" cy="19" r="1.6"/><circle cx="15" cy="5" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="15" cy="19" r="1.6"/></svg>
+    </div>
     <div class="et-count" id="etCount"><b>0</b> selected</div>
     <input id="etName" type="text" placeholder="export name..." autocomplete="off" title="Name of the destination folder" />
     <label class="et-copy-toggle" title="Copy files so the folder is portable, instead of linking to them in place">
@@ -1225,6 +1274,7 @@
       <span>Copy files (portable)</span>
     </label>
     <div class="et-acts">
+      <button class="btn" id="etCapcut" type="button" title="Add the staged clips to a CapCut project's media panel">Send to CapCut</button>
       <button class="btn primary" id="etFolder" type="button" title="Gather the selected clips into a folder to import into CapCut">Export folder</button>
       <button class="et-clear" id="etReveal" type="button" title="Reveal the last export in Finder" style="display:none;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></button>
     </div>
@@ -1293,6 +1343,17 @@
           </select>
         </div>
         <p class="idle-status" id="idleStatus">&nbsp;</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="enroll-overlay" id="capcutOverlay">
+    <div class="enroll-card capcut-card">
+      <h3>Send to CapCut</h3>
+      <p>Pick a project to add the staged clips to its media panel. This only adds media, your timeline and existing clips are left alone, and you can undo it right after.</p>
+      <div class="capcut-list" id="capcutList"></div>
+      <div class="enroll-acts">
+        <button class="btn" id="capcutCancel" type="button">Cancel</button>
       </div>
     </div>
   </div>
@@ -1388,6 +1449,28 @@
     clearTimeout(t._t); t._t = setTimeout(() => t.classList.remove("show"), 1900);
   }
 
+  // A toast that carries a single inline action (the undo after a CapCut
+  // send). Stays up longer than a plain toast so the action is reachable;
+  // clicking it dismisses the toast and runs the callback. A later plain
+  // toast() overwrites textContent, which drops the button, so nothing lingers.
+  function toastAction(msg, actionLabel, onAction) {
+    const t = $("toast");
+    t.textContent = msg;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "toast-action";
+    btn.textContent = actionLabel;
+    btn.addEventListener("click", () => {
+      clearTimeout(t._t);
+      t.classList.remove("show");
+      onAction();
+    });
+    t.appendChild(btn);
+    t.classList.add("show");
+    clearTimeout(t._t);
+    t._t = setTimeout(() => t.classList.remove("show"), 6000);
+  }
+
   // Recognized on-screen text and transcript segments are unconstrained
   // free-form text (unlike filenames elsewhere on this page), so they are
   // escaped before going into an innerHTML template. Covers both text-node
@@ -1454,6 +1537,11 @@
   // this flag suppresses the error panel after an explicit dismiss so it does
   // not reappear on the next status poll.
   let rxDismissed = false;
+  // True while THIS page is watching a run go from running to finished, so the
+  // finish transition can report the heal summary once. A plain status poll or
+  // a page load leaves it false, so an old heal count still sitting in the
+  // status never re-announces itself.
+  let wasReindexing = false;
 
   // Paint the five-stage stepper: stages before the current one are done, the
   // current one is active (or failed), later ones are pending.
@@ -1494,6 +1582,16 @@
     return m + ":" + (r < 10 ? "0" : "") + r.toFixed(1);
   }
 
+  // After a reindex, its status block carries a heal summary of clips that
+  // moved on disk and were re-linked to their index rows. Only the healed
+  // count surfaces, and only when at least one was re-linked: absent key or
+  // zero returns "" so nothing is shown.
+  function healNotice(rx) {
+    const n = rx && rx.heal && typeof rx.heal.healed === "number" ? rx.heal.healed : 0;
+    if (n <= 0) return "";
+    return n === 1 ? "1 moved clip re-linked" : n + " moved clips re-linked";
+  }
+
   async function refreshStatus() {
     try {
       const r = await fetch("/api/status"); const s = await r.json();
@@ -1507,6 +1605,7 @@
         && rx.message.indexOf("partial") === 0;
       if (rx.running) {
         rxDismissed = false;                  // a fresh run clears any prior dismissal
+        wasReindexing = true;                 // so the finish transition can report heals
         $("reindex").disabled = true;
         $("count").innerHTML = "indexing…";
         bar.hidden = false;
@@ -1565,6 +1664,7 @@
           ? ("Stopped during " + where + ": " + detail)
           : "It stopped before finishing. Your footage is untouched, so you can try again.";
         rxTrack = { stage: null, startT: 0, startDone: 0 };
+        wasReindexing = false;                // consumed: an error, no heal report
       } else if (isPartial && !rxDismissed) {
         // Some folders finished, some did not (a drive was unplugged, or a clip
         // could not be read). The library is up to date for the folders that
@@ -1583,11 +1683,16 @@
         renderSteps(null, false, true);       // every pass ran: show all done
         const detail = rx.message.slice("partial".length).replace(/^[:\s]+/, "").trim();
         $("rbHeading").textContent = "Finished, with some folders skipped";
-        $("rbSub").textContent = detail
+        const partialSub = detail
           ? (detail.charAt(0).toUpperCase() + detail.slice(1) +
              ". Reconnect any unplugged drive (or fix the clip) and Try again to finish them; the folders that updated are ready to search now.")
           : "Some folders could not be fully indexed. Try again to finish them.";
+        // A moved-clip re-link count rides along on the same notice when the
+        // heal pass matched any; nothing is added when it matched none.
+        const partialHeal = healNotice(rx);
+        $("rbSub").textContent = partialHeal ? (partialSub + " " + partialHeal + ".") : partialSub;
         rxTrack = { stage: null, startT: 0, startDone: 0 };
+        wasReindexing = false;                // consumed: reported in-bar above
       } else {
         $("reindex").disabled = false;
         $("count").innerHTML = "<b>" + s.indexed_clips + "</b> clips indexed";
@@ -1595,6 +1700,15 @@
         bar.classList.remove("rb-error");
         bar.classList.remove("rb-warn");
         rxTrack = { stage: null, startT: 0, startDone: 0 };
+        // A clean run just finished under this page's watch: if the heal pass
+        // re-linked any moved clips, say so once, on the running->done edge.
+        // A plain poll or page load has wasReindexing false, so the count
+        // sitting in the status afterward never re-toasts.
+        if (wasReindexing) {
+          const doneHeal = healNotice(rx);
+          if (doneHeal) toast(doneHeal);
+          wasReindexing = false;
+        }
       }
       return rx.running;
     } catch (e) { $("count").textContent = ""; return false; }
@@ -2533,7 +2647,12 @@
   function updateExportTray() {
     const count = selectedItems.size;
     $("etCount").innerHTML = "<b>" + count + "</b> selected";
-    const open = selectMode && count > 0;
+    // The staging tray shows whenever clips are staged, in or out of select
+    // mode: a selection restored on reload (select mode off) must still show
+    // its tray so the hand-off, CapCut, and export actions are reachable.
+    // In-session this matches the old behavior, exiting select mode still
+    // clears the selection, so count hits 0 and the tray hides anyway.
+    const open = count > 0;
     $("exportTray").classList.toggle("open", open);
     // A stale reveal button (pointing at a previous export unrelated to the
     // now-current selection) is confusing once the tray closes or the
@@ -2543,6 +2662,10 @@
       $("etReveal").style.display = "none";
       lastExportPath = null;
     }
+    // Single persistence choke point: every selection change funnels through
+    // here (toggle, clear, select-mode exit, reload-restore), so one save
+    // keeps localStorage in step without scattering writes across each caller.
+    saveTray();
   }
 
   // Path of the most recent successful export, so the tray's reveal action
@@ -2584,6 +2707,245 @@
         body: JSON.stringify({ file: lastExportPath }),
       });
     } catch (e) { /* best-effort, same as the card/viewer reveal action */ }
+  }
+
+  // ---------------------------------------------------------------------
+  // Staging tray persistence: the picked clips survive a reload. Stored as
+  // the same {file, start} entries selectedItems holds, under one localStorage
+  // key, re-written from updateExportTray (the single choke point every
+  // selection change passes through). Restored on load without an availability
+  // check: a clip whose drive is unplugged still belongs in the tray, and
+  // export / hand-off / CapCut each validate the path server-side on use, so
+  // nothing is silently dropped here.
+  // ---------------------------------------------------------------------
+
+  const TRAY_KEY = "brolly.tray";
+
+  function saveTray() {
+    try {
+      localStorage.setItem(TRAY_KEY, JSON.stringify(Array.from(selectedItems.values())));
+    } catch (e) { /* private mode or quota: persistence is a nice-to-have */ }
+  }
+
+  function restoreTray() {
+    let raw;
+    try { raw = localStorage.getItem(TRAY_KEY); } catch (e) { return; }
+    if (!raw) return;
+    try {
+      const items = JSON.parse(raw);
+      if (!Array.isArray(items)) return;
+      items.forEach((it) => {
+        if (it && typeof it.file === "string" && it.file) {
+          selectedItems.set(it.file, {
+            file: it.file,
+            start: typeof it.start === "number" ? it.start : 0,
+          });
+        }
+      });
+    } catch (e) { /* a corrupt value just starts the tray empty */ }
+    updateExportTray();
+  }
+
+  // ---------------------------------------------------------------------
+  // Drag all: one handle on the tray that drags the WHOLE staged selection
+  // out at once, the same native drag a single card uses. Chrome cannot
+  // deliver a file:// drop, so (exactly like wireDragOut) the real work
+  // happens on dragend, when the release lands off the page: POST every staged
+  // path to /api/shelf and a native chip finishes the drop. Feedback matches
+  // the single-card path, silent on success, a toast only on failure.
+  // ---------------------------------------------------------------------
+
+  function stagedFiles() {
+    return Array.from(selectedItems.keys());
+  }
+
+  function wireDragAll() {
+    const handle = $("etDragAll");
+    handle.addEventListener("dragstart", (e) => {
+      const files = stagedFiles();
+      if (!files.length) { e.preventDefault(); return; }
+      // A drag must own the pointer: stop any live scrub, and reset the same
+      // drag bookkeeping wireDragOut resets.
+      deactivateScrub();
+      suppressClick = true;
+      dragEscaped = false;
+      dragDepth = 0;                       // dragenter for the handle fires right after
+      e.dataTransfer.effectAllowed = "copy";
+      // Light, multi-file mirror of the per-card drag data: uri-list and plain
+      // text both carry every path (DownloadURL is single-file only and Chrome
+      // never fulfils it anyway, so it is left off). The hand-off below is what
+      // actually moves the files.
+      e.dataTransfer.setData("text/uri-list",
+        files.map((f) => "file://" + f.split("/").map(encodeURIComponent).join("/")).join("\r\n"));
+      e.dataTransfer.setData("text/plain", files.join("\n"));
+      handle.classList.add("dragging");
+    });
+    handle.addEventListener("dragend", (e) => {
+      handle.classList.remove("dragging");
+      // Same "released off the page" test as wireDragOut: dragDepth is the
+      // reliable signal, the window-frame geometry is a backup for a missed
+      // dragleave, and an Esc-cancelled drag never hands off.
+      const outside =
+        e.screenX < window.screenX ||
+        e.screenY < window.screenY ||
+        e.screenX > window.screenX + window.outerWidth ||
+        e.screenY > window.screenY + window.outerHeight;
+      if ((dragDepth === 0 || outside) && !dragEscaped) {
+        const files = stagedFiles();
+        if (files.length) {
+          fetch("/api/shelf", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ files, x: e.screenX, y: e.screenY }),
+          })
+            .then((r) => {
+              if (!r.ok) {
+                toast(r.status === 404 || r.status === 403
+                  ? "Couldn't send the clips. Is the footage drive connected?"
+                  : "Couldn't start the hand-off");
+              }
+            })
+            .catch(() => toast("Couldn't start the hand-off"));
+        }
+      }
+      setTimeout(() => { suppressClick = false; }, 0);
+    });
+  }
+
+  // ---------------------------------------------------------------------
+  // Send to CapCut: pick a project, add the staged clips to its media panel.
+  // Additive only (the server backs the draft up first and never touches the
+  // timeline), so the success toast offers a one-click Undo that restores the
+  // backup. An open draft cannot be written safely, it renders disabled with a
+  // "close it in CapCut first" hint. GET /api/capcut/projects, POST
+  // /api/capcut/send, POST /api/capcut/undo.
+  // ---------------------------------------------------------------------
+
+  // Compact relative time for the project list ("3 days ago"); modified is
+  // epoch seconds from the projects endpoint. No such helper existed yet and
+  // the fmt* ones above are all absolute, so this small one lives here.
+  function relTime(epochSec) {
+    if (!epochSec || !isFinite(epochSec)) return "";
+    const diff = Date.now() / 1000 - epochSec;
+    if (diff < 45) return "just now";
+    const mins = Math.round(diff / 60);
+    if (mins < 60) return mins + (mins === 1 ? " min ago" : " mins ago");
+    const hrs = Math.round(mins / 60);
+    if (hrs < 24) return hrs + (hrs === 1 ? " hour ago" : " hours ago");
+    const days = Math.round(hrs / 24);
+    if (days < 30) return days + (days === 1 ? " day ago" : " days ago");
+    const months = Math.round(days / 30);
+    if (months < 12) return months + (months === 1 ? " month ago" : " months ago");
+    const years = Math.round(months / 12);
+    return years + (years === 1 ? " year ago" : " years ago");
+  }
+
+  function openCapcutModal() {
+    // The tray only shows with clips staged, but guard anyway rather than
+    // opening a picker that could only send nothing.
+    if (!selectedItems.size) { toast("Stage some clips first."); return; }
+    $("capcutList").innerHTML = '<div class="capcut-empty">loading projects...</div>';
+    $("capcutOverlay").classList.add("open");
+    $("capcutCancel").focus();
+    loadCapcutProjects();
+  }
+
+  function closeCapcutModal() {
+    $("capcutOverlay").classList.remove("open");
+  }
+
+  async function loadCapcutProjects() {
+    const list = $("capcutList");
+    try {
+      const r = await fetch("/api/capcut/projects");
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        // CapCut missing, or its projects folder unreadable: a readable line
+        // in the modal, not a bare failure.
+        list.innerHTML = '<div class="capcut-empty">' +
+          escapeHtml(typeof data.detail === "string" ? data.detail
+            : "Couldn't reach CapCut on this Mac.") + "</div>";
+        return;
+      }
+      // Accept either a bare list or a {projects:[...]} envelope, so this stays
+      // correct whichever shape the endpoint settles on.
+      renderCapcutProjects(Array.isArray(data) ? data : (data.projects || []));
+    } catch (e) {
+      list.innerHTML = '<div class="capcut-empty">Couldn\'t reach CapCut. Is it installed on this Mac?</div>';
+    }
+  }
+
+  function renderCapcutProjects(projects) {
+    const list = $("capcutList");
+    list.innerHTML = "";
+    if (!projects.length) {
+      list.innerHTML = '<div class="capcut-empty">No CapCut projects yet. Create one in CapCut first.</div>';
+      return;
+    }
+    let firstEnabled = null;
+    projects.forEach((p) => {
+      const isOpen = Boolean(p.open);
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "capcut-row" + (isOpen ? " cc-open" : "");
+      const when = relTime(p.modified);
+      row.innerHTML =
+        '<span class="cc-info">' +
+          '<span class="cc-name">' + escapeHtml(p.name || "Untitled") + "</span>" +
+          (when ? '<span class="cc-sub">edited ' + escapeHtml(when) + "</span>" : "") +
+        "</span>" +
+        '<span class="cc-state">' + (isOpen ? "close it in CapCut first" : "add clips") + "</span>";
+      if (isOpen) {
+        row.disabled = true;
+      } else {
+        row.addEventListener("click", () => sendToCapcut(p.path, p.name || "CapCut"));
+        if (!firstEnabled) firstEnabled = row;
+      }
+      list.appendChild(row);
+    });
+    // Consistent with the other overlays landing focus on a usable control.
+    (firstEnabled || $("capcutCancel")).focus();
+  }
+
+  async function sendToCapcut(draftPath, name) {
+    const files = stagedFiles();
+    if (!files.length) { toast("Stage some clips first."); return; }
+    try {
+      const r = await fetch("/api/capcut/send", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ draft: draftPath, files }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        // 409 means the draft was opened in CapCut between listing and sending;
+        // every failure carries a FastAPI {detail}, so show it as-is.
+        toast(typeof data.detail === "string" ? data.detail : "Couldn't send to CapCut");
+        return;
+      }
+      const added = (data.added || []).length;
+      const skipped = (data.skipped || []).length;
+      let msg = "Added " + added + " to " + name;
+      if (skipped) msg += ", " + skipped + " already there";
+      closeCapcutModal();
+      toastAction(msg, "Undo", () => undoCapcut(draftPath));
+    } catch (e) {
+      toast("Couldn't send to CapCut");
+    }
+  }
+
+  async function undoCapcut(draftPath) {
+    try {
+      const r = await fetch("/api/capcut/undo", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ draft: draftPath }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        toast(typeof data.detail === "string" ? data.detail : "Couldn't undo");
+        return;
+      }
+      toast(data.restored ? "Undone" : "Nothing to undo");
+    } catch (e) { toast("Couldn't undo"); }
   }
 
   // ---------------------------------------------------------------------
@@ -3776,6 +4138,10 @@
     updateExportTray();
     reRenderCurrentResults();
   };
+  wireDragAll();
+  $("etCapcut").onclick = openCapcutModal;
+  $("capcutCancel").onclick = closeCapcutModal;
+  $("capcutOverlay").addEventListener("click", (e) => { if (e.target === $("capcutOverlay")) closeCapcutModal(); });
 
   $("collectionsBtn").onclick = openSidebar;
   $("sidebarClose").onclick = closeSidebar;
@@ -3813,7 +4179,7 @@
     if (popover.contains(e.target) || e.target.closest('[data-act="add-to-collection"]')) return;
     closeAddPopover();
   });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeAddPopover(); closeSidebar(); closeEnrollModal(); closeNameFaceDialog(); closeSettings(); } });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeAddPopover(); closeSidebar(); closeEnrollModal(); closeNameFaceDialog(); closeSettings(); closeCapcutModal(); } });
   $("settingsOverlay").addEventListener("click", (e) => { if (e.target === $("settingsOverlay")) closeSettings(); });
 
   // If an index is already running when the page loads (e.g. it was kicked
@@ -3821,6 +4187,7 @@
   refreshStatus().then((running) => { if (running) startReindexPoll(); });
   loadFolders();
   loadFavorites();
+  restoreTray();
   $("q").focus();
 </script>
 </body>

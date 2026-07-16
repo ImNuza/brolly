@@ -36,7 +36,7 @@ from sentrysearch.highlights import SCORING_METHODS, rank_highlights
 from sentrysearch.local_embedder import LocalEmbedder
 from sentrysearch.store import SentryStore
 
-from webui import indexer_extra, sidecar
+from webui import capcut, heal, indexer_extra, sidecar
 from webui.faces import CLUSTER_THRESHOLDS, FACE_CLUSTER_THRESHOLD, cluster_faces
 
 
@@ -1642,7 +1642,14 @@ def reveal(body: RevealBody) -> dict:
 
 
 class ShelfBody(BaseModel):
-    file: str
+    # `files` is the batch form (drag several selected cards at once); `file`
+    # is the backward-compatible single-clip form the page still sends for a
+    # lone card. `files` wins when it carries at least one usable path (see the
+    # handler), matching shelf.py's SHELF_FILES-over-SHELF_FILE precedence.
+    # Both are optional so either shape validates; the handler rejects a body
+    # that carries no usable path in either field.
+    file: str | None = None
+    files: list[str] | None = None
     x: float
     y: float
 
@@ -1770,7 +1777,24 @@ def shelf(body: ShelfBody, request: Request) -> dict:
     _reject_cross_origin(request)
     if not (math.isfinite(body.x) and math.isfinite(body.y)):
         raise HTTPException(status_code=400, detail="Coordinates must be finite")
-    p = _safe_media_path(body.file)
+    # Pick the hand-off set: the batch `files` list wins whenever it carries at
+    # least one non-empty path (matching shelf.py's SHELF_FILES-over-SHELF_FILE
+    # precedence), otherwise the legacy single `file`. A body with neither is a
+    # bad request. EVERY chosen path is then validated through the same
+    # _safe_media_path guard the single-file path always used, so one bad path
+    # (outside the footage folder, missing, or null-byte) fails the whole
+    # request with the same 403/404/400 the single-clip drag returned, before
+    # any process spawns.
+    batch = bool(body.files) and any(
+        isinstance(f, str) and f.strip() for f in body.files
+    )
+    if batch:
+        requested = [f for f in body.files if isinstance(f, str) and f.strip()]
+    elif body.file and body.file.strip():
+        requested = [body.file]
+    else:
+        raise HTTPException(status_code=400, detail="No clip to hand off")
+    validated = [_safe_media_path(f) for f in requested]
     # The helper is useless without PyObjC; surface a clear error the browser
     # can show instead of spawning a process that dies on `import AppKit` and
     # leaves the user's drag doing nothing with only a traceback in the log.
@@ -1797,11 +1821,26 @@ def shelf(body: ShelfBody, request: Request) -> dict:
     log_path = sidecar.data_dir() / "shelf.log"
     env = dict(
         os.environ,
-        SHELF_FILE=str(p),
         SHELF_X=str(_clamp_screen_coord(x)),
         SHELF_Y=str(_clamp_screen_coord(y)),
-        SHELF_LABEL=p.name,
     )
+    # Scrub any SHELF_* riders inherited from the server's own environment:
+    # the child must see exactly the contract this handler sets. A stale
+    # SHELF_FILE alongside SHELF_FILES is shadowed by shelf.py's precedence,
+    # but a stale SHELF_LABEL would silently override the derived
+    # "N clips" label on every batch drag.
+    for stale in ("SHELF_FILE", "SHELF_FILES", "SHELF_LABEL"):
+        env.pop(stale, None)
+    if batch:
+        # One NSDraggingSession carries the whole set; shelf.py derives the
+        # card label itself (the sole basename for one clip, "N clips" for
+        # several), so no SHELF_LABEL is forced here.
+        env["SHELF_FILES"] = json.dumps([str(p) for p in validated])
+    else:
+        # Legacy single-clip path, byte-for-byte the env the page relied on
+        # before batches existed: the bare path plus its basename as the label.
+        env["SHELF_FILE"] = str(validated[0])
+        env["SHELF_LABEL"] = validated[0].name
     # Serialize the read-terminate-reap-spawn-store sequence: this sync
     # endpoint runs on Starlette's threadpool, so two overlapping drags could
     # otherwise both see the old proc, both spawn, and leak the one that loses
@@ -1821,6 +1860,117 @@ def shelf(body: ShelfBody, request: Request) -> dict:
                 stderr=subprocess.STDOUT,
             )
     return {"ok": True}
+
+
+# --- CapCut hand-off --------------------------------------------------------
+#
+# Push an explicit selection of clips into a CLOSED CapCut project's media
+# panel (webui/capcut.py), the additive-only successor to the removed sync
+# bin. Every path is validated through _safe_media_path exactly like /api/shelf
+# and /api/export, and every draft the send/undo endpoints touch must be one
+# CapCut itself lists, matched by its exact stored path (a made-up path can
+# never steer a write). All three sit behind the same _reject_cross_origin
+# guard as /api/shelf, since send/undo write files on the user's disk.
+
+
+class CapcutSendBody(BaseModel):
+    draft: str
+    files: list[str]
+
+
+class CapcutDraftBody(BaseModel):
+    draft: str
+
+
+def _resolve_capcut_draft(draft: str) -> str:
+    """Confirm *draft* is exactly the path of one of CapCut's own projects,
+    returning it unchanged, or raise 404.
+
+    The send/undo endpoints only ever act on a draft the user could have
+    picked from GET /api/capcut/projects. Matching by the exact stored path
+    both gives a clean 404 for a stale or unknown project and blocks a client
+    from steering a write at an arbitrary folder by passing a hand-crafted path
+    (capcut.send_clips would otherwise treat any folder holding a
+    draft_meta_info.json as a project). list_projects() reads CapCut's own
+    library and may raise CapCutError (e.g. CapCut not installed); that surfaces
+    as a 500 with its message, the same way GET /api/capcut/projects does.
+    """
+    try:
+        projects = capcut.list_projects()
+    except capcut.CapCutError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+    if not any(p["path"] == draft for p in projects):
+        raise HTTPException(status_code=404, detail="That CapCut project is not there")
+    return draft
+
+
+@app.get("/api/capcut/projects")
+def capcut_projects(request: Request) -> dict:
+    """List CapCut projects for the target picker (name, path, open, modified).
+
+    Read-only, but guarded like the write endpoints so a foreign page can't
+    even enumerate the user's projects. A missing or unreadable CapCut library
+    is a CapCutError, surfaced as a 500 whose detail the UI shows verbatim
+    (for example, telling the user CapCut is not installed).
+    """
+    _reject_cross_origin(request)
+    try:
+        return {"projects": capcut.list_projects()}
+    except capcut.CapCutError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/capcut/send")
+def capcut_send(body: CapcutSendBody, request: Request) -> dict:
+    """Append the selected clips to a closed CapCut project's media panel.
+
+    Validates the whole request before writing anything: at least one clip,
+    every clip path through _safe_media_path (same guard as export), and a
+    draft CapCut actually lists. capcut.send_clips is additive and atomic, so
+    its result dict (added / skipped / backup / panel_count) is returned
+    verbatim. Error mapping: an open draft is a 409 the user can act on (close
+    it, then resend); a clip that does not exist or a non-project path is the
+    ValueError -> 400; any other schema/write surprise is a 500 with the
+    engine's own message.
+    """
+    _reject_cross_origin(request)
+    if not body.files:
+        raise HTTPException(status_code=400, detail="Select clips first, then send.")
+    # Validate every path up front: a mixed selection (one good clip, one
+    # outside the footage folder or missing) fails the whole request rather
+    # than half-populate the panel, mirroring /api/export.
+    safe_paths = [_safe_media_path(f) for f in body.files]
+    draft = _resolve_capcut_draft(body.draft)
+    try:
+        return capcut.send_clips(draft, [str(p) for p in safe_paths])
+    except capcut.DraftOpenError:
+        raise HTTPException(
+            status_code=409,
+            detail="That project is open in CapCut. Close it there first, then send again.",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except capcut.CapCutError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/capcut/undo")
+def capcut_undo(body: CapcutDraftBody, request: Request) -> dict:
+    """Undo the last send to a CapCut project by restoring its newest backup.
+
+    Same draft validation as send. capcut.restore_last_backup is returned
+    verbatim (restored / backup / restored_files); an open draft is the only
+    error it raises, mapped to a 409 the user can act on the same way send does.
+    """
+    _reject_cross_origin(request)
+    draft = _resolve_capcut_draft(body.draft)
+    try:
+        return capcut.restore_last_backup(draft)
+    except capcut.DraftOpenError:
+        raise HTTPException(
+            status_code=409,
+            detail="That project is open in CapCut. Close it there first, then undo.",
+        )
 
 
 # --- Collections and favorites ---------------------------------------------
@@ -2779,11 +2929,58 @@ def _run_faces_stage() -> None:
         indexer_extra.run_faces(root, progress_cb=_on_progress)
 
 
+def _run_heal_stage() -> None:
+    """Re-link clips that moved on disk, BEFORE the vector pass runs.
+
+    Ordering is the whole point (see the call site): a clip that was renamed or
+    dragged to another folder keeps valid vectors/segments/faces, only its path
+    changed. heal_moves re-keys the existing index onto the new path so the
+    `sentrysearch index` pass that follows sees it as already-indexed and does
+    not re-probe and re-embed multi-GB footage as if it were new.
+
+    Skipped silently when the store is not open (state.store is None): there is
+    nothing to re-key against. Isolated in its own try/except: heal is
+    best-effort housekeeping, and heal_moves already tolerates offline drives
+    itself, so any failure here is recorded to the log and the reindex carries
+    on rather than aborting. The agreed summary counts land in
+    reindex_status["heal"] so /api/status carries them to the frontend; on a
+    failure the key is left cleared (it was reset at reindex start) rather than
+    reporting a half-computed count.
+    """
+    if state.store is None:
+        return
+    state.reindex_status.update(
+        stage="heal", done=0, total=0, message="re-linking moved clips"
+    )
+
+    def _on_progress(stage: str, done: int, total: int) -> None:
+        state.reindex_status.update(
+            stage=stage, done=done, total=total, message="re-linking moved clips"
+        )
+
+    try:
+        result = heal.heal_moves(
+            state.store, sidecar, _connected_roots(), progress_cb=_on_progress
+        )
+        state.reindex_status["heal"] = {
+            "healed": len(result["healed"]),
+            "ambiguous": len(result["ambiguous"]),
+            "vanished_unmatched": len(result["vanished_unmatched"]),
+            "errors": len(result["errors"]),
+        }
+    except Exception as exc:  # noqa: BLE001 - heal must never abort the reindex
+        print(f"[webui] heal stage error: {exc}")
+
+
 def _run_reindex() -> None:
     with state.reindex_lock:
         state.reindex_status.update(
             running=True, stage="vectors", done=0, total=0, message="starting"
         )
+        # Drop any heal summary left over from a previous run so /api/status
+        # never shows a stale count before this run's heal stage recomputes it.
+        # The key is (re)added only when the heal stage actually runs below.
+        state.reindex_status.pop("heal", None)
         # The index runs in a separate `sentrysearch` process with its own model
         # copy. The web server's resident search model is idle during indexing,
         # so drop it first: otherwise an 8B model is held twice (~16GB wasted),
@@ -2794,6 +2991,12 @@ def _run_reindex() -> None:
             except Exception:  # noqa: BLE001 - freeing the model must not block indexing
                 pass
         try:
+            # Re-link moved clips before the vector pass, so a moved clip is
+            # re-keyed in place instead of being re-embedded as if it were new
+            # (see _run_heal_stage). Runs inside this try but is self-isolated,
+            # so a heal failure never reaches the outer except and aborts the
+            # vector/metadata/OCR/speech/faces passes that follow.
+            _run_heal_stage()
             # Index every tracked folder in turn. Disconnected folders (drive
             # unplugged) are skipped rather than indexed: the CLI's directory
             # argument requires the folder to exist, so pointing it at a missing
