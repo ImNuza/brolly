@@ -452,7 +452,7 @@
   .enroll-acts { display: flex; gap: 10px; justify-content: flex-end; }
 
   /* Settings: footage-folder picker (reuses .enroll-overlay backdrop) */
-  .set-card { width: min(560px, calc(100vw - 40px)); }
+  .set-card { width: min(560px, calc(100vw - 40px)); max-height: calc(100vh - 40px); overflow-y: auto; }
   .set-current { font-family: var(--mono); font-size: 12px; color: var(--muted); word-break: break-all; }
   .set-current b { color: var(--text); font-weight: 500; }
   .set-crumb {
@@ -479,6 +479,35 @@
   .set-empty { padding: 16px 12px; font-size: 12.5px; color: var(--muted); text-align: center; }
   .set-hint { font-size: 12px; color: var(--muted); }
   .set-hint b { color: var(--text); font-weight: 500; }
+
+  /* Idle-unload setting inside the Settings card: a toggle switch, a duration
+     picker, and a live countdown to when the resident model is dropped. */
+  .set-idle { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+  .idle-toggle { display: flex; align-items: center; gap: 11px; cursor: pointer; user-select: none; }
+  .idle-toggle input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .idle-switch {
+    position: relative; flex: none; width: 40px; height: 23px; border-radius: 999px;
+    background: var(--bg-3); border: 1px solid var(--line-2);
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }
+  .idle-switch::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 17px; height: 17px;
+    border-radius: 50%; background: var(--muted); transition: transform 0.15s ease, background 0.15s ease;
+  }
+  .idle-toggle input:checked + .idle-switch { background: var(--accent); border-color: transparent; }
+  .idle-toggle input:checked + .idle-switch::after { transform: translateX(17px); background: #1a0d05; }
+  .idle-toggle input:focus-visible + .idle-switch { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .idle-label { font-size: 13.5px; color: var(--text); }
+  .idle-row { display: flex; align-items: center; gap: 10px; margin-top: 13px; transition: opacity 0.15s ease; }
+  .idle-row.disabled { opacity: 0.4; pointer-events: none; }
+  .idle-row label { font-size: 12.5px; color: var(--muted); }
+  .idle-timeout {
+    font-family: var(--mono); font-size: 12px; color: var(--text); background: var(--bg-3);
+    border: 1px solid var(--line-2); border-radius: 8px; padding: 5px 10px; cursor: pointer;
+  }
+  .idle-timeout:focus { border-color: var(--accent); outline: none; }
+  .idle-status { margin-top: 12px; font-size: 12.5px; color: var(--muted); min-height: 1.2em; }
+  .idle-status b { color: var(--accent-2); font-weight: 500; }
 
   /* Tracked-folder list at the top of Settings: one row per folder Brolly
      indexes, its connection status, and a per-folder remove (✕). Same visual
@@ -1233,7 +1262,7 @@
 
   <div class="enroll-overlay" id="settingsOverlay">
     <div class="enroll-card set-card">
-      <h3>Footage folders</h3>
+      <h3>Settings</h3>
       <p class="set-current">Folders Brolly indexes:</p>
       <div class="set-folders" id="setFolders"></div>
       <p class="set-section-label">Add a folder</p>
@@ -1246,6 +1275,24 @@
       <div class="enroll-acts">
         <button class="btn" id="setCancel" type="button">Cancel</button>
         <button class="btn primary" id="setUse" type="button" disabled>Add this folder</button>
+      </div>
+      <div class="set-idle">
+        <p class="set-section-label">Model memory</p>
+        <label class="idle-toggle">
+          <input type="checkbox" id="idleEnabled">
+          <span class="idle-switch"></span>
+          <span class="idle-label">Unload the model when idle</span>
+        </label>
+        <div class="idle-row" id="idleRow">
+          <label for="idleTimeout">Sleep after</label>
+          <select class="idle-timeout" id="idleTimeout">
+            <option value="300">5 min</option>
+            <option value="600">10 min</option>
+            <option value="900">15 min</option>
+            <option value="1800">30 min</option>
+          </select>
+        </div>
+        <p class="idle-status" id="idleStatus">&nbsp;</p>
       </div>
     </div>
   </div>
@@ -1353,6 +1400,15 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  // A score is normally a finite 0..1 similarity, but a degenerate chunk
+  // embedding can make the backend hand back a null/NaN score. Render that as
+  // an empty string instead of letting score.toFixed() throw and take the whole
+  // results grid down ("Something broke"). The backend also drops such hits now,
+  // so this is the belt to that suspenders for any path that still slips one in.
+  function fmtScore(s) {
+    return (typeof s === "number" && isFinite(s)) ? s.toFixed(2) : "";
   }
 
   function fmtDur(s) {
@@ -2135,7 +2191,7 @@
           // when the clip is unavailable, so the two never overlap.
           (unavailable
             ? '<div class="offline-badge">drive not connected</div>'
-            : '<div class="score ' + scoreClass + '">' + res.score.toFixed(2) + '</div>') +
+            : '<div class="score ' + scoreClass + '">' + fmtScore(res.score) + '</div>') +
           (takeCount > 1
             ? '<div class="takes-badge" data-act="toggle-takes">' + takeCount + ' takes</div>'
             : '') +
@@ -2309,7 +2365,7 @@
     let h = '<div class="ranges-row">';
     secondaryRanges.forEach((r) => {
       h += '<span class="range-chip" data-start="' + r.start + '" title="score ' +
-        r.score.toFixed(2) + '">' + fmtTimecode(r.start) + '</span>';
+        fmtScore(r.score) + '">' + fmtTimecode(r.start) + '</span>';
     });
     return h + '</div>';
   }
@@ -2340,7 +2396,7 @@
       h += '<div class="take-row" draggable="true" data-take-index="' + i + '" title="Drag into CapCut or Finder; a small chip finishes the drop">' +
         '<img loading="lazy" alt="' + t.filename + '" src="' + t.thumb + '" />' +
         '<span class="take-name">' + t.filename + '</span>' +
-        '<span class="take-score">' + t.score.toFixed(2) + '</span>' +
+        '<span class="take-score">' + fmtScore(t.score) + '</span>' +
         '</div>';
     });
     return h + '</div>';
@@ -2362,7 +2418,7 @@
     current = res;
     const start = seekStart !== undefined ? seekStart : res.start;
     $("vname").textContent = res.filename;
-    $("vsub").textContent = "score " + res.score.toFixed(2) + "  ·  " + fmtDur(res.duration) +
+    $("vsub").textContent = "score " + fmtScore(res.score) + "  ·  " + fmtDur(res.duration) +
       "  ·  " + fmtTimecode(start) + "  ·  " + res.file;
     const player = $("vplayer");
     player.src = res.preview;
@@ -3510,8 +3566,61 @@
     await loadFootageList();
     $("settingsOverlay").classList.add("open");
     await browseTo(null);
+    refreshIdle();
+    if (!idlePoll) idlePoll = setInterval(refreshIdle, 1000);
   }
-  function closeSettings() { $("settingsOverlay").classList.remove("open"); }
+  function closeSettings() {
+    $("settingsOverlay").classList.remove("open");
+    if (idlePoll) { clearInterval(idlePoll); idlePoll = null; }
+  }
+
+  // --- Settings: idle-unload (model memory) ----------------------------
+  // While the Settings panel is open, poll /api/status once a second so the
+  // countdown to model-sleep ticks live off the server's own timer (the server
+  // is the source of truth: it holds last-activity and does the actual unload).
+  let idlePoll = null;
+
+  function fmtCountdown(s) {
+    s = Math.max(0, Math.round(s || 0));
+    return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+  }
+
+  function renderIdle(idle) {
+    if (!idle) return;
+    $("idleEnabled").checked = !!idle.enabled;
+    $("idleTimeout").value = String(idle.timeout_s);
+    $("idleRow").classList.toggle("disabled", !idle.enabled);
+    const st = $("idleStatus");
+    if (!idle.enabled) {
+      st.textContent = "Model stays loaded, every search is instant.";
+    } else if (!idle.model_loaded) {
+      st.textContent = "Asleep now. Your next search wakes it (about 30s).";
+    } else if (typeof idle.seconds_until_sleep === "number") {
+      st.innerHTML = "Model sleeps in <b>" + fmtCountdown(idle.seconds_until_sleep) + "</b>";
+    } else {
+      st.textContent = "";
+    }
+  }
+
+  async function refreshIdle() {
+    try {
+      const r = await fetch("/api/status");
+      const s = await r.json();
+      renderIdle(s.idle_unload);
+    } catch (e) { /* transient; the next tick retries */ }
+  }
+
+  async function applyIdle() {
+    const body = { enabled: $("idleEnabled").checked, timeout_s: Number($("idleTimeout").value) };
+    try {
+      const r = await fetch("/api/settings/idle_unload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (r.ok) renderIdle(await r.json());
+    } catch (e) { /* leave the controls as-is; a poll re-syncs shortly */ }
+  }
 
   // (Re)load the set of tracked folders from GET /api/footage and paint the
   // list at the top of the Settings card. `roots` is the source of truth; the
@@ -3626,6 +3735,8 @@
 
   $("settingsBtn").onclick = openSettings;
   $("setCancel").onclick = closeSettings;
+  $("idleEnabled").onchange = applyIdle;
+  $("idleTimeout").onchange = applyIdle;
   $("setUp").onclick = () => browseTo($("setUp").dataset.parent || null);
   // Add (never replace) the browsed folder. Adding stacks onto the tracked
   // set, so there is no destructive confirm. A folder already covered by one

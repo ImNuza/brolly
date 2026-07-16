@@ -17,6 +17,7 @@ seeded here never touch the real ~/.sentrysearch/broll_data.
 from __future__ import annotations
 
 import importlib
+import math
 from pathlib import Path
 
 import pytest
@@ -30,12 +31,25 @@ from fastapi.testclient import TestClient
 
 class FakeEmbedder:
     """Stands in for LocalEmbedder: embed_query/embed_image return a fixed
-    dummy vector, so tests never load the real Qwen3-VL model."""
+    dummy vector, so tests never load the real Qwen3-VL model. Tracks a
+    loaded flag so idle-unload tests can drop and (via an embed call) lazily
+    reload it, mirroring the real embedder's unload/reload behavior."""
+
+    def __init__(self):
+        self._loaded = True
+
+    def unload(self) -> None:
+        self._loaded = False
+
+    def is_loaded(self) -> bool:
+        return self._loaded
 
     def embed_query(self, query_text: str, verbose: bool = False) -> list[float]:
+        self._loaded = True
         return [0.1, 0.2, 0.3]
 
     def embed_image(self, image_path: str, verbose: bool = False) -> list[float]:
+        self._loaded = True
         return [0.4, 0.5, 0.6]
 
 
@@ -151,13 +165,29 @@ def cache_root(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def app_module(isolated_data_dir, footage_root, export_root, cache_root):
+def config_file(tmp_path, monkeypatch):
+    """Point BROLL_CONF at a tmp brolly.conf, so tests that save a footage root
+    (a save mirrors the first root into brolly.conf's BROLL_FOOTAGE for the shell
+    launcher) never rewrite the developer's real repo brolly.conf. Depended on by
+    app_module for the same reload-time reason as footage_root: CONFIG_FILE is a
+    module-level constant computed at import time, so BROLL_CONF must be set
+    before the reload regardless of whether the requesting test cares about it.
+    Regression guard: the suite used to clobber the real brolly.conf with a
+    pytest tmp path, silently repointing the whole library at an empty folder."""
+    conf = tmp_path / "brolly.conf"
+    monkeypatch.setenv("BROLL_CONF", str(conf))
+    return conf
+
+
+@pytest.fixture
+def app_module(isolated_data_dir, footage_root, export_root, cache_root, config_file):
     """Reload webui.app after sidecar is reloaded, so app's own `from webui
     import sidecar` binding points at the same reloaded module instance.
-    Also depends on footage_root, export_root, and cache_root so
-    FOOTAGE_ROOT/EXPORT_ROOT/CACHE_DIR (module-level constants computed at
-    import time) always resolve to tmp dirs, never the real BRolls/ folder,
-    the real ~/broll-exports, or the real webui cache."""
+    Also depends on footage_root, export_root, cache_root, and config_file so
+    FOOTAGE_ROOT/EXPORT_ROOT/CACHE_DIR/CONFIG_FILE (module-level constants
+    computed at import time) always resolve to tmp dirs, never the real BRolls/
+    folder, the real ~/broll-exports, the real webui cache, or the real repo
+    brolly.conf."""
     from webui import app as app_module
 
     importlib.reload(app_module)
@@ -197,6 +227,167 @@ def _tiny_png_bytes() -> bytes:
     idat = _chunk(b"IDAT", zlib.compress(raw_scanline, 9))
     iend = _chunk(b"IEND", b"")
     return sig + ihdr + idat + iend
+
+
+# ---------------------------------------------------------------------------
+# Idle-unload: drop the resident model after a quiet spell, reload on demand
+# ---------------------------------------------------------------------------
+
+
+class TestIdleUnloadDecisionLogic:
+    """The idle monitor unloads only when the setting is on, the model is
+    loaded, no re-index is running, and the idle timeout has elapsed."""
+
+    @staticmethod
+    def _s(enabled=True, timeout_s=600):
+        return {"enabled": enabled, "timeout_s": timeout_s}
+
+    def test_unloads_once_timeout_elapses(self, app_module):
+        assert app_module._should_idle_unload(
+            now=1000.0, last_activity=1000.0 - 601, settings=self._s(),
+            model_loaded=True, reindexing=False,
+        ) is True
+
+    def test_holds_before_timeout(self, app_module):
+        assert app_module._should_idle_unload(
+            now=1000.0, last_activity=1000.0 - 59, settings=self._s(),
+            model_loaded=True, reindexing=False,
+        ) is False
+
+    def test_disabled_never_unloads(self, app_module):
+        assert app_module._should_idle_unload(
+            now=1000.0, last_activity=0.0, settings=self._s(enabled=False, timeout_s=1),
+            model_loaded=True, reindexing=False,
+        ) is False
+
+    def test_already_unloaded_is_noop(self, app_module):
+        assert app_module._should_idle_unload(
+            now=1000.0, last_activity=0.0, settings=self._s(timeout_s=1),
+            model_loaded=False, reindexing=False,
+        ) is False
+
+    def test_never_unloads_during_reindex(self, app_module):
+        assert app_module._should_idle_unload(
+            now=1000.0, last_activity=0.0, settings=self._s(timeout_s=1),
+            model_loaded=True, reindexing=True,
+        ) is False
+
+    def test_seconds_until_sleep_counts_down(self, app_module):
+        assert app_module._seconds_until_idle_unload(
+            now=1000.0, last_activity=1000.0 - 100, settings=self._s(timeout_s=600),
+            model_loaded=True, reindexing=False,
+        ) == 500
+
+    def test_seconds_until_sleep_floors_at_zero(self, app_module):
+        assert app_module._seconds_until_idle_unload(
+            now=1000.0, last_activity=0.0, settings=self._s(timeout_s=600),
+            model_loaded=True, reindexing=False,
+        ) == 0
+
+    def test_seconds_until_sleep_none_when_disabled(self, app_module):
+        assert app_module._seconds_until_idle_unload(
+            now=1000.0, last_activity=1000.0, settings=self._s(enabled=False),
+            model_loaded=True, reindexing=False,
+        ) is None
+
+    def test_seconds_until_sleep_none_when_unloaded(self, app_module):
+        assert app_module._seconds_until_idle_unload(
+            now=1000.0, last_activity=1000.0, settings=self._s(),
+            model_loaded=False, reindexing=False,
+        ) is None
+
+
+class TestIdleUnloadSettingsApi:
+    """The idle-unload setting rides in /api/status and is toggled/tuned via
+    POST /api/settings/idle_unload, taking effect at runtime and persisting."""
+
+    def test_status_exposes_default_idle_block(self, app_module, client, monkeypatch):
+        _install_fakes(app_module, monkeypatch, [])
+        idle = client.get("/api/status").json()["idle_unload"]
+        assert idle["enabled"] is True
+        assert idle["timeout_s"] == 600
+        assert idle["model_loaded"] is True
+        assert isinstance(idle["seconds_until_sleep"], int)
+
+    def test_toggle_off_persists_and_stops_the_countdown(self, app_module, client, monkeypatch):
+        _install_fakes(app_module, monkeypatch, [])
+        resp = client.post("/api/settings/idle_unload", json={"enabled": False})
+        assert resp.status_code == 200
+        assert resp.json()["enabled"] is False
+        idle = client.get("/api/status").json()["idle_unload"]
+        assert idle["enabled"] is False
+        assert idle["seconds_until_sleep"] is None
+        assert app_module.SETTINGS_FILE.exists()
+
+    def test_set_timeout_choice(self, app_module, client, monkeypatch):
+        _install_fakes(app_module, monkeypatch, [])
+        resp = client.post(
+            "/api/settings/idle_unload", json={"enabled": True, "timeout_s": 1800}
+        )
+        assert resp.status_code == 200
+        assert resp.json()["timeout_s"] == 1800
+
+    def test_rejects_timeout_outside_the_allowed_choices(self, app_module, client, monkeypatch):
+        _install_fakes(app_module, monkeypatch, [])
+        resp = client.post(
+            "/api/settings/idle_unload", json={"enabled": True, "timeout_s": 7}
+        )
+        assert resp.status_code == 400
+
+    def test_status_reports_model_unloaded(self, app_module, client, monkeypatch):
+        _install_fakes(app_module, monkeypatch, [])
+        app_module.state.embedder.unload()
+        idle = client.get("/api/status").json()["idle_unload"]
+        assert idle["model_loaded"] is False
+        assert idle["seconds_until_sleep"] is None
+
+    def test_search_refreshes_last_activity(self, app_module, isolated_data_dir, client, monkeypatch):
+        _install_fakes(app_module, monkeypatch, [_hit("/videos/a.mp4", 0.0, 3.0, 0.9)])
+        monkeypatch.setattr(app_module, "_now", lambda: 10_000.0)
+        app_module.state.last_activity = 10_000.0 - 599  # nearly asleep
+        client.get("/api/search", params={"q": "hi"})
+        assert app_module.state.last_activity == 10_000.0
+
+
+class TestIdleUnloadSettingsLoader:
+    """Settings load from a JSON file next to the tracked-folders file, and
+    fall back to the default (on, 10 min) when it is absent or unreadable."""
+
+    def test_loads_saved_file(self, isolated_data_dir, footage_root, export_root, cache_root, config_file):
+        from webui import app as app_module
+        importlib.reload(app_module)
+        app_module.SETTINGS_FILE.write_text('{"enabled": false, "timeout_s": 900}')
+        assert app_module._load_idle_settings() == {"enabled": False, "timeout_s": 900}
+
+    def test_falls_back_to_default_when_absent(self, isolated_data_dir, footage_root, export_root, cache_root, config_file):
+        from webui import app as app_module
+        importlib.reload(app_module)
+        if app_module.SETTINGS_FILE.exists():
+            app_module.SETTINGS_FILE.unlink()
+        assert app_module._load_idle_settings() == {"enabled": True, "timeout_s": 600}
+
+
+class TestConfigFileIsolation:
+    """BROLL_CONF redirects CONFIG_FILE so a footage-root save under test writes a
+    tmp brolly.conf, never the developer's real repo one. Regression: the suite
+    used to rewrite the real brolly.conf with a pytest fixture path (via the
+    folder add/remove tests, which persist the first root into BROLL_FOOTAGE),
+    silently repointing the whole library at an empty tmp folder so every
+    thumbnail 403'd on the next launch."""
+
+    def test_config_file_honors_broll_conf_env(self, app_module, config_file):
+        assert app_module.CONFIG_FILE == config_file
+
+    def test_persisting_a_root_writes_the_redirected_conf_not_the_repo(
+        self, app_module, config_file, tmp_path
+    ):
+        new_root = tmp_path / "footage" / "DaNang"
+        new_root.mkdir(parents=True)
+
+        app_module._persist_footage_root(new_root)
+
+        assert config_file.exists()
+        assert f'BROLL_FOOTAGE="{new_root}"' in config_file.read_text()
 
 
 # ---------------------------------------------------------------------------
@@ -638,6 +829,43 @@ class TestApiSearchAvailability:
         result = resp.json()["results"][0]
         assert result["file"] == str(missing)
         assert result["available"] is False
+
+
+# ---------------------------------------------------------------------------
+# /api/search: a degenerate chunk embedding must not poison a result
+# ---------------------------------------------------------------------------
+
+
+class TestApiSearchDropsNonFiniteScores:
+    """A degenerate chunk embedding yields a NaN cosine distance, so
+    store.search returns a hit whose score (1.0 - distance) is NaN. Grouping
+    must drop that hit instead of letting it ride into a result's `ranges`,
+    where it serialized to a JSON null and crashed the grid (the UI calls
+    `score.toFixed(2)` on it). Every score the endpoint emits must be finite."""
+
+    def test_hit_with_nan_score_is_dropped(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        # Same clip, two chunks: one real match and one poisoned by a
+        # degenerate embedding. The poisoned chunk was the secondary range
+        # reaching the UI as {"score": null}.
+        hits = [
+            _hit("/videos/a.mp4", 25.0, 37.5, 0.316),
+            _hit("/videos/a.mp4", 0.0, 30.0, float("nan")),
+        ]
+        _install_fakes(app_module, monkeypatch, hits)
+
+        resp = client.get("/api/search", params={"q": "food"})
+
+        assert resp.status_code == 200
+        results = resp.json()["results"]
+        assert len(results) == 1
+        result = results[0]
+        assert result["score"] is not None and math.isfinite(result["score"])
+        for rng in result["ranges"]:
+            assert rng["score"] is not None and math.isfinite(rng["score"]), rng
+        # The real match survives; the poisoned chunk is gone.
+        assert result["ranges"] == [{"start": 25.0, "end": 37.5, "score": 0.316}]
 
 
 # ---------------------------------------------------------------------------

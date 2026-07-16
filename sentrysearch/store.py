@@ -1,6 +1,7 @@
 """ChromaDB vector store."""
 
 import hashlib
+import math
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -102,6 +103,20 @@ def _make_chunk_id(source_file: str, start_time: float) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
+def _finite_embedding(embedding) -> bool:
+    """True only when every component of *embedding* is a finite number.
+
+    A NaN or Inf embedding must never reach ChromaDB. Its cosine-distance HNSW
+    index build spins forever on a non-finite vector, which wedges count() and
+    query() for the WHOLE collection, not just the bad chunk. One NaN embedding
+    (a single clip whose model output went bad) once hung the entire search
+    index and, through /api/status calling count(), the web server with it.
+    Skipping the offending chunk keeps one unembeddable clip from poisoning
+    every other clip's searchability.
+    """
+    return all(math.isfinite(x) for x in embedding)
+
+
 class SentryStore:
     """Persistent vector store backed by ChromaDB."""
 
@@ -188,6 +203,11 @@ class SentryStore:
             if key not in meta and key != "embedding":
                 meta[key] = metadata[key]
 
+        if not _finite_embedding(embedding):
+            print(f"[store] skipped non-finite embedding for "
+                  f"{meta['source_file']} @ {meta['start_time']}s")
+            return
+
         self._collection.upsert(
             ids=[chunk_id],
             embeddings=[embedding],
@@ -202,6 +222,10 @@ class SentryStore:
         metadatas = []
 
         for chunk in chunks:
+            if not _finite_embedding(chunk["embedding"]):
+                print(f"[store] skipped non-finite embedding for "
+                      f"{chunk['source_file']} @ {chunk['start_time']}s")
+                continue
             chunk_id = _make_chunk_id(chunk["source_file"], chunk["start_time"])
             ids.append(chunk_id)
             embeddings.append(chunk["embedding"])
@@ -211,6 +235,11 @@ class SentryStore:
                 "end_time": float(chunk["end_time"]),
                 "indexed_at": now,
             })
+
+        # Every chunk in the batch was non-finite: nothing safe to write, and an
+        # empty upsert would error, so bail out.
+        if not ids:
+            return
 
         self._collection.upsert(
             ids=ids,

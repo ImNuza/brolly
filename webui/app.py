@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from shutil import which
@@ -123,7 +124,12 @@ DEFAULT_EXPORT_NAME = "export"
 # brolly.conf lives at the repo root (webui/ -> repo root). The Settings panel
 # writes the chosen footage folder back into it so the choice survives a
 # restart (brolly.sh sources this file and exports BROLL_FOOTAGE from it).
-CONFIG_FILE = Path(__file__).resolve().parent.parent / "brolly.conf"
+# BROLL_CONF can redirect it: the test suite points it at a tmp file so a
+# footage-root save under test never rewrites the developer's real brolly.conf
+# (which would silently repoint their whole library at a pytest fixture dir).
+CONFIG_FILE = Path(
+    os.environ.get("BROLL_CONF", str(Path(__file__).resolve().parent.parent / "brolly.conf"))
+)
 
 
 def _persist_footage_root(path: Path) -> None:
@@ -166,6 +172,111 @@ def _save_footage_roots(roots: list[Path]) -> bool:
         except OSError:
             pass
     return ok
+
+
+# ---------------------------------------------------------------------------
+# Idle-unload settings: drop the resident model after a quiet spell so an 8B
+# model does not squat on ~18GB (swapping a 48GB Mac) while Brolly just sits
+# open. Persisted next to the footage-roots file so the toggle survives a
+# restart; the next search reloads the model lazily.
+# ---------------------------------------------------------------------------
+
+SETTINGS_FILE = Path(
+    os.environ.get("BROLL_DATA", str(Path.home() / ".sentrysearch" / "broll_data"))
+) / "settings.json"
+
+# The durations the Settings picker offers (seconds): 5 / 10 / 15 / 30 minutes.
+IDLE_TIMEOUT_CHOICES = (300, 600, 900, 1800)
+IDLE_SETTINGS_DEFAULT = {"enabled": True, "timeout_s": 600}
+
+
+def _now() -> float:
+    """Monotonic clock for idle timing, wrapped so tests can pin it."""
+    return time.monotonic()
+
+
+def _load_idle_settings() -> dict:
+    """Read the idle-unload setting from SETTINGS_FILE, falling back to the
+    default (on, 10 min) when the file is absent, unreadable, or malformed. Kept
+    tolerant like the footage-roots loader: a hand-edited file never wedges
+    startup, and an unknown timeout snaps back to the default."""
+    s = dict(IDLE_SETTINGS_DEFAULT)
+    try:
+        raw = json.loads(SETTINGS_FILE.read_text())
+        if isinstance(raw.get("enabled"), bool):
+            s["enabled"] = raw["enabled"]
+        if raw.get("timeout_s") in IDLE_TIMEOUT_CHOICES:
+            s["timeout_s"] = raw["timeout_s"]
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return s
+
+
+def _save_idle_settings(settings: dict) -> bool:
+    """Persist the idle-unload setting to SETTINGS_FILE. Returns True on write."""
+    try:
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SETTINGS_FILE.write_text(json.dumps(settings, indent=2))
+        return True
+    except OSError:
+        return False
+
+
+def _idle_unload_armed(settings: dict, model_loaded: bool, reindexing: bool) -> bool:
+    """Whether the idle timer is meaningfully running: the setting is on, the
+    model is actually loaded (nothing to drop otherwise), and no re-index is in
+    flight (a re-index manages the model itself)."""
+    return bool(settings.get("enabled")) and model_loaded and not reindexing
+
+
+def _seconds_until_idle_unload(
+    now: float, last_activity: float, settings: dict, model_loaded: bool, reindexing: bool
+) -> int | None:
+    """Seconds until the model is dropped for being idle, or None when the timer
+    is not armed (feature off, already unloaded, or re-indexing). Floors at 0."""
+    if not _idle_unload_armed(settings, model_loaded, reindexing):
+        return None
+    return max(0, int(round(settings["timeout_s"] - (now - last_activity))))
+
+
+def _should_idle_unload(
+    now: float, last_activity: float, settings: dict, model_loaded: bool, reindexing: bool
+) -> bool:
+    """Whether the idle monitor should drop the model right now."""
+    if not _idle_unload_armed(settings, model_loaded, reindexing):
+        return False
+    return (now - last_activity) >= settings["timeout_s"]
+
+
+def _model_loaded() -> bool:
+    """Whether the resident embedding model is in memory right now."""
+    return state.embedder is not None and state.embedder.is_loaded()
+
+
+def _idle_unload_loop(interval_s: float = 5.0) -> None:
+    """Background monitor: every interval, drop the resident model if it has sat
+    idle past the timeout (feature on, model loaded, no re-index running). The
+    next search reloads it lazily. Daemon loop; runs for the life of the process
+    and must never die, so every iteration is wrapped."""
+    while True:
+        time.sleep(interval_s)
+        try:
+            reindexing = bool(state.reindex_status.get("running"))
+            if not _should_idle_unload(
+                _now(), state.last_activity, state.idle_settings, _model_loaded(), reindexing
+            ):
+                continue
+            with state.embedder_lock:
+                # Re-check under the lock: a search may have refreshed activity
+                # (or reloaded the model) while we waited to acquire it.
+                reindexing = bool(state.reindex_status.get("running"))
+                if state.embedder is not None and _should_idle_unload(
+                    _now(), state.last_activity, state.idle_settings, _model_loaded(), reindexing
+                ):
+                    state.embedder.unload()
+                    print("[webui] model unloaded after idle timeout")
+        except Exception as exc:  # noqa: BLE001 - the monitor must outlive any error
+            print(f"[webui] idle-unload monitor error: {exc}")
 
 
 def _is_within(child: Path, parent: Path) -> bool:
@@ -300,6 +411,16 @@ FFMPEG = _ffmpeg_bin()
 class _State:
     embedder: LocalEmbedder | None = None
     store: SentryStore | None = None
+    # Serializes model use (embed) against the idle monitor's unload, so the
+    # timer can never drop the model out from under an in-flight search. Embeds
+    # on one MPS device are already effectively serial, so this adds no real
+    # latency.
+    embedder_lock = threading.Lock()
+    # Monotonic timestamp of the last model use, and the persisted idle-unload
+    # setting. Both are set for real right after the instance is built; these
+    # are safe defaults for the (never-lifespan) test path.
+    last_activity: float = 0.0
+    idle_settings: dict = dict(IDLE_SETTINGS_DEFAULT)
     # Held for the *entire* duration of an indexing run, so it must never be
     # acquired on a request path (that would block the request until indexing
     # finishes). Serializes the worker itself.
@@ -331,6 +452,8 @@ class _State:
 
 
 state = _State()
+state.idle_settings = _load_idle_settings()
+state.last_activity = _now()
 
 
 @asynccontextmanager
@@ -350,6 +473,10 @@ async def lifespan(app: FastAPI):
         print(f"[webui] model {MODEL} loaded and ready")
     except Exception as exc:  # noqa: BLE001
         print(f"[webui] model warmup failed: {exc}")
+    # Start the idle countdown fresh now that the model is ready, then run the
+    # monitor that drops it after a quiet spell (see _idle_unload_loop).
+    state.last_activity = _now()
+    threading.Thread(target=_idle_unload_loop, daemon=True).start()
     yield
     # Shutdown: don't leave a hand-off chip orphaned on screen when the server
     # stops (Stop Brolly, Ctrl-C, reload). Its parent is gone; terminate it.
@@ -577,9 +704,17 @@ def _group_hits_by_file(hits: list[dict]) -> list[dict]:
     """
     by_file: dict[str, list[dict]] = {}
     for h in hits:
+        # A degenerate/corrupt chunk embedding yields a non-finite cosine
+        # distance, so score (1.0 - distance) comes back NaN. Such a hit has no
+        # meaningful similarity: drop it rather than let it ride into a result's
+        # ranges, where it serializes to a JSON null and crashes the grid (the
+        # UI calls score.toFixed on it). A file whose every hit is NaN falls out.
+        score = h["score"]
+        if score is None or not math.isfinite(score):
+            continue
         f = h["source_file"]
         by_file.setdefault(f, []).append(
-            _range_dict(float(h["start_time"]), float(h["end_time"]), h["score"])
+            _range_dict(float(h["start_time"]), float(h["end_time"]), score)
         )
 
     results = []
@@ -955,7 +1090,9 @@ def search(
     if not q:
         return {"query": q, "results": []}
 
-    embedding = state.embedder.embed_query(q)
+    with state.embedder_lock:
+        state.last_activity = _now()
+        embedding = state.embedder.embed_query(q)
     results = _grouped_search(
         embedding, n=n, folder=folder, min_dur=min_dur, max_dur=max_dur,
         after=after, before=before, min_res=min_res, group=group,
@@ -1013,7 +1150,9 @@ async def search_image(
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(await file.read())
-        embedding = state.embedder.embed_image(str(temp_path))
+        with state.embedder_lock:
+            state.last_activity = _now()
+            embedding = state.embedder.embed_image(str(temp_path))
     finally:
         temp_path.unlink(missing_ok=True)
 
@@ -2515,6 +2654,45 @@ def export(body: ExportBody) -> dict:
     return {"ok": True, "path": str(dest_dir), "count": len(safe_paths), "copied": body.copy}
 
 
+def _idle_block() -> dict:
+    """The idle-unload state for /api/status and the settings endpoint: the
+    setting, whether the model is loaded, and the live countdown to sleep."""
+    reindexing = bool(state.reindex_status.get("running"))
+    loaded = _model_loaded()
+    return {
+        "enabled": bool(state.idle_settings["enabled"]),
+        "timeout_s": int(state.idle_settings["timeout_s"]),
+        "model_loaded": loaded,
+        "seconds_until_sleep": _seconds_until_idle_unload(
+            _now(), state.last_activity, state.idle_settings, loaded, reindexing
+        ),
+    }
+
+
+class IdleUnloadBody(BaseModel):
+    enabled: bool
+    timeout_s: int | None = None
+
+
+@app.post("/api/settings/idle_unload")
+def set_idle_unload(body: IdleUnloadBody) -> dict:
+    """Toggle idle-unload and optionally set the sleep timeout, taking effect
+    immediately and persisting across restarts. An unknown timeout is rejected
+    so the Settings picker and the server stay in step."""
+    if body.timeout_s is not None and body.timeout_s not in IDLE_TIMEOUT_CHOICES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"timeout_s must be one of {list(IDLE_TIMEOUT_CHOICES)} seconds.",
+        )
+    state.idle_settings = {
+        "enabled": bool(body.enabled),
+        "timeout_s": body.timeout_s if body.timeout_s is not None
+        else state.idle_settings["timeout_s"],
+    }
+    _save_idle_settings(state.idle_settings)
+    return _idle_block()
+
+
 @app.get("/api/status")
 def status() -> dict:
     stats = state.store.get_stats()
@@ -2527,6 +2705,7 @@ def status() -> dict:
         "sidecar": sidecar.counts(),
         "faces": sidecar.face_counts(),
         "reindex": state.reindex_status,
+        "idle_unload": _idle_block(),
     }
 
 

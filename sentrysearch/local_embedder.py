@@ -119,6 +119,10 @@ class LocalEmbedder(BaseEmbedder):
         except Exception:  # noqa: BLE001 - freeing cache must never break unload
             pass
 
+    def is_loaded(self) -> bool:
+        """Whether the model weights are currently resident in memory."""
+        return self._model is not None
+
     def _load_model(self):
         if self._model is not None:
             return

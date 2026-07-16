@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from sentrysearch.store import _make_chunk_id
+from sentrysearch.store import _finite_embedding, _make_chunk_id
 
 
 class TestMakeChunkId:
@@ -24,6 +24,17 @@ class TestMakeChunkId:
         cid = _make_chunk_id("test.mp4", 0.0)
         assert len(cid) == 16
         int(cid, 16)  # should not raise
+
+
+class TestFiniteEmbedding:
+    def test_accepts_finite(self):
+        assert _finite_embedding([0.1, -2.0, 3.5, 0.0])
+
+    def test_rejects_nan(self):
+        assert not _finite_embedding([0.1, float("nan"), 0.2])
+
+    def test_rejects_inf(self):
+        assert not _finite_embedding([0.1, float("inf"), 0.2])
 
 
 def _make_embedding(seed: float = 1.0, dim: int = 768) -> list[float]:
@@ -94,6 +105,28 @@ class TestSentryStore:
         meta = {"source_file": "v.mp4", "start_time": 0.0, "end_time": 30.0}
         tmp_store.add_chunk("same_id", emb1, meta)
         tmp_store.add_chunk("same_id", emb2, meta)
+        assert tmp_store.get_stats()["total_chunks"] == 1
+
+    def test_add_chunk_skips_non_finite_embedding(self, tmp_store):
+        # A NaN embedding must never be stored: ChromaDB's HNSW index build
+        # spins forever on a non-finite vector and wedges the whole collection
+        # (count()/query() hang), which is exactly what took the web UI down.
+        bad = _make_embedding(seed=1.0)
+        bad[0] = float("nan")
+        tmp_store.add_chunk("bad", bad, {
+            "source_file": "v.mp4", "start_time": 0.0, "end_time": 30.0,
+        })
+        assert tmp_store.get_stats()["total_chunks"] == 0
+
+    def test_add_chunks_keeps_only_finite(self, tmp_store):
+        good = _make_embedding(seed=1.0)
+        nan = _make_embedding(seed=2.0); nan[5] = float("nan")
+        inf = _make_embedding(seed=3.0); inf[7] = float("inf")
+        tmp_store.add_chunks([
+            {"source_file": "v.mp4", "start_time": 0.0, "end_time": 30.0, "embedding": good},
+            {"source_file": "v.mp4", "start_time": 30.0, "end_time": 60.0, "embedding": nan},
+            {"source_file": "v.mp4", "start_time": 60.0, "end_time": 90.0, "embedding": inf},
+        ])
         assert tmp_store.get_stats()["total_chunks"] == 1
 
     def test_has_chunk(self, tmp_store):
