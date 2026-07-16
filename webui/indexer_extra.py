@@ -49,7 +49,7 @@ import numpy as np
 from ocrmac import ocrmac
 from pywhispercpp.model import Model
 
-from webui import sidecar
+from webui import fingerprint, sidecar
 
 VIDEO_EXTENSIONS = (".mp4", ".mov")
 
@@ -448,8 +448,8 @@ def run(root: str | Path, progress_cb=None) -> dict:
     failed = 0
     for path in all_files:
         resolved = str(path.resolve())
-        if not sidecar.has_file(resolved):
-            try:
+        try:
+            if not sidecar.has_file(resolved):
                 meta = probe_metadata(path)
                 sidecar.upsert_file(
                     resolved,
@@ -462,13 +462,23 @@ def run(root: str | Path, progress_cb=None) -> dict:
                     phash=meta["phash"],
                     indexed_at=datetime.now(timezone.utc).isoformat(),
                 )
-            except Exception as exc:  # noqa: BLE001
-                # A single unreadable file (bad extension on a non-video,
-                # truncated download, 0-byte file, ...) must not abort the
-                # rest of the batch or take down an already-succeeded vector
-                # index alongside it; skip it and keep going.
-                failed += 1
-                print(f"[indexer_extra] skipping {path}: {exc}", file=sys.stderr)
+                # Fingerprint the newly recorded row so a later move of this
+                # clip can be detected as a rename rather than a new file.
+                sidecar.set_fingerprint(resolved, fingerprint.compute_fingerprint(path))
+            elif sidecar.get_fingerprint(resolved) is None:
+                # One-time backfill: a row indexed before fingerprints existed.
+                # Its metadata is already recorded, so only the fingerprint is
+                # computed (no re-probe). Guarded by the NULL check so a row
+                # that already has one is never re-fingerprinted, keeping
+                # repeat runs as cheap as the plain skip they were before.
+                sidecar.set_fingerprint(resolved, fingerprint.compute_fingerprint(path))
+        except Exception as exc:  # noqa: BLE001
+            # A single unreadable file (bad extension on a non-video,
+            # truncated download, 0-byte file, ...) must not abort the
+            # rest of the batch or take down an already-succeeded vector
+            # index alongside it; skip it and keep going.
+            failed += 1
+            print(f"[indexer_extra] skipping {path}: {exc}", file=sys.stderr)
         done += 1
         if progress_cb is not None:
             progress_cb(stage="metadata", done=done, total=total)

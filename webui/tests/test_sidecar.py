@@ -1588,3 +1588,363 @@ class TestAllPersonReferences:
         sidecar.init_db()
         sidecar.create_person("Empty Shell")
         assert sidecar.all_person_references() == []
+
+
+# ---------------------------------------------------------------------------
+# Content fingerprints and move-aware rename (heal flow)
+# ---------------------------------------------------------------------------
+#
+# files.fingerprint is a nullable content-hash column (webui.fingerprint) added
+# by the same PRAGMA-checked additive migration as the per-pass flags, plus a
+# supporting index. rename_file re-keys a moved clip across every path-keyed
+# table in one transaction, the storage half of detecting a rename rather than
+# re-indexing footage that only moved on disk.
+
+
+class TestFingerprintMigration:
+    def test_init_db_adds_fingerprint_column_and_index(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        con = sidecar.connect()
+        try:
+            columns = {row["name"] for row in con.execute("PRAGMA table_info(files)").fetchall()}
+            indexes = {
+                row["name"]
+                for row in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'index'"
+                ).fetchall()
+            }
+        finally:
+            con.close()
+        assert "fingerprint" in columns
+        assert "idx_files_fingerprint" in indexes
+
+    def test_new_rows_default_fingerprint_to_null(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4")
+        assert sidecar.get_fingerprint("/videos/a.mp4") is None
+
+    def test_migration_adds_fingerprint_to_older_db_without_losing_rows(self, isolated_data_dir):
+        """Simulate a database from before fingerprints: a files table that
+        already has the per-pass flags but no fingerprint column, holding a
+        fully indexed row. init_db() must add only the missing column, leave
+        the row intact, and default its fingerprint to NULL so the metadata
+        pass backfills it on a later run rather than treating it as done."""
+        sidecar, data_dir = isolated_data_dir
+        data_dir.mkdir(parents=True, exist_ok=True)
+        con = sidecar.connect()
+        con.execute(
+            """
+            CREATE TABLE files (
+                path TEXT PRIMARY KEY,
+                folder TEXT,
+                duration REAL,
+                captured_at TEXT,
+                captured_approx INTEGER,
+                width INTEGER,
+                height INTEGER,
+                phash TEXT,
+                indexed_at TEXT,
+                ocr_done INTEGER DEFAULT 0,
+                speech_done INTEGER DEFAULT 0,
+                faces_done INTEGER DEFAULT 0
+            )
+            """
+        )
+        con.execute(
+            "INSERT INTO files(path, duration, phash, indexed_at) VALUES (?, ?, ?, ?)",
+            ("/videos/old.mp4", 7.5, "abc123", "2026-01-01T00:00:00"),
+        )
+        con.commit()
+        con.close()
+
+        sidecar.init_db()
+
+        row = sidecar.get_file("/videos/old.mp4")
+        assert row is not None
+        assert row["duration"] == 7.5
+        assert row["phash"] == "abc123"
+        assert row["indexed_at"] == "2026-01-01T00:00:00"
+        assert row["fingerprint"] is None
+        assert sidecar.get_fingerprint("/videos/old.mp4") is None
+
+    def test_migration_is_idempotent_for_fingerprint(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.init_db()
+        con = sidecar.connect()
+        columns = [row["name"] for row in con.execute("PRAGMA table_info(files)").fetchall()]
+        con.close()
+        assert columns.count("fingerprint") == 1
+
+
+class TestFingerprintAccessors:
+    def test_set_and_get_fingerprint_roundtrip(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4")
+        sidecar.set_fingerprint("/videos/a.mp4", "v1:1024:0011223344556677")
+        assert sidecar.get_fingerprint("/videos/a.mp4") == "v1:1024:0011223344556677"
+
+    def test_get_fingerprint_none_when_row_absent(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        assert sidecar.get_fingerprint("/videos/missing.mp4") is None
+
+    def test_get_fingerprint_none_when_not_yet_set(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4")
+        assert sidecar.get_fingerprint("/videos/a.mp4") is None
+
+    def test_set_fingerprint_on_unknown_path_is_noop(self, isolated_data_dir):
+        """An UPDATE with no matching row must not create one (same contract as
+        _mark_pass_done): there is nothing to fingerprint, so nothing happens."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.set_fingerprint("/videos/never.mp4", "v1:1:0000000000000000")
+        assert sidecar.has_file("/videos/never.mp4") is False
+        assert sidecar.get_fingerprint("/videos/never.mp4") is None
+
+    def test_set_fingerprint_overwrites_previous_value(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4")
+        sidecar.set_fingerprint("/videos/a.mp4", "v1:1:aaaaaaaaaaaaaaaa")
+        sidecar.set_fingerprint("/videos/a.mp4", "v1:2:bbbbbbbbbbbbbbbb")
+        assert sidecar.get_fingerprint("/videos/a.mp4") == "v1:2:bbbbbbbbbbbbbbbb"
+
+    def test_upsert_file_does_not_clear_existing_fingerprint(self, isolated_data_dir):
+        """upsert_file never touches the fingerprint column, so a later
+        metadata upsert (were one to happen) cannot wipe a fingerprint already
+        recorded for that row."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4", duration=5.0)
+        sidecar.set_fingerprint("/videos/a.mp4", "v1:5:cccccccccccccccc")
+        sidecar.upsert_file("/videos/a.mp4", duration=9.0)
+        assert sidecar.get_fingerprint("/videos/a.mp4") == "v1:5:cccccccccccccccc"
+
+    def test_files_missing_fingerprint_lists_only_null_rows_sorted(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/has.mp4")
+        sidecar.set_fingerprint("/videos/has.mp4", "v1:1:0000000000000000")
+        sidecar.upsert_file("/videos/missing_b.mp4")
+        sidecar.upsert_file("/videos/missing_a.mp4")
+        assert sidecar.files_missing_fingerprint() == [
+            "/videos/missing_a.mp4",
+            "/videos/missing_b.mp4",
+        ]
+
+    def test_files_missing_fingerprint_empty_when_all_set(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4")
+        sidecar.set_fingerprint("/videos/a.mp4", "v1:1:0000000000000000")
+        assert sidecar.files_missing_fingerprint() == []
+
+    def test_fingerprint_map_groups_paths_by_fingerprint(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        # Two paths carry one fingerprint (a duplicate/copy); a third is unique.
+        sidecar.upsert_file("/videos/a.mp4")
+        sidecar.set_fingerprint("/videos/a.mp4", "v1:10:1111111111111111")
+        sidecar.upsert_file("/videos/copy_of_a.mp4")
+        sidecar.set_fingerprint("/videos/copy_of_a.mp4", "v1:10:1111111111111111")
+        sidecar.upsert_file("/videos/b.mp4")
+        sidecar.set_fingerprint("/videos/b.mp4", "v1:20:2222222222222222")
+        assert sidecar.fingerprint_map() == {
+            "v1:10:1111111111111111": ["/videos/a.mp4", "/videos/copy_of_a.mp4"],
+            "v1:20:2222222222222222": ["/videos/b.mp4"],
+        }
+
+    def test_fingerprint_map_excludes_null_fingerprints(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/fp.mp4")
+        sidecar.set_fingerprint("/videos/fp.mp4", "v1:5:abcdefabcdefabcd")
+        sidecar.upsert_file("/videos/nofp.mp4")  # left NULL
+        assert sidecar.fingerprint_map() == {"v1:5:abcdefabcdefabcd": ["/videos/fp.mp4"]}
+
+    def test_fingerprint_map_empty_on_fresh_db(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        assert sidecar.fingerprint_map() == {}
+
+
+class TestRenameFile:
+    """rename_file re-keys a moved clip across every path-keyed table (files,
+    segments for both OCR and transcript, favorites, collection_members, faces)
+    in one transaction, so the whole index follows the clip and nothing is left
+    pointing at the old path. It returns False for an unknown source and
+    refuses (ValueError) to fold a move onto an already-indexed target."""
+
+    def _populate_all_tables(self, sidecar, path):
+        """Give *path* a row in every path-keyed table, returning the id of the
+        collection its membership was added under."""
+        sidecar.upsert_file(
+            path,
+            folder="shoot-a",
+            duration=12.5,
+            phash="phash-xyz",
+            width=1920,
+            height=1080,
+        )
+        sidecar.set_fingerprint(path, "v1:12345:0123456789abcdef")
+        sidecar.mark_ocr_done(path)
+        sidecar.mark_faces_done(path)
+        sidecar.add_segment(path, start=1.0, end=2.0, source="ocr", text="Grand Opening")
+        sidecar.add_segment(path, start=3.0, end=4.0, source="speech", text="hello there friend")
+        sidecar.add_favorite(path)
+        collection_id = sidecar.create_collection("My Picks")
+        sidecar.add_to_collection(collection_id, path, timecode=1.5)
+        sidecar.add_face(
+            path, t=2.0, x=0.1, y=0.1, w=0.2, h=0.3, det_score=0.9, embedding=b"emb-bytes"
+        )
+        return collection_id
+
+    def test_rename_returns_true_and_moves_files_row(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        old, new = "/videos/old_name.mp4", "/videos/new_name.mp4"
+        self._populate_all_tables(sidecar, old)
+
+        assert sidecar.rename_file(old, new) is True
+
+        assert sidecar.has_file(old) is False
+        assert sidecar.has_file(new) is True
+
+    def test_rename_preserves_every_other_files_column(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        old, new = "/videos/old_name.mp4", "/videos/new_name.mp4"
+        self._populate_all_tables(sidecar, old)
+
+        sidecar.rename_file(old, new)
+
+        row = sidecar.get_file(new)
+        assert row["folder"] == "shoot-a"
+        assert row["duration"] == 12.5
+        assert row["phash"] == "phash-xyz"
+        assert row["width"] == 1920
+        assert row["height"] == 1080
+        assert row["ocr_done"] == 1
+        assert row["faces_done"] == 1
+        # The fingerprint is unchanged by a move: same bytes, new path.
+        assert row["fingerprint"] == "v1:12345:0123456789abcdef"
+
+    def test_rename_moves_segments_and_search_still_hits_under_new_path(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        old, new = "/videos/old_name.mp4", "/videos/new_name.mp4"
+        self._populate_all_tables(sidecar, old)
+
+        sidecar.rename_file(old, new)
+
+        ocr_hits = sidecar.search_segments("opening", source="ocr")
+        assert len(ocr_hits) == 1
+        assert ocr_hits[0]["file"] == new
+        assert ocr_hits[0]["start"] == 1.0
+        assert ocr_hits[0]["end"] == 2.0
+        assert ocr_hits[0]["text"] == "Grand Opening"
+        speech_hits = sidecar.search_segments("friend", source="speech")
+        assert [h["file"] for h in speech_hits] == [new]
+        # Nothing found still points at the old path.
+        assert all(h["file"] == new for h in sidecar.search_segments("opening"))
+
+    def test_rename_moves_favorite(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        old, new = "/videos/old_name.mp4", "/videos/new_name.mp4"
+        self._populate_all_tables(sidecar, old)
+
+        sidecar.rename_file(old, new)
+
+        assert sidecar.is_favorite(new) is True
+        assert sidecar.is_favorite(old) is False
+
+    def test_rename_moves_collection_membership_with_timecode(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        old, new = "/videos/old_name.mp4", "/videos/new_name.mp4"
+        collection_id = self._populate_all_tables(sidecar, old)
+
+        sidecar.rename_file(old, new)
+
+        members = sidecar.get_collection_members(collection_id)
+        assert [m["file"] for m in members] == [new]
+        assert members[0]["timecode"] == 1.5
+
+    def test_rename_moves_face_detections_with_embedding(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        old, new = "/videos/old_name.mp4", "/videos/new_name.mp4"
+        self._populate_all_tables(sidecar, old)
+
+        sidecar.rename_file(old, new)
+
+        assert sidecar.faces_for_files([old]) == []
+        moved = sidecar.faces_for_files([new])
+        assert len(moved) == 1
+        assert moved[0]["file"] == new
+        assert moved[0]["embedding"] == b"emb-bytes"
+        assert moved[0]["t"] == 2.0
+
+    def test_rename_leaves_no_table_referencing_the_old_path(self, isolated_data_dir):
+        """The atomic guarantee, checked directly: after a successful rename,
+        not one path-keyed table still holds a row under the old path."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        old, new = "/videos/old_name.mp4", "/videos/new_name.mp4"
+        self._populate_all_tables(sidecar, old)
+
+        sidecar.rename_file(old, new)
+
+        con = sidecar.connect()
+        try:
+            leftovers = {
+                table: con.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE {column} = ?", (old,)
+                ).fetchone()[0]
+                for table, column in (
+                    ("files", "path"),
+                    ("segments", "file"),
+                    ("favorites", "file"),
+                    ("collection_members", "file"),
+                    ("faces", "file"),
+                )
+            }
+        finally:
+            con.close()
+        assert leftovers == {
+            "files": 0,
+            "segments": 0,
+            "favorites": 0,
+            "collection_members": 0,
+            "faces": 0,
+        }
+
+    def test_rename_returns_false_when_source_absent(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        assert sidecar.rename_file("/videos/never.mp4", "/videos/wherever.mp4") is False
+        # No stray row conjured at the target either.
+        assert sidecar.has_file("/videos/wherever.mp4") is False
+
+    def test_rename_onto_occupied_target_raises_and_changes_nothing(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        old, occupied = "/videos/old_name.mp4", "/videos/occupied.mp4"
+        self._populate_all_tables(sidecar, old)
+        sidecar.upsert_file(occupied, duration=99.0)
+
+        with pytest.raises(ValueError):
+            sidecar.rename_file(old, occupied)
+
+        # The rejected rename left both clips exactly as they were.
+        assert sidecar.has_file(old) is True
+        assert sidecar.get_file(occupied)["duration"] == 99.0
+        assert sidecar.is_favorite(old) is True
+        assert [h["file"] for h in sidecar.search_segments("opening")] == [old]
