@@ -2898,7 +2898,7 @@
       if (isOpen) {
         row.disabled = true;
       } else {
-        row.addEventListener("click", () => sendToCapcut(p.path, p.name || "CapCut"));
+        row.addEventListener("click", () => sendToCapcut(p.path, p.name || "CapCut", row));
         if (!firstEnabled) firstEnabled = row;
       }
       list.appendChild(row);
@@ -2907,9 +2907,24 @@
     (firstEnabled || $("capcutCancel")).focus();
   }
 
-  async function sendToCapcut(draftPath, name) {
+  // A send writes into a real CapCut project file and can take seconds
+  // (pgrep, per-clip ffprobe, backup, atomic write). Without a guard a second
+  // row click mid-request would write to a SECOND project, and because the
+  // toast is a singleton its Undo would replace the first project's only
+  // Undo. Same double-submit convention as the enroll flow.
+  let capcutSending = false;
+
+  async function sendToCapcut(draftPath, name, row) {
+    if (capcutSending) return;
     const files = stagedFiles();
     if (!files.length) { toast("Stage some clips first."); return; }
+    capcutSending = true;
+    // Freeze the picker and say what is happening on the clicked row; the
+    // silent seconds-long wait is exactly what invites the second click.
+    const rows = $("capcutList").querySelectorAll(".capcut-row");
+    rows.forEach((b) => { b.disabled = true; });
+    const stateEl = row ? row.querySelector(".cc-state") : null;
+    if (stateEl) stateEl.textContent = "sending...";
     try {
       const r = await fetch("/api/capcut/send", {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -2930,6 +2945,13 @@
       toastAction(msg, "Undo", () => undoCapcut(draftPath));
     } catch (e) {
       toast("Couldn't send to CapCut");
+    } finally {
+      capcutSending = false;
+      // On failure the modal is still open: put the rows back so the user can
+      // retry or pick another project (open drafts stay disabled). After a
+      // success this touches a list the next open re-renders; harmless.
+      rows.forEach((b) => { if (!b.classList.contains("cc-open")) b.disabled = false; });
+      if (stateEl) stateEl.textContent = "add clips";
     }
   }
 
