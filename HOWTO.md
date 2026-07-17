@@ -189,7 +189,8 @@ you let go and the clip drops itself in within about a second. If Brolly does
 not have permission to finish the drop for you, a small card appears at that
 spot instead; drag that card the last inch into CapCut and you are done. The
 card also shows up whenever the app under your cursor can't take the clip
-automatically (including Finder and the Desktop), so the drag is never lost.
+automatically (including Finder, the Desktop, and the browser window itself,
+so letting go anywhere on your own screen works), and the drag is never lost.
 This works across monitors too: if CapCut lives on your other screen, drag
 the clip over to it and let go; Brolly checks where your mouse really is,
 so a second display never confuses it.
@@ -212,18 +213,29 @@ how you launched the app; it is whichever one is asking. This is a broad
 permission to control the mouse and keyboard while Brolly is running; Brolly
 only ever uses it to finish a drop, and you can switch it back off anytime.
 
-**Send several clips at once.** Select several results, turn on **Select**,
-and export them: the app gathers the selected clips into a folder. Import
-that folder into CapCut to bring the clips into your project.
+**Send several clips at once.** Turn on **Select**, pick your clips, and the
+staging tray offers three exits:
 
-Before exporting, choose how the folder should hold the clips:
+- **Drag all** (the dotted grip at the tray's left): one drag drops every
+  staged clip into CapCut at once, same hand-off card as the single-clip drag.
+- **Send to CapCut**: pick one of your CapCut projects and the clips land in
+  its media panel, ready the next time you open it. The project must be closed
+  in CapCut first (CapCut only re-reads a project when it opens it); one click
+  undoes a send.
+- **Export folder**: gather the clips into a folder on disk, for hand-offs,
+  archiving, or any other editor.
 
-- **Aliases (default)**: lightweight links to the original files. Nothing is
-  copied or duplicated, so exporting is instant even for a large selection, but
-  the footage folder must stay connected and in place for CapCut to read them.
-- **Copies**: check "Copy files (portable)" to write real, independent copies
-  instead. The exported folder is then self-contained and can be moved, zipped,
-  or handed off, at the cost of using more disk space and taking longer to write.
+Before exporting a folder, choose how it should hold the clips:
+
+- **Links (default)**: lightweight links to the original files. Nothing is
+  copied, so exporting is instant even for a large selection. Fine for Finder
+  and most apps, but **CapCut refuses to import them**, its importer only
+  accepts real files.
+- **Copies**: check "Copy files (CapCut needs this)" to write real,
+  independent copies. Self-contained, movable, and CapCut-friendly, at the
+  cost of disk space and write time. For CapCut, skip the folder entirely
+  when you can: Drag all and Send to CapCut both reference your originals
+  with zero copying.
 
 Exports go to `~/broll-exports` by default (change it with `BROLL_EXPORT_DIR`).
 

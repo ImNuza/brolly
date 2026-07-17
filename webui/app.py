@@ -1714,9 +1714,9 @@ def _pointer_location() -> tuple[float, float] | None:
 def _owner_under_point(x: float, y: float) -> str | None:
     """Name of the app owning the frontmost normal window under (x, y), or
     None (empty desktop, or lookup unavailable). Duplicates the helper's
-    CGWindowList walk on purpose: the browser filter must run BEFORE a helper
-    process spawns, because spawning replaces (kills) a live chip from a
-    previous real hand-off."""
+    CGWindowList walk on purpose: the browser check must run BEFORE the
+    helper spawns, since it decides the SHELF_AUTO env the helper is born
+    with (a browser-owned release downgrades to the manual card)."""
     try:
         import Quartz  # noqa: PLC0415
 
@@ -1813,11 +1813,18 @@ def shelf(body: ShelfBody, request: Request) -> dict:
     point = _pointer_location()
     x, y = point if point is not None else (body.x, body.y)
     owner = _owner_under_point(x, y)
-    if owner is not None and _is_browser(owner):
-        # Leave a trace: a wrong ignore here would otherwise look exactly
-        # like the original "drag does nothing, zero evidence" bug.
-        print(f"[webui] shelf release on browser window ({owner}) at ({x:.0f}, {y:.0f}): ignored")
-        return {"ok": True, "ignored": "browser"}
+    # A release on a browser window still spawns the chip, card-only. This
+    # used to be a silent ignore ("a drag back onto a web page asked for
+    # nothing"), but with a maximized browser window nearly EVERY reachable
+    # release point is browser-owned (CapCut full-screen on its own Space,
+    # or stacked behind the browser), so real hand-offs died with zero
+    # evidence: no chip, no toast, no log line. Spawning card-only keeps
+    # both original safety properties, the synthetic mouse never acts on a
+    # web page, and the user's own hand finishes the drop wherever they
+    # take the card, even across a Space swipe to a full-screen editor.
+    card_only = owner is not None and _is_browser(owner)
+    if card_only:
+        print(f"[webui] shelf release on browser window ({owner}) at ({x:.0f}, {y:.0f}): card-only hand-off")
     log_path = sidecar.data_dir() / "shelf.log"
     env = dict(
         os.environ,
@@ -1828,9 +1835,12 @@ def shelf(body: ShelfBody, request: Request) -> dict:
     # the child must see exactly the contract this handler sets. A stale
     # SHELF_FILE alongside SHELF_FILES is shadowed by shelf.py's precedence,
     # but a stale SHELF_LABEL would silently override the derived
-    # "N clips" label on every batch drag.
-    for stale in ("SHELF_FILE", "SHELF_FILES", "SHELF_LABEL"):
+    # "N clips" label on every batch drag, and a stale SHELF_AUTO=0 would
+    # silently downgrade every drop to the manual card.
+    for stale in ("SHELF_FILE", "SHELF_FILES", "SHELF_LABEL", "SHELF_AUTO"):
         env.pop(stale, None)
+    if card_only:
+        env["SHELF_AUTO"] = "0"
     if batch:
         # One NSDraggingSession carries the whole set; shelf.py derives the
         # card label itself (the sole basename for one clip, "N clips" for

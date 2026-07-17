@@ -2881,13 +2881,18 @@ class TestApiShelf:
         assert resp.status_code == 400
         assert spawned == []
 
-    def test_release_on_a_browser_window_is_ignored(
+    def test_release_on_a_browser_window_spawns_card_only(
         self, app_module, footage_root, client, monkeypatch
     ):
-        """A release that lands on a browser window is a drag that ended back
-        on a web page (usually Brolly's own): no chip may spawn, and, just
-        as important, a live chip from a previous real hand-off must be left
-        alone, since spawning replaces (kills) it."""
+        """A release on a browser window still hands off, but card-only.
+
+        This used to be a silent ignore, which read as "drag does nothing,
+        zero evidence" for anyone whose browser window covers the screen
+        (a maximized window means nearly every reachable release point is
+        browser-owned, e.g. with CapCut full-screen on its own Space). The
+        chip must spawn so the drag is never lost, with the automatic
+        finish forced off (SHELF_AUTO=0): a synthetic mouse must never act
+        on a web page, only the user's own hand moves the card from there."""
         clip = footage_root / "clip.mp4"
         clip.write_bytes(b"fake video bytes")
         spawned = []
@@ -2895,15 +2900,31 @@ class TestApiShelf:
         monkeypatch.setattr(
             app_module, "_owner_under_point", lambda x, y: "Google Chrome"
         )
-        live = _FakeShelfProc()
-        monkeypatch.setattr(app_module, "_shelf_proc", live)
 
         resp = client.post("/api/shelf", json={"file": str(clip), "x": 1.0, "y": 2.0})
 
         assert resp.status_code == 200
-        assert resp.json() == {"ok": True, "ignored": "browser"}
-        assert spawned == []
-        assert live.terminated is False
+        assert resp.json() == {"ok": True}
+        assert len(spawned) == 1
+        assert spawned[0]["env"]["SHELF_AUTO"] == "0"
+        assert spawned[0]["env"]["SHELF_FILE"] == str(clip.resolve())
+
+    def test_release_off_a_browser_window_leaves_auto_enabled(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """The card-only downgrade is scoped to browser-owned releases: a
+        release anywhere else must leave SHELF_AUTO unset so the chip's own
+        trust check decides whether to finish the drop automatically."""
+        clip = footage_root / "clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        spawned = []
+        self._capture_popen(app_module, monkeypatch, spawned)
+        monkeypatch.setattr(app_module, "_owner_under_point", lambda x, y: "Telegram")
+
+        resp = client.post("/api/shelf", json={"file": str(clip), "x": 1.0, "y": 2.0})
+
+        assert resp.status_code == 200
+        assert "SHELF_AUTO" not in spawned[0]["env"]
 
     def test_release_on_an_editor_window_still_spawns(
         self, app_module, footage_root, client, monkeypatch
