@@ -200,6 +200,14 @@ to another app when you drag out of a page; the drop lands empty no matter
 what the page does. The card is a native macOS hand-off that carries the
 actual file, exactly like dragging from Finder.
 
+**Skip the extra step: the corner grip.** Hover a result and a small dotted
+grip appears in its top-right corner. Press it and drag in one continuous
+motion; nothing needs to be dropped twice. Release over CapCut and, with the
+Accessibility permission, the clip drops itself in right there; release
+anywhere else and the pickup card appears exactly where you let go. The same
+grip on the staging tray aims the whole selected batch at once. (In Select
+mode the corner shows the checkmark instead; use the tray's grip there.)
+
 If CapCut is in full-screen mode (on its own desktop), you cannot drop onto
 it directly; let go anywhere, swipe over to CapCut, and the card will be
 waiting there (it stays for a few minutes); drag it into the media panel. For

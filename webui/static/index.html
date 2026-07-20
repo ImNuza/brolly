@@ -789,6 +789,38 @@
   .card.selected .select-check { background: var(--accent); border-color: transparent; color: #1a0d05; }
   .card.selected { outline: 2px solid var(--accent); outline-offset: -1px; }
 
+  /* Aim grip: press it and drag anywhere on screen in ONE motion; the native
+     chip takes over at the release point (auto-drop over CapCut with the
+     Accessibility permission, else the pickup card appears right there).
+     Exists because a page drag can't carry a real file, but a captured
+     pointer CAN keep reporting where the hand went after it leaves the
+     window. Hover-only, and hidden in select mode where this corner belongs
+     to the checkmark. */
+  .grab {
+    position: absolute; top: 10px; right: 10px; z-index: 2;
+    width: 26px; height: 26px; border-radius: 7px;
+    background: rgba(10,10,12,0.75); backdrop-filter: blur(6px);
+    border: 1.5px solid var(--line-2); color: var(--muted);
+    display: none; align-items: center; justify-content: center;
+    cursor: grab; touch-action: none;
+  }
+  .thumb:hover .grab { display: flex; }
+  .grab:hover { color: var(--accent-2); border-color: var(--accent); }
+  .grab:active { cursor: grabbing; }
+  .card.selectable .grab { display: none; }
+
+  /* The in-page ghost that chases the pointer while aiming. Pinned inside
+     the viewport: once the pointer is out of the window the OS cursor is
+     the indicator and the ghost waits at the edge. */
+  .aim-ghost {
+    position: fixed; z-index: 200; pointer-events: none;
+    background: var(--bg-2); border: 1.5px solid var(--accent); border-radius: 10px;
+    padding: 7px 12px; font-family: var(--mono); font-size: 12px; color: var(--text);
+    box-shadow: 0 18px 50px -18px rgba(0,0,0,0.85);
+    transform: translate(14px, 10px);
+    max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+
   /* Export tray: fixed bottom bar, shows the current selection, the aliases-
      vs-copies choice, and the export action. Hidden entirely outside select
      mode or when nothing is selected, mirroring the modal's .open
@@ -839,7 +871,6 @@
   }
   .export-tray .et-drag-all:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
   .export-tray .et-drag-all:active { cursor: grabbing; }
-  .export-tray .et-drag-all.dragging { opacity: 0.55; }
 
   /* Send-to-CapCut picker: reuses the enroll-overlay backdrop/card. Project
      rows follow the collection-row grammar (rounded, accent hover); an open
@@ -1264,7 +1295,7 @@
   </div>
 
   <div class="export-tray" id="exportTray">
-    <div class="et-drag-all" id="etDragAll" draggable="true" title="Drag all staged clips into CapCut or Finder; a small chip finishes the drop">
+    <div class="et-drag-all" id="etDragAll" title="Press and drag anywhere in one motion; all staged clips drop where you release">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="5" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="9" cy="19" r="1.6"/><circle cx="15" cy="5" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="15" cy="19" r="1.6"/></svg>
     </div>
     <div class="et-count" id="etCount"><b>0</b> selected</div>
@@ -2139,6 +2170,78 @@
   // so depth stays >= 1 and correctly suppresses the hand-off; zeroing on
   // drop would turn exactly that case into a spurious server call.)
 
+  // One-motion hand-off: pointer capture keeps a pressed mouse reporting
+  // even after it leaves the window, so a single press-drag-release can
+  // carry the release point to /api/shelf without an HTML5 drag ever
+  // starting (a page drag can't deliver a file anyway; this skips its
+  // wasted gesture). The chip finishes at that exact spot: auto-drop over
+  // a visible editor with the Accessibility permission, the pickup card
+  // otherwise. filesFor runs at press time so the tray grip hands off
+  // whatever is staged at that moment.
+  function startAim(e, filesFor) {
+    if (e.button !== 0) return;
+    const files = filesFor();
+    if (!files.length) return;
+    // preventDefault on pointerdown also stops the draggable thumb above
+    // this grip from starting its own HTML5 drag out of the same press.
+    e.preventDefault();
+    e.stopPropagation();
+    deactivateScrub();
+    suppressClick = true;
+    const handle = e.currentTarget;
+    try { handle.setPointerCapture(e.pointerId); } catch (err) { /* capture is an enhancement, aiming still works */ }
+    const ghost = document.createElement("div");
+    ghost.className = "aim-ghost";
+    ghost.textContent = files.length === 1 ? files[0].split("/").pop() : files.length + " clips";
+    document.body.appendChild(ghost);
+    const place = (ev) => {
+      ghost.style.left = Math.max(0, Math.min(window.innerWidth - 46, ev.clientX)) + "px";
+      ghost.style.top = Math.max(0, Math.min(window.innerHeight - 34, ev.clientY)) + "px";
+    };
+    place(e);
+    const teardown = () => {
+      handle.removeEventListener("pointermove", place);
+      handle.removeEventListener("pointerup", up);
+      handle.removeEventListener("pointercancel", cancel);
+      document.removeEventListener("keydown", esc, true);
+      try { handle.releasePointerCapture(e.pointerId); } catch (err) { /* already released */ }
+      setTimeout(() => { suppressClick = false; }, 0);
+    };
+    const up = (ev) => {
+      teardown();
+      // A release back inside the page is a change of mind, exactly like
+      // dropping a card drag back where it started.
+      const inside = ev.clientX >= 0 && ev.clientY >= 0 &&
+        ev.clientX <= window.innerWidth && ev.clientY <= window.innerHeight;
+      if (inside) { ghost.remove(); return; }
+      // The chip needs a moment to appear at the release point; the ghost
+      // waits at the viewport edge as the bridge so the hand-off never
+      // looks dead between release and chip.
+      ghost.textContent = "handing off...";
+      setTimeout(() => ghost.remove(), 1400);
+      fetch("/api/shelf", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ files, x: ev.screenX, y: ev.screenY }),
+      })
+        .then((r) => {
+          if (!r.ok) {
+            ghost.remove();
+            toast(r.status === 404 || r.status === 403
+              ? "Couldn't send the clips. Is the footage drive connected?"
+              : "Couldn't start the hand-off");
+          }
+        })
+        .catch(() => { ghost.remove(); toast("Couldn't start the hand-off"); });
+    };
+    const cancel = () => { teardown(); ghost.remove(); };
+    const esc = (ev) => { if (ev.key === "Escape") { ev.stopPropagation(); teardown(); ghost.remove(); } };
+    handle.addEventListener("pointermove", place);
+    handle.addEventListener("pointerup", up);
+    handle.addEventListener("pointercancel", cancel);
+    document.addEventListener("keydown", esc, true);
+  }
+
   function wireDragOut(el, res) {
     el.draggable = true;
     el.addEventListener("dragstart", (e) => {
@@ -2301,6 +2404,10 @@
           '<div class="select-check" data-act="select">' +
             '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>' +
           '</div>' +
+          (unavailable ? '' :
+            '<div class="grab" title="Press and drag anywhere in one motion; the drop finishes where you release">' +
+              '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="5" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="9" cy="19" r="1.6"/><circle cx="15" cy="5" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="15" cy="19" r="1.6"/></svg>' +
+            '</div>') +
           // Score sits top-left; the offline badge takes that spot instead
           // when the clip is unavailable, so the two never overlap.
           (unavailable
@@ -2443,6 +2550,8 @@
       } else {
         if (CAN_SCRUB) wireScrub(card, res);
         wireDragOut(card.querySelector(".thumb"), res);
+        card.querySelector(".grab").addEventListener("pointerdown",
+          (e) => startAim(e, () => [res.file]));
       }
       // Alternate takes can be dragged out too (they carry file/filename);
       // they're too small to scrub. Skip a take whose own drive is unplugged:
@@ -2461,7 +2570,7 @@
     if (CAN_SCRUB && !localStorage.getItem("brollyDragTipSeenV2")) {
       const tip = document.createElement("div");
       tip.className = "drag-tip";
-      tip.innerHTML = '<span>Tip: drag any clip straight into CapCut (or Finder), Brolly finishes the drop</span>' +
+      tip.innerHTML = '<span>Tip: press a clip\'s corner grip and drag anywhere in one motion, the drop finishes where you release</span>' +
         '<button title="Dismiss">✕</button>';
       tip.querySelector("button").addEventListener("click", () => {
         localStorage.setItem("brollyDragTipSeenV2", "1");
@@ -2760,56 +2869,12 @@
   }
 
   function wireDragAll() {
-    const handle = $("etDragAll");
-    handle.addEventListener("dragstart", (e) => {
-      const files = stagedFiles();
-      if (!files.length) { e.preventDefault(); return; }
-      // A drag must own the pointer: stop any live scrub, and reset the same
-      // drag bookkeeping wireDragOut resets.
-      deactivateScrub();
-      suppressClick = true;
-      dragEscaped = false;
-      dragDepth = 0;                       // dragenter for the handle fires right after
-      e.dataTransfer.effectAllowed = "copy";
-      // Light, multi-file mirror of the per-card drag data: uri-list and plain
-      // text both carry every path (DownloadURL is single-file only and Chrome
-      // never fulfils it anyway, so it is left off). The hand-off below is what
-      // actually moves the files.
-      e.dataTransfer.setData("text/uri-list",
-        files.map((f) => "file://" + f.split("/").map(encodeURIComponent).join("/")).join("\r\n"));
-      e.dataTransfer.setData("text/plain", files.join("\n"));
-      handle.classList.add("dragging");
-    });
-    handle.addEventListener("dragend", (e) => {
-      handle.classList.remove("dragging");
-      // Same "released off the page" test as wireDragOut: dragDepth is the
-      // reliable signal, the window-frame geometry is a backup for a missed
-      // dragleave, and an Esc-cancelled drag never hands off.
-      const outside =
-        e.screenX < window.screenX ||
-        e.screenY < window.screenY ||
-        e.screenX > window.screenX + window.outerWidth ||
-        e.screenY > window.screenY + window.outerHeight;
-      if ((dragDepth === 0 || outside) && !dragEscaped) {
-        const files = stagedFiles();
-        if (files.length) {
-          fetch("/api/shelf", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ files, x: e.screenX, y: e.screenY }),
-          })
-            .then((r) => {
-              if (!r.ok) {
-                toast(r.status === 404 || r.status === 403
-                  ? "Couldn't send the clips. Is the footage drive connected?"
-                  : "Couldn't start the hand-off");
-              }
-            })
-            .catch(() => toast("Couldn't start the hand-off"));
-        }
-      }
-      setTimeout(() => { suppressClick = false; }, 0);
-    });
+    // The tray grip aims the whole staged batch with the same one-motion
+    // gesture as the per-card grip: press, drag anywhere, release, and the
+    // chip carries every staged clip from the release point. It replaced an
+    // HTML5 drag here; the page drag could never deliver the files anyway,
+    // and the captured pointer removes its extra drop-then-drag-again step.
+    $("etDragAll").addEventListener("pointerdown", (e) => startAim(e, stagedFiles));
   }
 
   // ---------------------------------------------------------------------
