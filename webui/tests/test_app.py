@@ -102,6 +102,23 @@ class FakeStore:
         }
 
 
+class _FakeSceneProc:
+    """Minimal stand-in for the `sentrysearch index` Popen handle the
+    pause/resume endpoints signal: a fixed pid and a poll() that reports the
+    child as still running (returncode None) or already exited (an int)."""
+
+    def __init__(self, pid: int = 4321, returncode: int | None = None):
+        self.pid = pid
+        self._returncode = returncode
+        self.terminated = False
+
+    def poll(self):
+        return self._returncode
+
+    def terminate(self):
+        self.terminated = True
+
+
 def _hit(source_file: str, start: float, end: float, score: float) -> dict:
     return {
         "source_file": source_file,
@@ -421,6 +438,164 @@ class TestApiFolders:
 
         assert resp.status_code == 200
         assert resp.json() == {"folders": []}
+
+
+# ---------------------------------------------------------------------------
+# /api/folders_status: per-monitored-root status for the left pane
+# ---------------------------------------------------------------------------
+
+
+class TestApiFoldersStatus:
+    def test_shape_indexed_and_stray_counts(
+        self, app_module, footage_root, isolated_data_dir, client, monkeypatch
+    ):
+        """One entry per monitored root, carrying path/name/exists plus the
+        indexed clip count (from the store) and the stray count (on-disk
+        videos with no scene vectors yet)."""
+        root = footage_root
+        # a.mp4 is indexed; b.mp4 (nested) and c.mp4 are strays on disk.
+        (root / "a.mp4").write_bytes(b"x")
+        (root / "sub").mkdir()
+        (root / "sub" / "b.mp4").write_bytes(b"x")
+        (root / "c.mp4").write_bytes(b"x")
+        indexed = [str((root / "a.mp4").resolve())]
+
+        monkeypatch.setattr(app_module.state, "embedder", FakeEmbedder())
+        monkeypatch.setattr(app_module.state, "store", FakeStore([], source_files=indexed))
+
+        resp = client.get("/api/folders_status")
+
+        assert resp.status_code == 200
+        folders = resp.json()["folders"]
+        assert len(folders) == 1
+        entry = folders[0]
+        assert set(entry.keys()) == {"path", "name", "exists", "indexed_count", "stray_count"}
+        assert entry["path"] == str(root)
+        assert entry["name"] == root.name
+        assert entry["exists"] is True
+        assert entry["indexed_count"] == 1
+        assert entry["stray_count"] == 2
+
+    def test_all_indexed_reports_zero_strays(
+        self, app_module, footage_root, isolated_data_dir, client, monkeypatch
+    ):
+        root = footage_root
+        (root / "only.mp4").write_bytes(b"x")
+        indexed = [str((root / "only.mp4").resolve())]
+
+        monkeypatch.setattr(app_module.state, "embedder", FakeEmbedder())
+        monkeypatch.setattr(app_module.state, "store", FakeStore([], source_files=indexed))
+
+        entry = client.get("/api/folders_status").json()["folders"][0]
+        assert entry["indexed_count"] == 1
+        assert entry["stray_count"] == 0
+
+    def test_non_video_files_are_not_counted_as_strays(
+        self, app_module, footage_root, isolated_data_dir, client, monkeypatch
+    ):
+        root = footage_root
+        (root / "notes.txt").write_bytes(b"x")
+        (root / ".hidden.mp4").write_bytes(b"x")  # dotfile: rejected by the enumerator
+        (root / "real.mov").write_bytes(b"x")
+
+        monkeypatch.setattr(app_module.state, "embedder", FakeEmbedder())
+        monkeypatch.setattr(app_module.state, "store", FakeStore([], source_files=[]))
+
+        entry = client.get("/api/folders_status").json()["folders"][0]
+        assert entry["stray_count"] == 1  # only real.mov
+
+    def test_unreachable_root_reports_zero_strays(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        """An offline/unreadable root is flagged exists=False and reports zero
+        strays (we cannot know what is on a drive we cannot read), while its
+        indexed count still comes from the store."""
+        missing = Path("/no/such/drive/footage")
+        monkeypatch.setattr(app_module, "FOOTAGE_ROOTS", [missing])
+        monkeypatch.setattr(app_module.state, "embedder", FakeEmbedder())
+        monkeypatch.setattr(app_module.state, "store", FakeStore([], source_files=[]))
+
+        entry = client.get("/api/folders_status").json()["folders"][0]
+        assert entry["path"] == str(missing)
+        assert entry["exists"] is False
+        assert entry["stray_count"] == 0
+
+    def test_deliberately_skipped_long_clips_are_not_counted_as_strays(
+        self, app_module, footage_root, isolated_data_dir, client, monkeypatch
+    ):
+        """A clip the indexer skipped for exceeding the length limit never
+        enters the scene store, so it must NOT be counted as a stray forever.
+        After a completed index, a folder of normal + a few over-length clips
+        reports zero strays."""
+        root = footage_root
+        (root / "short1.mp4").write_bytes(b"x")
+        (root / "short2.mp4").write_bytes(b"x")
+        (root / "long1.mp4").write_bytes(b"x")
+        (root / "long2.mp4").write_bytes(b"x")
+        # Two short clips indexed; two long clips recorded skipped by the
+        # metadata stage (in the resolved-path form that stage records).
+        indexed = [
+            str((root / "short1.mp4").resolve()),
+            str((root / "short2.mp4").resolve()),
+        ]
+        isolated_data_dir.record_skipped(str((root / "long1.mp4").resolve()), ".", 600.0)
+        isolated_data_dir.record_skipped(str((root / "long2.mp4").resolve()), ".", 900.0)
+
+        monkeypatch.setattr(app_module.state, "embedder", FakeEmbedder())
+        monkeypatch.setattr(app_module.state, "store", FakeStore([], source_files=indexed))
+
+        entry = client.get("/api/folders_status").json()["folders"][0]
+        assert entry["indexed_count"] == 2
+        assert entry["stray_count"] == 0
+
+    def test_force_added_skipped_clip_still_counts_as_stray_until_indexed(
+        self, app_module, footage_root, isolated_data_dir, client, monkeypatch
+    ):
+        """A clip the user chose to 'add anyway' (force-index) is pending
+        indexing, so while it is still recorded skipped but not yet in the
+        store it must remain a stray -- unlike an ordinarily-skipped clip."""
+        root = footage_root
+        (root / "long.mp4").write_bytes(b"x")
+        isolated_data_dir.record_skipped(str((root / "long.mp4").resolve()), ".", 600.0)
+        isolated_data_dir.add_force_index(str((root / "long.mp4").resolve()))
+
+        monkeypatch.setattr(app_module.state, "embedder", FakeEmbedder())
+        monkeypatch.setattr(app_module.state, "store", FakeStore([], source_files=[]))
+
+        entry = client.get("/api/folders_status").json()["folders"][0]
+        assert entry["stray_count"] == 1
+
+    def test_status_is_cached_within_ttl_and_rewalks_after_expiry(
+        self, app_module, footage_root, isolated_data_dir, client, monkeypatch
+    ):
+        """Two back-to-back /api/folders_status calls within the TTL walk the
+        disk only once (cache hit); once the cached entry expires, the next
+        call walks again. The cache key is roots+reachability only (no mtime),
+        so ordinary FS churn does not bust it inside the window."""
+        root = footage_root
+        (root / "a.mp4").write_bytes(b"x")
+
+        calls = {"n": 0}
+        real_iter = app_module.indexer_extra._iter_video_files
+
+        def _counting_iter(r):
+            calls["n"] += 1
+            return real_iter(r)
+
+        monkeypatch.setattr(app_module.indexer_extra, "_iter_video_files", _counting_iter)
+        monkeypatch.setattr(app_module.state, "embedder", FakeEmbedder())
+        monkeypatch.setattr(app_module.state, "store", FakeStore([], source_files=[]))
+        # Start from an empty cache so the first call is a guaranteed miss.
+        app_module.state.folders_status_cache = None
+
+        client.get("/api/folders_status")
+        client.get("/api/folders_status")
+        assert calls["n"] == 1  # second call served from cache, no re-walk
+
+        # Age the cached entry past the TTL; the next call must re-walk.
+        app_module.state.folders_status_cache["at"] -= app_module.FOLDERS_STATUS_TTL + 1
+        client.get("/api/folders_status")
+        assert calls["n"] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -877,6 +1052,240 @@ class TestApiStatusFootageRoots:
 
 
 # ---------------------------------------------------------------------------
+# /api/reindex/pause + /api/reindex/resume: pause/resume a running index
+# ---------------------------------------------------------------------------
+
+
+class TestApiReindexPauseResume:
+    def test_status_reindex_object_includes_paused(self, app_module, client, monkeypatch):
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+        reindex = client.get("/api/status").json()["reindex"]
+        assert "paused" in reindex
+        assert reindex["paused"] is False
+
+    def test_pause_is_noop_when_nothing_running(self, app_module, client):
+        resp = client.post("/api/reindex/pause")
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True, "paused": False}
+        # No run in progress, so the flag stays False.
+        assert app_module.state.reindex_status["paused"] is False
+
+    def test_pause_then_resume_flips_the_paused_flag(self, app_module, client, monkeypatch):
+        # Pretend a run is in progress without actually starting the worker.
+        app_module.state.reindex_status["running"] = True
+        app_module.state.pause_event.set()
+        try:
+            paused = client.post("/api/reindex/pause")
+            assert paused.json() == {"ok": True, "paused": True}
+            assert app_module.state.reindex_status["paused"] is True
+            # Pausing clears the in-process gate so the passes block.
+            assert not app_module.state.pause_event.is_set()
+
+            resumed = client.post("/api/reindex/resume")
+            assert resumed.json() == {"ok": True, "paused": False}
+            assert app_module.state.reindex_status["paused"] is False
+            # Resuming re-opens the gate.
+            assert app_module.state.pause_event.is_set()
+        finally:
+            app_module.state.reindex_status["running"] = False
+            app_module.state.reindex_status["paused"] = False
+            app_module.state.pause_event.set()
+
+    def test_resume_is_harmless_when_not_paused(self, app_module, client):
+        resp = client.post("/api/reindex/resume")
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True, "paused": False}
+        assert app_module.state.pause_event.is_set()
+
+    def _reset_reindex_state(self, app_module):
+        app_module._register_scene_proc(None)
+        app_module.state.reindex_status["running"] = False
+        app_module.state.reindex_status["paused"] = False
+        app_module.state.pause_event.set()
+
+    def test_pause_sigstops_and_resume_sigconts_the_scene_proc(
+        self, app_module, client, monkeypatch
+    ):
+        """When a scene subprocess is live, pause must SIGSTOP its pid and
+        resume must SIGCONT it -- the suspend path the earlier tests never hit
+        because state.scene_proc was None."""
+        import signal as signal_mod
+
+        killed: list[tuple[int, int]] = []
+        monkeypatch.setattr(app_module.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+
+        proc = _FakeSceneProc(pid=4321, returncode=None)  # poll() -> None (alive)
+        app_module._register_scene_proc(proc)
+        app_module.state.reindex_status["running"] = True
+        app_module.state.pause_event.set()
+        try:
+            assert client.post("/api/reindex/pause").json() == {"ok": True, "paused": True}
+            assert (4321, signal_mod.SIGSTOP) in killed
+
+            assert client.post("/api/reindex/resume").json() == {"ok": True, "paused": False}
+            assert (4321, signal_mod.SIGCONT) in killed
+        finally:
+            self._reset_reindex_state(app_module)
+
+    def test_exited_scene_proc_is_not_signaled(self, app_module, client, monkeypatch):
+        """A scene proc that has already exited (poll() returns a return code)
+        must not be signaled: its pid may have been recycled by the OS."""
+        killed: list[tuple[int, int]] = []
+        monkeypatch.setattr(app_module.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+
+        proc = _FakeSceneProc(pid=999, returncode=0)  # already exited
+        app_module._register_scene_proc(proc)
+        app_module.state.reindex_status["running"] = True
+        try:
+            resp = client.post("/api/reindex/pause")
+            assert resp.status_code == 200
+            assert killed == []  # poll() != None, so os.kill was never called
+        finally:
+            self._reset_reindex_state(app_module)
+
+    def test_process_lookup_error_from_kill_is_swallowed(
+        self, app_module, client, monkeypatch
+    ):
+        """If the child dies between the poll() check and os.kill, the
+        ProcessLookupError must be swallowed -- pause returns 200, not 500."""
+        def _raise(pid, sig):
+            raise ProcessLookupError("gone")
+
+        monkeypatch.setattr(app_module.os, "kill", _raise)
+        proc = _FakeSceneProc(pid=1234, returncode=None)
+        app_module._register_scene_proc(proc)
+        app_module.state.reindex_status["running"] = True
+        try:
+            resp = client.post("/api/reindex/pause")
+            assert resp.status_code == 200
+            assert resp.json() == {"ok": True, "paused": True}
+        finally:
+            self._reset_reindex_state(app_module)
+
+
+class TestSceneWatchdog:
+    """The watchdog that force-stops a wedged scene index so a run can never
+    freeze the progress bar with running=True forever (subprocess died with its
+    output pipe held open, hung on a bad clip, or a drive went away)."""
+
+    def _status(self, **over):
+        st = {"running": True, "paused": False, "stage": "vectors"}
+        st.update(over)
+        return st
+
+    def test_should_kill_when_running_unpaused_and_stalled(self, app_module):
+        now = 10_000.0
+        last = now - app_module.SCENE_STALL_TIMEOUT - 1  # just over the limit
+        proc = _FakeSceneProc(pid=1, returncode=None)
+        assert app_module._scene_watchdog_should_kill(self._status(), proc, last, now) is True
+
+    def test_no_kill_when_not_running(self, app_module):
+        proc = _FakeSceneProc(pid=1)
+        assert app_module._scene_watchdog_should_kill(
+            self._status(running=False), proc, 0.0, 10_000.0
+        ) is False
+
+    def test_no_kill_when_paused(self, app_module):
+        # A paused run SIGSTOPs the subprocess, so its silence is expected.
+        proc = _FakeSceneProc(pid=1)
+        assert app_module._scene_watchdog_should_kill(
+            self._status(paused=True), proc, 0.0, 10_000.0
+        ) is False
+
+    def test_no_kill_when_no_subprocess(self, app_module):
+        # Preliminary/relink/heal stages own no subprocess; nothing to kill.
+        assert app_module._scene_watchdog_should_kill(self._status(), None, 0.0, 10_000.0) is False
+
+    def test_no_kill_when_progress_is_recent(self, app_module):
+        now = 10_000.0
+        last = now - 1.0  # progressed a second ago
+        proc = _FakeSceneProc(pid=1, returncode=None)
+        assert app_module._scene_watchdog_should_kill(self._status(), proc, last, now) is False
+
+    def test_kill_scene_group_signals_the_whole_group(self, app_module, monkeypatch):
+        import signal as signal_mod
+
+        calls: list[tuple[int, int]] = []
+        monkeypatch.setattr(app_module.os, "getpgid", lambda pid: 777 if pid == 4321 else -1)
+        monkeypatch.setattr(app_module.os, "killpg", lambda pgid, sig: calls.append((pgid, sig)))
+        app_module._kill_scene_group(_FakeSceneProc(pid=4321, returncode=None))
+        # The group id (from getpgid), not the bare pid, is SIGKILLed.
+        assert calls == [(777, signal_mod.SIGKILL)]
+
+    def test_kill_scene_group_swallows_missing_process(self, app_module, monkeypatch):
+        """getpgid on a dead pid raises ProcessLookupError; the helper must
+        return quietly and never call killpg."""
+        def _gone(pid):
+            raise ProcessLookupError("gone")
+
+        killed: list = []
+        monkeypatch.setattr(app_module.os, "getpgid", _gone)
+        monkeypatch.setattr(app_module.os, "killpg", lambda *a: killed.append(a))
+        app_module._kill_scene_group(_FakeSceneProc(pid=1))  # must not raise
+        assert killed == []
+
+    def test_kill_scene_group_swallows_killpg_error(self, app_module, monkeypatch):
+        """If the group dies between getpgid and killpg, killpg's error is
+        swallowed rather than crashing the watchdog thread."""
+        def _boom(pgid, sig):
+            raise ProcessLookupError("race")
+
+        monkeypatch.setattr(app_module.os, "getpgid", lambda pid: 5)
+        monkeypatch.setattr(app_module.os, "killpg", _boom)
+        app_module._kill_scene_group(_FakeSceneProc(pid=1))  # must not raise
+
+    def test_watchdog_loop_flags_and_kills_a_stalled_run(self, app_module, monkeypatch):
+        """End to end on the loop: a running, unpaused, stalled scene run gets
+        scene_stalled set and its group killed exactly once."""
+        import threading
+
+        monkeypatch.setattr(app_module, "SCENE_WATCHDOG_INTERVAL", 0.01)
+        monkeypatch.setattr(app_module, "SCENE_STALL_TIMEOUT", 0.0)  # anything counts as stalled
+        stop = threading.Event()
+        calls: list = []
+
+        def _fake_kill(proc):
+            calls.append(proc)
+            stop.set()  # one kill, then let the loop exit
+
+        monkeypatch.setattr(app_module, "_kill_scene_group", _fake_kill)
+        proc = _FakeSceneProc(pid=222, returncode=None)
+        app_module._register_scene_proc(proc)
+        app_module.state.reindex_status["running"] = True
+        app_module.state.reindex_status["paused"] = False
+        app_module.state.last_scene_progress = 0.0
+        app_module.state.scene_stalled = False
+        try:
+            t = threading.Thread(target=app_module._reindex_watchdog, args=(stop,), daemon=True)
+            t.start()
+            t.join(timeout=2.0)
+            stop.set()  # belt-and-suspenders so a bug can't hang the suite
+            assert not t.is_alive()
+            assert calls == [proc]
+            assert app_module.state.scene_stalled is True
+        finally:
+            app_module._register_scene_proc(None)
+            app_module.state.reindex_status["running"] = False
+            app_module.state.scene_stalled = False
+
+    def test_watchdog_loop_exits_when_run_finishes(self, app_module, monkeypatch):
+        """With no run in progress the loop returns promptly and never kills."""
+        import threading
+
+        monkeypatch.setattr(app_module, "SCENE_WATCHDOG_INTERVAL", 0.01)
+        killed: list = []
+        monkeypatch.setattr(app_module, "_kill_scene_group", lambda p: killed.append(p))
+        app_module.state.reindex_status["running"] = False
+        stop = threading.Event()
+        t = threading.Thread(target=app_module._reindex_watchdog, args=(stop,), daemon=True)
+        t.start()
+        t.join(timeout=2.0)
+        stop.set()
+        assert not t.is_alive()
+        assert killed == []
+
+
+# ---------------------------------------------------------------------------
 # /api/search: the `available` flag reflects whether the clip is on disk
 # ---------------------------------------------------------------------------
 
@@ -1262,7 +1671,7 @@ class TestApiSearchFolderScope:
         self._seed(sidecar)
         _install_fakes(app_module, monkeypatch, self._hits())
 
-        resp = client.get("/api/search", params={"q": "q", "folder": "shoot-a"})
+        resp = client.get("/api/search", params={"q": "q", "folder": "/videos/shoot-a"})
 
         files = [r["file"] for r in resp.json()["results"]]
         assert files == ["/videos/shoot-a/a1.mp4", "/videos/shoot-a/day1/a2.mp4"]
@@ -1274,7 +1683,7 @@ class TestApiSearchFolderScope:
         self._seed(sidecar)
         _install_fakes(app_module, monkeypatch, self._hits())
 
-        resp = client.get("/api/search", params={"q": "q", "folder": "shoot-a"})
+        resp = client.get("/api/search", params={"q": "q", "folder": "/videos/shoot-a"})
 
         files = {r["file"] for r in resp.json()["results"]}
         assert "/videos/root.mp4" not in files
@@ -1313,7 +1722,7 @@ class TestApiSearchFolderScope:
         self._seed(sidecar)
         _install_fakes(app_module, monkeypatch, self._hits())
 
-        resp = client.get("/api/search", params={"q": "q", "folder": "shoot-c-nonexistent"})
+        resp = client.get("/api/search", params={"q": "q", "folder": "/videos/shoot-c-nonexistent"})
 
         assert resp.status_code == 200
         assert resp.json()["results"] == []
@@ -1321,8 +1730,9 @@ class TestApiSearchFolderScope:
     def test_folder_scope_does_not_exact_prefix_match_similar_names(
         self, app_module, isolated_data_dir, client, monkeypatch
     ):
-        """folder="shoot-a" must not accidentally match a sibling folder
-        named "shoot-ab" via a naive startswith("shoot-a") string check."""
+        """folder="/videos/shoot-a" must not accidentally match a sibling
+        folder named "/videos/shoot-ab" via a naive string prefix: path
+        scoping is component-wise, so shoot-ab is a different folder."""
         sidecar = isolated_data_dir
         sidecar.upsert_file("/videos/shoot-a/a1.mp4", folder="shoot-a", duration=3.0)
         sidecar.upsert_file("/videos/shoot-ab/x.mp4", folder="shoot-ab", duration=3.0)
@@ -1332,75 +1742,10 @@ class TestApiSearchFolderScope:
         ]
         _install_fakes(app_module, monkeypatch, hits)
 
-        resp = client.get("/api/search", params={"q": "q", "folder": "shoot-a"})
+        resp = client.get("/api/search", params={"q": "q", "folder": "/videos/shoot-a"})
 
         files = [r["file"] for r in resp.json()["results"]]
         assert files == ["/videos/shoot-a/a1.mp4"]
-
-
-# ---------------------------------------------------------------------------
-# /api/search: duration filter
-# ---------------------------------------------------------------------------
-
-
-class TestApiSearchDurationFilter:
-    def _seed_and_hits(self, sidecar):
-        sidecar.upsert_file("/videos/short.mp4", folder=".", duration=2.0)
-        sidecar.upsert_file("/videos/medium.mp4", folder=".", duration=10.0)
-        sidecar.upsert_file("/videos/long.mp4", folder=".", duration=30.0)
-        return [
-            _hit("/videos/short.mp4", 0.0, 2.0, 0.9),
-            _hit("/videos/medium.mp4", 0.0, 10.0, 0.85),
-            _hit("/videos/long.mp4", 0.0, 30.0, 0.8),
-        ]
-
-    def test_min_dur_excludes_shorter_clips(self, app_module, isolated_data_dir, client, monkeypatch):
-        sidecar = isolated_data_dir
-        hits = self._seed_and_hits(sidecar)
-        _install_fakes(app_module, monkeypatch, hits)
-
-        resp = client.get("/api/search", params={"q": "q", "min_dur": 5.0})
-
-        files = [r["file"] for r in resp.json()["results"]]
-        assert files == ["/videos/medium.mp4", "/videos/long.mp4"]
-
-    def test_max_dur_excludes_longer_clips(self, app_module, isolated_data_dir, client, monkeypatch):
-        sidecar = isolated_data_dir
-        hits = self._seed_and_hits(sidecar)
-        _install_fakes(app_module, monkeypatch, hits)
-
-        resp = client.get("/api/search", params={"q": "q", "max_dur": 15.0})
-
-        files = [r["file"] for r in resp.json()["results"]]
-        assert files == ["/videos/short.mp4", "/videos/medium.mp4"]
-
-    def test_min_and_max_dur_together_bound_a_range(
-        self, app_module, isolated_data_dir, client, monkeypatch
-    ):
-        sidecar = isolated_data_dir
-        hits = self._seed_and_hits(sidecar)
-        _install_fakes(app_module, monkeypatch, hits)
-
-        resp = client.get("/api/search", params={"q": "q", "min_dur": 5.0, "max_dur": 15.0})
-
-        files = [r["file"] for r in resp.json()["results"]]
-        assert files == ["/videos/medium.mp4"]
-
-    def test_clip_with_no_sidecar_row_dropped_when_duration_filter_active(
-        self, app_module, isolated_data_dir, client, monkeypatch
-    ):
-        sidecar = isolated_data_dir
-        sidecar.upsert_file("/videos/known.mp4", folder=".", duration=10.0)
-        hits = [
-            _hit("/videos/known.mp4", 0.0, 10.0, 0.9),
-            _hit("/videos/unindexed.mp4", 0.0, 10.0, 0.85),
-        ]
-        _install_fakes(app_module, monkeypatch, hits)
-
-        resp = client.get("/api/search", params={"q": "q", "min_dur": 1.0})
-
-        files = [r["file"] for r in resp.json()["results"]]
-        assert files == ["/videos/known.mp4"]
 
 
 # ---------------------------------------------------------------------------
@@ -1497,118 +1842,33 @@ class TestApiSearchDateFilter:
 
 
 # ---------------------------------------------------------------------------
-# /api/search: resolution filter
-# ---------------------------------------------------------------------------
-
-
-class TestApiSearchResolutionFilter:
-    def _seed_and_hits(self, sidecar):
-        sidecar.upsert_file("/videos/sd.mp4", folder=".", duration=3.0, width=854, height=480)
-        sidecar.upsert_file("/videos/hd.mp4", folder=".", duration=3.0, width=1920, height=1080)
-        sidecar.upsert_file("/videos/uhd.mp4", folder=".", duration=3.0, width=3840, height=2160)
-        return [
-            _hit("/videos/sd.mp4", 0.0, 3.0, 0.9),
-            _hit("/videos/hd.mp4", 0.0, 3.0, 0.85),
-            _hit("/videos/uhd.mp4", 0.0, 3.0, 0.8),
-        ]
-
-    def test_min_res_excludes_lower_resolution_clips(
-        self, app_module, isolated_data_dir, client, monkeypatch
-    ):
-        sidecar = isolated_data_dir
-        hits = self._seed_and_hits(sidecar)
-        _install_fakes(app_module, monkeypatch, hits)
-
-        resp = client.get("/api/search", params={"q": "q", "min_res": 1080})
-
-        files = [r["file"] for r in resp.json()["results"]]
-        assert files == ["/videos/hd.mp4", "/videos/uhd.mp4"]
-
-    def test_min_res_is_inclusive_at_exact_height(
-        self, app_module, isolated_data_dir, client, monkeypatch
-    ):
-        sidecar = isolated_data_dir
-        hits = self._seed_and_hits(sidecar)
-        _install_fakes(app_module, monkeypatch, hits)
-
-        resp = client.get("/api/search", params={"q": "q", "min_res": 2160})
-
-        files = [r["file"] for r in resp.json()["results"]]
-        assert files == ["/videos/uhd.mp4"]
-
-    def test_clip_with_no_height_dropped_when_resolution_filter_active(
-        self, app_module, isolated_data_dir, client, monkeypatch
-    ):
-        sidecar = isolated_data_dir
-        sidecar.upsert_file("/videos/known.mp4", folder=".", duration=3.0, height=1080)
-        sidecar.upsert_file("/videos/unknown_res.mp4", folder=".", duration=3.0, height=None)
-        hits = [
-            _hit("/videos/known.mp4", 0.0, 3.0, 0.9),
-            _hit("/videos/unknown_res.mp4", 0.0, 3.0, 0.85),
-        ]
-        _install_fakes(app_module, monkeypatch, hits)
-
-        resp = client.get("/api/search", params={"q": "q", "min_res": 720})
-
-        files = [r["file"] for r in resp.json()["results"]]
-        assert files == ["/videos/known.mp4"]
-
-
-# ---------------------------------------------------------------------------
 # /api/search: combining folder scope with filters
 # ---------------------------------------------------------------------------
 
 
 class TestApiSearchCombinedFolderAndFilters:
-    def test_folder_scope_and_duration_filter_both_apply(
+    def test_folder_scope_and_date_filter_both_apply(
         self, app_module, isolated_data_dir, client, monkeypatch
     ):
         sidecar = isolated_data_dir
-        sidecar.upsert_file("/videos/shoot-a/short.mp4", folder="shoot-a", duration=2.0)
-        sidecar.upsert_file("/videos/shoot-a/long.mp4", folder="shoot-a", duration=20.0)
-        sidecar.upsert_file("/videos/shoot-b/long.mp4", folder="shoot-b", duration=20.0)
-        hits = [
-            _hit("/videos/shoot-a/short.mp4", 0.0, 2.0, 0.9),
-            _hit("/videos/shoot-a/long.mp4", 0.0, 20.0, 0.85),
-            _hit("/videos/shoot-b/long.mp4", 0.0, 20.0, 0.8),
-        ]
-        _install_fakes(app_module, monkeypatch, hits)
-
-        resp = client.get(
-            "/api/search", params={"q": "q", "folder": "shoot-a", "min_dur": 5.0}
-        )
-
-        files = [r["file"] for r in resp.json()["results"]]
-        assert files == ["/videos/shoot-a/long.mp4"]
-
-    def test_folder_scope_with_resolution_and_date_filter_all_apply(
-        self, app_module, isolated_data_dir, client, monkeypatch
-    ):
-        sidecar = isolated_data_dir
-        # Matches everything.
+        # In folder + in date range.
         sidecar.upsert_file(
             "/videos/shoot-a/match.mp4", folder="shoot-a", duration=5.0,
-            captured_at="2026-05-01", height=1080,
+            captured_at="2026-05-01",
         )
         # Wrong folder.
         sidecar.upsert_file(
             "/videos/shoot-b/wrong_folder.mp4", folder="shoot-b", duration=5.0,
-            captured_at="2026-05-01", height=1080,
-        )
-        # Right folder, resolution too low.
-        sidecar.upsert_file(
-            "/videos/shoot-a/low_res.mp4", folder="shoot-a", duration=5.0,
-            captured_at="2026-05-01", height=480,
+            captured_at="2026-05-01",
         )
         # Right folder, wrong date.
         sidecar.upsert_file(
             "/videos/shoot-a/wrong_date.mp4", folder="shoot-a", duration=5.0,
-            captured_at="2020-01-01", height=1080,
+            captured_at="2020-01-01",
         )
         hits = [
             _hit("/videos/shoot-a/match.mp4", 0.0, 5.0, 0.95),
             _hit("/videos/shoot-b/wrong_folder.mp4", 0.0, 5.0, 0.9),
-            _hit("/videos/shoot-a/low_res.mp4", 0.0, 5.0, 0.85),
             _hit("/videos/shoot-a/wrong_date.mp4", 0.0, 5.0, 0.8),
         ]
         _install_fakes(app_module, monkeypatch, hits)
@@ -1617,8 +1877,7 @@ class TestApiSearchCombinedFolderAndFilters:
             "/api/search",
             params={
                 "q": "q",
-                "folder": "shoot-a",
-                "min_res": 1080,
+                "folder": "/videos/shoot-a",
                 "after": "2026-01-01",
             },
         )
@@ -1632,11 +1891,11 @@ class TestApiSearchCombinedFolderAndFilters:
         sidecar = isolated_data_dir
         sidecar.upsert_file(
             "/videos/a.mp4", folder="shoot-a", duration=2.0,
-            captured_at="2020-01-01", height=480,
+            captured_at="2020-01-01",
         )
         sidecar.upsert_file(
             "/videos/b.mp4", folder="shoot-b", duration=30.0,
-            captured_at="2026-06-01", height=2160,
+            captured_at="2026-06-01",
         )
         hits = [
             _hit("/videos/a.mp4", 0.0, 2.0, 0.9),
@@ -1671,7 +1930,7 @@ class TestApiSearchOverfetchTrimsToN:
             hits.append(_hit(path, 0.0, 10.0, 0.9 - i * 0.001))
         _install_fakes(app_module, monkeypatch, hits)
 
-        resp = client.get("/api/search", params={"q": "q", "n": 5, "min_dur": 1.0})
+        resp = client.get("/api/search", params={"q": "q", "n": 5, "folder": "/videos"})
 
         assert resp.status_code == 200
         results = resp.json()["results"]
@@ -1701,7 +1960,7 @@ class TestApiSearchOverfetchTrimsToN:
             app_module.state, "store", RecordingStore([_hit("/videos/a.mp4", 0.0, 10.0, 0.9)])
         )
 
-        client.get("/api/search", params={"q": "q", "n": 5, "min_dur": 1.0})
+        client.get("/api/search", params={"q": "q", "n": 5, "folder": "/videos"})
 
         assert captured_n_results["value"] > 5
 
@@ -1840,216 +2099,13 @@ class TestApiSearchPerFileGrouping:
         ]
         _install_fakes(app_module, monkeypatch, hits)
 
-        resp = client.get("/api/search", params={"q": "q", "folder": "shoot-a"})
+        resp = client.get("/api/search", params={"q": "q", "folder": "/videos/shoot-a"})
 
         results = resp.json()["results"]
         assert len(results) == 1
         assert results[0]["file"] == "/videos/shoot-a/in.mp4"
         assert results[0]["score"] == 0.9
         assert len(results[0]["ranges"]) == 2
-
-    def test_duration_filter_composes_with_per_file_grouping(
-        self, app_module, isolated_data_dir, client, monkeypatch
-    ):
-        sidecar = isolated_data_dir
-        sidecar.upsert_file("/videos/short.mp4", folder=".", duration=2.0)
-        sidecar.upsert_file("/videos/long.mp4", folder=".", duration=20.0)
-        hits = [
-            _hit("/videos/short.mp4", 0.0, 1.0, 0.95),
-            _hit("/videos/long.mp4", 0.0, 3.0, 0.8),
-            _hit("/videos/long.mp4", 8.0, 10.0, 0.6),
-        ]
-        _install_fakes(app_module, monkeypatch, hits)
-
-        resp = client.get("/api/search", params={"q": "q", "min_dur": 5.0})
-
-        results = resp.json()["results"]
-        assert [r["file"] for r in results] == ["/videos/long.mp4"]
-        assert len(results[0]["ranges"]) == 2
-
-
-# ---------------------------------------------------------------------------
-# _hamming: bit distance between two dHash hex strings
-# ---------------------------------------------------------------------------
-
-
-class TestHamming:
-    def test_identical_strings_have_zero_distance(self, app_module):
-        assert app_module._hamming("ffffffffffffffff", "ffffffffffffffff") == 0
-
-    def test_one_bit_difference(self, app_module):
-        assert app_module._hamming("ffffffffffffffff", "fffffffffffffffe") == 1
-
-    def test_completely_opposite_bits(self, app_module):
-        assert app_module._hamming("ffffffffffffffff", "0000000000000000") == 64
-
-    def test_known_partial_distance(self, app_module):
-        assert app_module._hamming("00000000000000ff", "ff00000000000000") == 16
-
-    def test_missing_phash_is_not_groupable(self, app_module):
-        """A None phash never matches anything, including another None,
-        since there is nothing to compare; callers must treat this as
-        'not groupable' rather than a valid zero-distance comparison."""
-        assert app_module._hamming(None, "ffffffffffffffff") is None
-        assert app_module._hamming("ffffffffffffffff", None) is None
-        assert app_module._hamming(None, None) is None
-
-    def test_empty_phash_is_not_groupable(self, app_module):
-        assert app_module._hamming("", "ffffffffffffffff") is None
-        assert app_module._hamming("ffffffffffffffff", "") is None
-
-
-# ---------------------------------------------------------------------------
-# /api/search: group=true duplicate/best-take clustering (M2.2)
-# ---------------------------------------------------------------------------
-
-
-class TestApiSearchDuplicateGrouping:
-    # near_a and near_b differ by 3 bits (within DUP_HAMMING_THRESHOLD=10);
-    # far differs from both by roughly 53-54 bits (well outside it).
-    NEAR_A = "a1b2c3d4e5f60718"
-    NEAR_B = "a1b2c3d4e5f6071f"
-    FAR = "5e4d3c2b1a0f9e8d"
-
-    def _seed(self, sidecar):
-        sidecar.upsert_file("/videos/take1.mp4", folder=".", duration=5.0, phash=self.NEAR_A)
-        sidecar.upsert_file("/videos/take2.mp4", folder=".", duration=5.0, phash=self.NEAR_B)
-        sidecar.upsert_file("/videos/different.mp4", folder=".", duration=5.0, phash=self.FAR)
-
-    def _hits(self):
-        return [
-            _hit("/videos/take1.mp4", 0.0, 5.0, 0.95),
-            _hit("/videos/take2.mp4", 0.0, 5.0, 0.9),
-            _hit("/videos/different.mp4", 0.0, 5.0, 0.85),
-        ]
-
-    def test_group_false_returns_every_file_uncollapsed(
-        self, app_module, isolated_data_dir, client, monkeypatch
-    ):
-        sidecar = isolated_data_dir
-        self._seed(sidecar)
-        _install_fakes(app_module, monkeypatch, self._hits())
-
-        resp = client.get("/api/search", params={"q": "q", "group": "false"})
-
-        results = resp.json()["results"]
-        assert len(results) == 3
-        for r in results:
-            assert "takes" not in r
-
-    def test_group_true_collapses_near_duplicate_takes(
-        self, app_module, isolated_data_dir, client, monkeypatch
-    ):
-        sidecar = isolated_data_dir
-        self._seed(sidecar)
-        _install_fakes(app_module, monkeypatch, self._hits())
-
-        resp = client.get("/api/search", params={"q": "q", "group": "true"})
-
-        results = resp.json()["results"]
-        assert len(results) == 2
-
-        representative = next(r for r in results if r["file"] == "/videos/take1.mp4")
-        assert representative["take_count"] == 2
-        assert representative["score"] == 0.95
-        take_files = [t["file"] for t in representative["takes"]]
-        assert take_files == ["/videos/take2.mp4"]
-
-        far_result = next(r for r in results if r["file"] == "/videos/different.mp4")
-        assert far_result.get("take_count", 1) == 1
-        assert "takes" not in far_result or far_result["takes"] == []
-
-    def test_group_true_representative_is_the_highest_scoring_take(
-        self, app_module, isolated_data_dir, client, monkeypatch
-    ):
-        """The representative is whichever take scores highest for the
-        CURRENT query, not a fixed file. Swap the scores of take1/take2 and
-        confirm take2 becomes the representative."""
-        sidecar = isolated_data_dir
-        self._seed(sidecar)
-        hits = [
-            _hit("/videos/take1.mp4", 0.0, 5.0, 0.7),
-            _hit("/videos/take2.mp4", 0.0, 5.0, 0.99),
-            _hit("/videos/different.mp4", 0.0, 5.0, 0.85),
-        ]
-        _install_fakes(app_module, monkeypatch, hits)
-
-        resp = client.get("/api/search", params={"q": "q", "group": "true"})
-
-        results = resp.json()["results"]
-        representative = next(r for r in results if r["take_count"] == 2)
-        assert representative["file"] == "/videos/take2.mp4"
-        assert [t["file"] for t in representative["takes"]] == ["/videos/take1.mp4"]
-
-    def test_group_true_takes_entries_have_compact_shape(
-        self, app_module, isolated_data_dir, client, monkeypatch
-    ):
-        sidecar = isolated_data_dir
-        self._seed(sidecar)
-        _install_fakes(app_module, monkeypatch, self._hits())
-
-        resp = client.get("/api/search", params={"q": "q", "group": "true"})
-
-        representative = next(
-            r for r in resp.json()["results"] if r["file"] == "/videos/take1.mp4"
-        )
-        take = representative["takes"][0]
-        assert {"file", "filename", "score", "thumb", "preview"} <= set(take.keys())
-        assert take["file"] == "/videos/take2.mp4"
-        assert take["filename"] == "take2.mp4"
-        # A take carries its own availability so the UI can gate play/drag on
-        # each take's drive, not just the representative clip's.
-        assert "available" in take
-
-    def test_group_true_missing_phash_never_clusters(
-        self, app_module, isolated_data_dir, client, monkeypatch
-    ):
-        """Two files with no phash at all must never collapse together, even
-        though a naive comparison of two Nones (or two empty strings) could
-        be mistaken for a zero Hamming distance."""
-        sidecar = isolated_data_dir
-        sidecar.upsert_file("/videos/nohash1.mp4", folder=".", duration=5.0, phash=None)
-        sidecar.upsert_file("/videos/nohash2.mp4", folder=".", duration=5.0, phash=None)
-        hits = [
-            _hit("/videos/nohash1.mp4", 0.0, 5.0, 0.9),
-            _hit("/videos/nohash2.mp4", 0.0, 5.0, 0.85),
-        ]
-        _install_fakes(app_module, monkeypatch, hits)
-
-        resp = client.get("/api/search", params={"q": "q", "group": "true"})
-
-        results = resp.json()["results"]
-        assert len(results) == 2
-        for r in results:
-            assert r.get("take_count", 1) == 1
-
-    def test_group_true_composes_with_folder_scope(
-        self, app_module, isolated_data_dir, client, monkeypatch
-    ):
-        """Duplicate clustering runs on the already-filtered, already-scoped
-        result set: a file outside the folder scope must never appear in
-        another in-scope file's `takes`, even if their phashes are near."""
-        sidecar = isolated_data_dir
-        sidecar.upsert_file(
-            "/videos/shoot-a/take1.mp4", folder="shoot-a", duration=5.0, phash=self.NEAR_A,
-        )
-        sidecar.upsert_file(
-            "/videos/shoot-b/take2.mp4", folder="shoot-b", duration=5.0, phash=self.NEAR_B,
-        )
-        hits = [
-            _hit("/videos/shoot-a/take1.mp4", 0.0, 5.0, 0.95),
-            _hit("/videos/shoot-b/take2.mp4", 0.0, 5.0, 0.9),
-        ]
-        _install_fakes(app_module, monkeypatch, hits)
-
-        resp = client.get(
-            "/api/search", params={"q": "q", "folder": "shoot-a", "group": "true"}
-        )
-
-        results = resp.json()["results"]
-        assert len(results) == 1
-        assert results[0]["file"] == "/videos/shoot-a/take1.mp4"
-        assert results[0].get("take_count", 1) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -2195,7 +2251,7 @@ class TestApiSearchImage:
     def test_folder_and_filter_params_apply_to_image_search(
         self, app_module, isolated_data_dir, client, monkeypatch
     ):
-        """/api/search_image accepts the same optional folder/filter/group
+        """/api/search_image accepts the same optional folder/date/min_score
         params as /api/search and routes them through the same helpers."""
         sidecar = isolated_data_dir
         sidecar.upsert_file("/videos/shoot-a/in.mp4", folder="shoot-a", duration=5.0)
@@ -2208,7 +2264,7 @@ class TestApiSearchImage:
 
         resp = client.post(
             "/api/search_image",
-            data={"folder": "shoot-a"},
+            data={"folder": "/videos/shoot-a"},
             files={"file": ("reference.png", _tiny_png_bytes(), "image/png")},
         )
 
@@ -2618,313 +2674,6 @@ class TestApiHighlights:
         assert resp.status_code == 422
         assert "method must be one of" in resp.json()["detail"]
         assert len(fake_rank.calls) == 0
-
-
-# ---------------------------------------------------------------------------
-# /api/search_text: lexical search over OCR and transcript segments (M3.3)
-# ---------------------------------------------------------------------------
-
-
-class TestApiSearchTextBasicMatching:
-    def test_ocr_source_returns_clip_with_matching_segment(
-        self, app_module, isolated_data_dir, client
-    ):
-        sidecar = isolated_data_dir
-        sidecar.upsert_file("/videos/booth.mp4", folder=".", duration=10.0)
-        sidecar.add_segment(
-            "/videos/booth.mp4", start=2.0, end=4.0, source="ocr", text="Booth 12 Acme Corp"
-        )
-
-        resp = client.get("/api/search_text", params={"q": "booth", "source": "ocr"})
-
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["query"] == "booth"
-        assert data["source"] == "ocr"
-        assert len(data["results"]) == 1
-        result = data["results"][0]
-        assert result["file"] == "/videos/booth.mp4"
-        assert result["start"] == 2.0
-        assert result["end"] == 4.0
-
-    def test_clip_matching_at_two_moments_surfaces_both_in_ranges_and_matched(
-        self, app_module, isolated_data_dir, client
-    ):
-        sidecar = isolated_data_dir
-        sidecar.upsert_file("/videos/booth.mp4", folder=".", duration=20.0)
-        sidecar.add_segment(
-            "/videos/booth.mp4", start=2.0, end=4.0, source="ocr", text="Booth 12"
-        )
-        sidecar.add_segment(
-            "/videos/booth.mp4", start=15.0, end=17.0, source="ocr", text="Booth exit sign"
-        )
-
-        resp = client.get("/api/search_text", params={"q": "booth", "source": "ocr"})
-
-        assert resp.status_code == 200
-        results = resp.json()["results"]
-        assert len(results) == 1
-        result = results[0]
-        assert len(result["ranges"]) == 2
-        starts_in_ranges = {r["start"] for r in result["ranges"]}
-        assert starts_in_ranges == {2.0, 15.0}
-        assert len(result["matched"]) == 2
-        starts_in_matched = {m["start"] for m in result["matched"]}
-        assert starts_in_matched == {2.0, 15.0}
-        for m in result["matched"]:
-            assert m["source"] == "ocr"
-            assert "text" in m
-
-    def test_primary_start_end_is_earliest_matching_segment(
-        self, app_module, isolated_data_dir, client
-    ):
-        sidecar = isolated_data_dir
-        sidecar.upsert_file("/videos/booth.mp4", folder=".", duration=20.0)
-        sidecar.add_segment(
-            "/videos/booth.mp4", start=15.0, end=17.0, source="ocr", text="Booth exit sign"
-        )
-        sidecar.add_segment(
-            "/videos/booth.mp4", start=2.0, end=4.0, source="ocr", text="Booth 12"
-        )
-
-        resp = client.get("/api/search_text", params={"q": "booth", "source": "ocr"})
-
-        result = resp.json()["results"][0]
-        assert result["start"] == 2.0
-        assert result["end"] == 4.0
-
-    def test_speech_source_searches_only_transcript_segments(
-        self, app_module, isolated_data_dir, client
-    ):
-        sidecar = isolated_data_dir
-        sidecar.upsert_file("/videos/talk.mp4", folder=".", duration=10.0)
-        sidecar.upsert_file("/videos/sign.mp4", folder=".", duration=10.0)
-        sidecar.add_segment(
-            "/videos/talk.mp4", start=1.0, end=3.0, source="speech", text="welcome to the booth"
-        )
-        sidecar.add_segment(
-            "/videos/sign.mp4", start=1.0, end=3.0, source="ocr", text="Booth 7"
-        )
-
-        resp = client.get("/api/search_text", params={"q": "booth", "source": "speech"})
-
-        files = [r["file"] for r in resp.json()["results"]]
-        assert files == ["/videos/talk.mp4"]
-
-    def test_omitting_source_searches_both_ocr_and_speech(
-        self, app_module, isolated_data_dir, client
-    ):
-        sidecar = isolated_data_dir
-        sidecar.upsert_file("/videos/talk.mp4", folder=".", duration=10.0)
-        sidecar.upsert_file("/videos/sign.mp4", folder=".", duration=10.0)
-        sidecar.add_segment(
-            "/videos/talk.mp4", start=1.0, end=3.0, source="speech", text="welcome to the booth"
-        )
-        sidecar.add_segment(
-            "/videos/sign.mp4", start=1.0, end=3.0, source="ocr", text="Booth 7"
-        )
-
-        resp = client.get("/api/search_text", params={"q": "booth"})
-
-        assert resp.json()["source"] is None
-        files = {r["file"] for r in resp.json()["results"]}
-        assert files == {"/videos/talk.mp4", "/videos/sign.mp4"}
-
-    def test_no_matches_returns_empty_results(self, app_module, isolated_data_dir, client):
-        sidecar = isolated_data_dir
-        sidecar.upsert_file("/videos/booth.mp4", folder=".", duration=10.0)
-        sidecar.add_segment(
-            "/videos/booth.mp4", start=2.0, end=4.0, source="ocr", text="nothing relevant here"
-        )
-
-        resp = client.get("/api/search_text", params={"q": "zzznomatch", "source": "ocr"})
-
-        assert resp.status_code == 200
-        assert resp.json()["results"] == []
-
-
-class TestApiSearchTextEmptyAndValidation:
-    def test_empty_q_returns_empty_results_without_calling_search_segments(
-        self, app_module, isolated_data_dir, client, monkeypatch
-    ):
-        calls = []
-        monkeypatch.setattr(
-            app_module.sidecar, "search_segments",
-            lambda *a, **k: calls.append((a, k)) or [],
-        )
-
-        resp = client.get("/api/search_text", params={"q": ""})
-
-        assert resp.status_code == 200
-        assert resp.json() == {"query": "", "results": []}
-        assert calls == []
-
-    def test_blank_q_returns_empty_results(self, app_module, isolated_data_dir, client):
-        resp = client.get("/api/search_text", params={"q": "   "})
-
-        assert resp.status_code == 200
-        assert resp.json()["results"] == []
-
-    def test_invalid_source_returns_422(self, app_module, isolated_data_dir, client):
-        resp = client.get("/api/search_text", params={"q": "booth", "source": "bogus"})
-
-        assert resp.status_code == 422
-
-    def test_valid_sources_accepted(self, app_module, isolated_data_dir, client):
-        for source in ("ocr", "speech"):
-            resp = client.get("/api/search_text", params={"q": "booth", "source": source})
-            assert resp.status_code == 200
-
-
-class TestApiSearchTextRanking:
-    def test_clip_with_more_matches_ranks_above_fewer_matches(
-        self, app_module, isolated_data_dir, client
-    ):
-        sidecar = isolated_data_dir
-        sidecar.upsert_file("/videos/one-match.mp4", folder=".", duration=10.0)
-        sidecar.upsert_file("/videos/two-match.mp4", folder=".", duration=10.0)
-        sidecar.add_segment(
-            "/videos/one-match.mp4", start=1.0, end=2.0, source="ocr", text="booth"
-        )
-        sidecar.add_segment(
-            "/videos/two-match.mp4", start=1.0, end=2.0, source="ocr", text="booth one"
-        )
-        sidecar.add_segment(
-            "/videos/two-match.mp4", start=5.0, end=6.0, source="ocr", text="booth two"
-        )
-
-        resp = client.get("/api/search_text", params={"q": "booth", "source": "ocr"})
-
-        files = [r["file"] for r in resp.json()["results"]]
-        assert files == ["/videos/two-match.mp4", "/videos/one-match.mp4"]
-
-    def test_ties_break_by_filename(self, app_module, isolated_data_dir, client):
-        sidecar = isolated_data_dir
-        sidecar.upsert_file("/videos/zeta.mp4", folder=".", duration=10.0)
-        sidecar.upsert_file("/videos/alpha.mp4", folder=".", duration=10.0)
-        sidecar.add_segment("/videos/zeta.mp4", start=1.0, end=2.0, source="ocr", text="booth")
-        sidecar.add_segment("/videos/alpha.mp4", start=1.0, end=2.0, source="ocr", text="booth")
-
-        resp = client.get("/api/search_text", params={"q": "booth", "source": "ocr"})
-
-        files = [r["file"] for r in resp.json()["results"]]
-        assert files == ["/videos/alpha.mp4", "/videos/zeta.mp4"]
-
-    def test_results_trimmed_to_n(self, app_module, isolated_data_dir, client):
-        sidecar = isolated_data_dir
-        for i in range(5):
-            path = f"/videos/clip-{i}.mp4"
-            sidecar.upsert_file(path, folder=".", duration=10.0)
-            sidecar.add_segment(path, start=1.0, end=2.0, source="ocr", text="booth")
-
-        resp = client.get("/api/search_text", params={"q": "booth", "source": "ocr", "n": 2})
-
-        assert len(resp.json()["results"]) == 2
-
-
-class TestApiSearchTextFilters:
-    def test_folder_scope_composes_with_text_search(
-        self, app_module, isolated_data_dir, client
-    ):
-        sidecar = isolated_data_dir
-        sidecar.upsert_file("/videos/shoot-a/a1.mp4", folder="shoot-a", duration=10.0)
-        sidecar.upsert_file("/videos/shoot-b/b1.mp4", folder="shoot-b", duration=10.0)
-        sidecar.add_segment("/videos/shoot-a/a1.mp4", start=1.0, end=2.0, source="ocr", text="booth")
-        sidecar.add_segment("/videos/shoot-b/b1.mp4", start=1.0, end=2.0, source="ocr", text="booth")
-
-        resp = client.get(
-            "/api/search_text",
-            params={"q": "booth", "source": "ocr", "folder": "shoot-a"},
-        )
-
-        files = [r["file"] for r in resp.json()["results"]]
-        assert files == ["/videos/shoot-a/a1.mp4"]
-
-    def test_duration_filter_composes_with_text_search(
-        self, app_module, isolated_data_dir, client
-    ):
-        sidecar = isolated_data_dir
-        sidecar.upsert_file("/videos/short.mp4", folder=".", duration=2.0)
-        sidecar.upsert_file("/videos/long.mp4", folder=".", duration=30.0)
-        sidecar.add_segment("/videos/short.mp4", start=0.5, end=1.0, source="ocr", text="booth")
-        sidecar.add_segment("/videos/long.mp4", start=0.5, end=1.0, source="ocr", text="booth")
-
-        resp = client.get(
-            "/api/search_text",
-            params={"q": "booth", "source": "ocr", "min_dur": 5.0},
-        )
-
-        files = [r["file"] for r in resp.json()["results"]]
-        assert files == ["/videos/long.mp4"]
-
-    def test_clip_with_no_sidecar_row_dropped_when_filter_active(
-        self, app_module, isolated_data_dir, client
-    ):
-        sidecar = isolated_data_dir
-        sidecar.upsert_file("/videos/known.mp4", folder=".", duration=10.0)
-        sidecar.add_segment("/videos/known.mp4", start=0.5, end=1.0, source="ocr", text="booth")
-        # "/videos/unindexed.mp4" has segments but no files row.
-        sidecar.add_segment("/videos/unindexed.mp4", start=0.5, end=1.0, source="ocr", text="booth")
-
-        resp = client.get(
-            "/api/search_text",
-            params={"q": "booth", "source": "ocr", "min_dur": 1.0},
-        )
-
-        files = [r["file"] for r in resp.json()["results"]]
-        assert files == ["/videos/known.mp4"]
-
-    def test_no_filters_active_does_not_require_sidecar_row(
-        self, app_module, isolated_data_dir, client
-    ):
-        """Matching /api/search's own no-filters-active behavior: a clip with
-        segments but no files row is still returned when no folder/duration/
-        date/resolution filter is active."""
-        sidecar = isolated_data_dir
-        sidecar.add_segment("/videos/unindexed.mp4", start=0.5, end=1.0, source="ocr", text="booth")
-
-        resp = client.get("/api/search_text", params={"q": "booth", "source": "ocr"})
-
-        files = [r["file"] for r in resp.json()["results"]]
-        assert files == ["/videos/unindexed.mp4"]
-
-
-class TestApiSearchTextCardShape:
-    def test_result_shape_is_card_compatible_with_search_plus_text_fields(
-        self, app_module, isolated_data_dir, client
-    ):
-        sidecar = isolated_data_dir
-        sidecar.upsert_file("/videos/booth.mp4", folder=".", duration=10.0)
-        sidecar.add_segment(
-            "/videos/booth.mp4", start=2.0, end=4.0, source="ocr", text="Booth 12"
-        )
-
-        resp = client.get("/api/search_text", params={"q": "booth", "source": "ocr"})
-
-        result = resp.json()["results"][0]
-        core_keys = {"file", "filename", "start", "end", "duration", "score", "thumb", "preview", "ranges"}
-        assert core_keys.issubset(result.keys())
-        assert result["filename"] == "booth.mp4"
-        assert result["duration"] == 2.0
-        assert result["thumb"].startswith("/api/thumb?file=")
-        assert result["preview"].startswith("/api/preview?file=")
-        # Text-specific fields on top of the shared card shape.
-        assert "matched" in result
-        assert "source" in result
-
-    def test_ranges_have_start_end_score(self, app_module, isolated_data_dir, client):
-        sidecar = isolated_data_dir
-        sidecar.upsert_file("/videos/booth.mp4", folder=".", duration=10.0)
-        sidecar.add_segment(
-            "/videos/booth.mp4", start=2.0, end=4.0, source="ocr", text="Booth 12"
-        )
-
-        resp = client.get("/api/search_text", params={"q": "booth", "source": "ocr"})
-
-        range_entry = resp.json()["results"][0]["ranges"][0]
-        assert set(range_entry.keys()) == {"start", "end", "score"}
-        assert range_entry["start"] == 2.0
-        assert range_entry["end"] == 4.0
 
 
 # ---------------------------------------------------------------------------
@@ -5193,16 +4942,22 @@ class TestApiSearchFaceByPerson:
     def test_standard_filters_apply(self, app_module, isolated_data_dir, client):
         sidecar = isolated_data_dir
         person_id = _seed_person(sidecar)
-        sidecar.upsert_file("/videos/shoot-a/a.mp4", folder="shoot-a", duration=10.0)
-        sidecar.upsert_file("/videos/shoot-b/b.mp4", folder="shoot-b", duration=22.0)
+        sidecar.upsert_file(
+            "/videos/shoot-a/a.mp4", folder="shoot-a", duration=10.0,
+            captured_at="2026-05-01",
+        )
+        sidecar.upsert_file(
+            "/videos/shoot-b/b.mp4", folder="shoot-b", duration=22.0,
+            captured_at="2020-01-01",
+        )
         _seed_face(sidecar, "/videos/shoot-a/a.mp4", 0.0, _emb_bytes(1.0))
         _seed_face(sidecar, "/videos/shoot-b/b.mp4", 0.0, _emb_bytes(1.0))
 
-        by_folder = client.get(f"/api/search_face?person_id={person_id}&folder=shoot-a")
-        by_duration = client.get(f"/api/search_face?person_id={person_id}&min_dur=15")
+        by_folder = client.get(f"/api/search_face?person_id={person_id}&folder=/videos/shoot-a")
+        by_date = client.get(f"/api/search_face?person_id={person_id}&after=2026-01-01")
 
         assert [r["file"] for r in by_folder.json()["results"]] == ["/videos/shoot-a/a.mp4"]
-        assert [r["file"] for r in by_duration.json()["results"]] == ["/videos/shoot-b/b.mp4"]
+        assert [r["file"] for r in by_date.json()["results"]] == ["/videos/shoot-a/a.mp4"]
 
     def test_empty_faces_table_returns_empty_results(
         self, app_module, isolated_data_dir, client
@@ -6404,7 +6159,7 @@ def test_run_reindex_reopens_store_so_new_vectors_are_visible(monkeypatch, tmp_p
     fake_proc.returncode = 0
     monkeypatch.setattr(webui_app.subprocess, "Popen", lambda *a, **k: fake_proc)
     monkeypatch.setattr(webui_app, "SentryStore", lambda *a, **k: new_store)
-    for stage in ("_run_metadata_stage", "_run_ocr_stage", "_run_speech_stage", "_run_faces_stage"):
+    for stage in ("_run_metadata_stage", "_run_faces_stage"):
         monkeypatch.setattr(webui_app, stage, lambda: None)
 
     webui_app._run_reindex()
@@ -6412,10 +6167,131 @@ def test_run_reindex_reopens_store_so_new_vectors_are_visible(monkeypatch, tmp_p
     assert webui_app.state.store is new_store
 
 
+def test_maybe_reopen_is_noop_when_not_reindexing(monkeypatch):
+    """_maybe_reopen_store_during_index does nothing when no index is running:
+    it exists only to surface a running subprocess's freshly written vectors,
+    so outside a run it must neither clear the cache nor swap the store."""
+    from webui import app as webui_app
+
+    sentinel = object()
+    built: list = []
+    clears: list = []
+    monkeypatch.setattr(webui_app.state, "store", sentinel)
+    monkeypatch.setattr(webui_app, "SentryStore", lambda *a, **k: built.append(1) or object())
+    monkeypatch.setattr(webui_app, "clear_client_cache", lambda: clears.append(1))
+    monkeypatch.setitem(webui_app.state.reindex_status, "running", False)
+
+    webui_app._maybe_reopen_store_during_index()
+
+    assert webui_app.state.store is sentinel
+    assert built == [] and clears == []
+
+
+def test_maybe_reopen_swaps_then_throttles_then_swaps_again(monkeypatch):
+    """While reindexing: the first call clears the cache and swaps in a fresh
+    store; a second call inside STORE_REOPEN_MIN_INTERVAL is throttled (no
+    rebuild); once the window passes it rebuilds and swaps again."""
+    from webui import app as webui_app
+
+    clock = {"t": 1000.0}
+    built: list = []
+    clears: list = []
+    monkeypatch.setattr(webui_app, "_now", lambda: clock["t"])
+    monkeypatch.setattr(webui_app, "clear_client_cache", lambda: clears.append(1))
+
+    def _fake_store(*a, **k):
+        s = object()
+        built.append(s)
+        return s
+
+    monkeypatch.setattr(webui_app, "SentryStore", _fake_store)
+    monkeypatch.setitem(webui_app.state.reindex_status, "running", True)
+    monkeypatch.setattr(webui_app.state, "last_store_reopen", 0.0)
+    monkeypatch.setattr(webui_app.state, "store", object())
+
+    # First call: clears + builds + swaps in.
+    webui_app._maybe_reopen_store_during_index()
+    assert len(built) == 1 and len(clears) == 1
+    first = webui_app.state.store
+    assert first is built[-1]
+
+    # Second call within the throttle window: nothing rebuilt, store unchanged.
+    clock["t"] += webui_app.STORE_REOPEN_MIN_INTERVAL / 2
+    webui_app._maybe_reopen_store_during_index()
+    assert len(built) == 1
+    assert webui_app.state.store is first
+
+    # Past the throttle window: rebuilds and swaps again.
+    clock["t"] += webui_app.STORE_REOPEN_MIN_INTERVAL + 0.1
+    webui_app._maybe_reopen_store_during_index()
+    assert len(built) == 2 and len(clears) == 2
+    assert webui_app.state.store is built[-1]
+
+
+def test_reopen_surfaces_vectors_written_by_a_separate_process(monkeypatch, tmp_path):
+    """Proof of the cached-System fix (FIX 1). chromadb caches its System -- and
+    with it the in-memory HNSW vector reader -- by persist-path, so after a
+    SEPARATE process writes a new clip's vector to the same on-disk DB, a warmed
+    search reader keeps missing it even though count()/get() see it. The reopen
+    must clear that cache. This test FAILS without clear_client_cache in the
+    reopen path and PASSES with it. Vectors are written directly through the
+    store's low-level add, so no embedding model is needed and it stays fast."""
+    import subprocess
+    import sys as _sys
+    from webui import app as webui_app
+    from sentrysearch.store import SentryStore, clear_client_cache
+    import sentrysearch.store as store_mod
+
+    dbdir = tmp_path / "chroma"
+    monkeypatch.setattr(store_mod, "DEFAULT_DB_PATH", dbdir)
+    model = webui_app.MODEL
+    DIM = 8
+
+    def emb(seed):
+        return [float((seed + i) % 7) + 0.1 for i in range(DIM)]
+
+    try:
+        # A real store with one clip; warm the query reader the way the running
+        # server has -- warming is precisely what leaves the cached reader stale
+        # after the external write below.
+        store = SentryStore(backend="local", model=model)
+        store.add_chunk("id1", emb(1), {"source_file": "clip1.mp4", "start_time": 0.0, "end_time": 1.0})
+        assert [h["source_file"] for h in store.search(emb(2), n_results=5)] == ["clip1.mp4"]
+        monkeypatch.setattr(webui_app.state, "store", store)
+
+        # Simulate the `sentrysearch index` subprocess: a genuinely separate
+        # process writes clip2's vector to the SAME path.
+        code = (
+            "from sentrysearch.store import SentryStore\n"
+            f"s = SentryStore(db_path={str(dbdir)!r}, backend='local', model={model!r})\n"
+            "def emb(seed):\n"
+            f"    return [float((seed + i) % 7) + 0.1 for i in range({DIM})]\n"
+            "s.add_chunk('id2', emb(2), {'source_file': 'clip2.mp4', 'start_time': 0.0, 'end_time': 1.0})\n"
+        )
+        subprocess.run([_sys.executable, "-c", code], check=True)
+
+        # The warmed reader is stale: search still cannot see clip2 pre-reopen.
+        pre = [h["source_file"] for h in webui_app.state.store.search(emb(2), n_results=5)]
+        assert "clip2.mp4" not in pre
+
+        # Reopen through the app's mid-index path; the new clip becomes
+        # searchable only because the reopen clears the cached reader.
+        monkeypatch.setitem(webui_app.state.reindex_status, "running", True)
+        monkeypatch.setattr(webui_app.state, "last_store_reopen", 0.0)
+        webui_app._maybe_reopen_store_during_index()
+
+        post = [h["source_file"] for h in webui_app.state.store.search(emb(2), n_results=5)]
+        assert "clip2.mp4" in post
+    finally:
+        # Drop any cached client pointing at the (about-to-vanish) temp DB so it
+        # can't leak into a later test.
+        clear_client_cache()
+
+
 def test_run_reindex_runs_enrichment_when_one_folder_fails(monkeypatch, tmp_path):
-    """One folder failing the scene index must not skip the metadata, OCR,
-    speech, and faces passes for the folders that succeeded. Before, a single
-    nonzero return from any folder set one shared flag that suppressed every
+    """One folder failing the scene index must not skip the metadata and
+    faces passes for the folders that succeeded. Before, a single nonzero
+    return from any folder set one shared flag that suppressed every
     enrichment pass for the whole library."""
     from unittest.mock import MagicMock
     from webui import app as webui_app
@@ -6444,13 +6320,13 @@ def test_run_reindex_runs_enrichment_when_one_folder_fails(monkeypatch, tmp_path
     monkeypatch.setattr(webui_app.subprocess, "Popen", fake_popen)
 
     called = []
-    for stage in ("_run_metadata_stage", "_run_ocr_stage", "_run_speech_stage", "_run_faces_stage"):
+    for stage in ("_run_metadata_stage", "_run_faces_stage"):
         monkeypatch.setattr(webui_app, stage, lambda s=stage: called.append(s))
 
     webui_app._run_reindex()
 
     assert called == [
-        "_run_metadata_stage", "_run_ocr_stage", "_run_speech_stage", "_run_faces_stage",
+        "_run_metadata_stage", "_run_faces_stage",
     ]
     # A partial success is still a success (the good folder is up to date), so
     # it uses the "partial:" prefix (a calm heads-up), not the "error:" prefix
@@ -6506,7 +6382,7 @@ def _reindex_heal_harness(monkeypatch, webui_app, tmp_path, *, store):
     monkeypatch.setattr(webui_app.state, "embedder", MagicMock())
     monkeypatch.setattr(webui_app.state, "store", store)
     monkeypatch.setattr(webui_app, "SentryStore", lambda *a, **k: MagicMock())
-    for stage in ("_run_metadata_stage", "_run_ocr_stage", "_run_speech_stage", "_run_faces_stage"):
+    for stage in ("_run_metadata_stage", "_run_faces_stage"):
         monkeypatch.setattr(webui_app, stage, lambda: None)
 
 
@@ -6570,7 +6446,7 @@ def test_run_reindex_survives_a_heal_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(webui_app.state, "store", MagicMock())
     monkeypatch.setattr(webui_app, "SentryStore", lambda *a, **k: MagicMock())
     ran = []
-    for stage in ("_run_metadata_stage", "_run_ocr_stage", "_run_speech_stage", "_run_faces_stage"):
+    for stage in ("_run_metadata_stage", "_run_faces_stage"):
         monkeypatch.setattr(webui_app, stage, lambda s=stage: ran.append(s))
 
     def boom_heal(*a, **k):
@@ -6585,7 +6461,7 @@ def test_run_reindex_survives_a_heal_failure(monkeypatch, tmp_path):
 
         assert webui_app.state.reindex_status["message"] == "done"
         assert ran == [
-            "_run_metadata_stage", "_run_ocr_stage", "_run_speech_stage", "_run_faces_stage",
+            "_run_metadata_stage", "_run_faces_stage",
         ]
         # A failed heal records no summary (the key was cleared at start).
         assert "heal" not in webui_app.state.reindex_status

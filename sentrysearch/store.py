@@ -7,9 +7,27 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import chromadb
+from chromadb.api.client import SharedSystemClient
 
 
 DEFAULT_DB_PATH = Path.home() / ".sentrysearch" / "db"
+
+
+def clear_client_cache() -> None:
+    """Drop chromadb's process-wide client/System cache.
+
+    chromadb caches a System -- and with it the in-memory segment plus the HNSW
+    vector reader -- keyed by persist-path. So simply reconstructing a
+    ``PersistentClient`` on the same path reuses the STALE reader: once another
+    process writes new vectors to the on-disk DB, ``count()`` and ``get()`` see
+    them (they read sqlite directly) but ``query()`` keeps returning the old
+    result set, silently omitting the new clips. Clearing the cache forces the
+    next client built on that path to re-read the DB from disk. Call this right
+    before rebuilding the store handle; see the web server's mid-index and
+    end-of-run reopen (webui.app._rebuild_search_store).
+    """
+    SharedSystemClient.clear_system_cache()
+
 
 # Chroma collection names allow [a-zA-Z0-9._-] only.
 _CHROMA_NAME_UNSAFE = re.compile(r"[^a-zA-Z0-9._-]+")

@@ -16,6 +16,7 @@ import mimetypes
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -35,7 +36,7 @@ from pydantic import BaseModel
 
 from sentrysearch.highlights import SCORING_METHODS, rank_highlights
 from sentrysearch.local_embedder import LocalEmbedder
-from sentrysearch.store import SentryStore
+from sentrysearch.store import SentryStore, clear_client_cache
 
 from webui import capcut, heal, indexer_extra, relink, sidecar
 from webui.faces import CLUSTER_THRESHOLDS, FACE_CLUSTER_THRESHOLD, cluster_faces
@@ -316,7 +317,13 @@ def _idle_unload_loop(interval_s: float = 5.0) -> None:
     while True:
         time.sleep(interval_s)
         try:
-            reindexing = bool(state.reindex_status.get("running"))
+            # A paused index still counts as "in progress": running stays True
+            # while paused, but OR it in explicitly so a paused run is never a
+            # window for dropping the model (or, on any future auto-shutdown
+            # path, tearing down while a SIGSTOP-ed scene child is parked).
+            reindexing = bool(
+                state.reindex_status.get("running") or state.reindex_status.get("paused")
+            )
             if not _should_idle_unload(
                 _now(), state.last_activity, state.idle_settings, _model_loaded(), reindexing
             ):
@@ -324,7 +331,9 @@ def _idle_unload_loop(interval_s: float = 5.0) -> None:
             with state.embedder_lock:
                 # Re-check under the lock: a search may have refreshed activity
                 # (or reloaded the model) while we waited to acquire it.
-                reindexing = bool(state.reindex_status.get("running"))
+                reindexing = bool(
+                    state.reindex_status.get("running") or state.reindex_status.get("paused")
+                )
                 if state.embedder is not None and _should_idle_unload(
                     _now(), state.last_activity, state.idle_settings, _model_loaded(), reindexing
                 ):
@@ -697,12 +706,6 @@ def _remove_footage_root(target: Path) -> bool:
 OVERFETCH = 5
 MAX_CANDIDATES = 200
 
-# Two files cluster as duplicate takes when their dHash Hamming distance is
-# at or below this many differing bits (out of 64 for a 16-hex-char dHash).
-# Tunable: raise it to group looser near-duplicates, lower it to only merge
-# near-identical frames.
-DUP_HAMMING_THRESHOLD = 10
-
 # Minimum cosine similarity between a person's reference embedding and a
 # stored face detection to count as that person. ArcFace cosine: unrelated
 # people land near 0, the same person across settings typically 0.4-0.8
@@ -770,20 +773,44 @@ class _State:
     # concurrent enrollments from FastAPI's threadpool cannot double-load.
     face_analyzer = None
     face_analyzer_lock = threading.Lock()
-    # stage cycles through "vectors" (sentrysearch index), then "metadata"
-    # (webui.indexer_extra.run, ffprobe/phash only, no Qwen model), then
-    # "ocr" (webui.indexer_extra.run_ocr, ffmpeg + on-device Apple Vision,
-    # also no Qwen model), then "speech" (webui.indexer_extra.run_speech,
-    # ffmpeg + a resident, on-device Whisper model, also no Qwen model),
-    # then "faces" (webui.indexer_extra.run_faces, ffmpeg + on-device
-    # InsightFace via onnxruntime, also no Qwen model).
+    # stage cycles through "heal" (re-link moved clips), "vectors"
+    # (sentrysearch index), then "metadata" (webui.indexer_extra.run,
+    # ffprobe/phash only, no Qwen model), then "faces"
+    # (webui.indexer_extra.run_faces, ffmpeg + on-device InsightFace via
+    # onnxruntime, also no Qwen model).
     reindex_status: dict = {
         "running": False,
+        "paused": False,
         "stage": "idle",
         "done": 0,
         "total": 0,
         "message": "idle",
     }
+    # Pause gate for a running index: SET means running, CLEAR means paused.
+    # The in-process metadata/faces passes wait on it between clips; the scene
+    # subprocess is suspended with SIGSTOP/SIGCONT instead (see _signal_scene_proc).
+    # Starts SET so a pass with no pause requested never blocks.
+    pause_event = threading.Event()
+    pause_event.set()
+    # Handle to the currently running `sentrysearch index` subprocess (or None),
+    # so the pause/resume endpoints can SIGSTOP/SIGCONT it. Guarded by its own
+    # lock since the worker thread sets it and request threads read it.
+    scene_proc = None
+    scene_proc_lock = threading.Lock()
+    # Monotonic time of the last scene-indexing progress, and a flag the reindex
+    # watchdog sets when it force-stops a wedged scene run. Both reset at the
+    # start of every run. See _reindex_watchdog.
+    last_scene_progress: float = 0.0
+    scene_stalled: bool = False
+    # Throttles reopening the chroma store during an index so freshly written
+    # scene vectors become searchable mid-run without stampeding reopens.
+    store_reopen_lock = threading.Lock()
+    last_store_reopen: float = 0.0
+    # Short-TTL cache for /api/folders_status, whose stray-clip count walks the
+    # disk: {key, value, at}. Guarded by its lock so /api/status-rate polling
+    # never triggers overlapping disk walks. See _folders_status_payload.
+    folders_status_cache: dict | None = None
+    folders_status_lock = threading.Lock()
 
 
 state = _State()
@@ -836,6 +863,21 @@ async def lifespan(app: FastAPI):
     with _shelf_lock:
         if _shelf_proc is not None and _shelf_proc.poll() is None:
             _shelf_proc.terminate()
+    # If we shut down mid-index -- especially while PAUSED -- the scene
+    # subprocess is left SIGSTOP-ed. Stopped, it would be orphaned holding its
+    # model resident. SIGCONT it so it can react, then terminate it. Done under
+    # scene_proc_lock (poll + signal together) to avoid signaling a recycled PID.
+    with state.scene_proc_lock:
+        proc = state.scene_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                os.kill(proc.pid, signal.SIGCONT)
+            except (ProcessLookupError, OSError):
+                pass
+            try:
+                proc.terminate()
+            except (ProcessLookupError, OSError):
+                pass
 
 
 app = FastAPI(title="Brolly", lifespan=lifespan)
@@ -931,14 +973,25 @@ def _cache_key(*parts) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:20]
 
 
-def _folder_in_scope(clip_folder: str | None, folder: str) -> bool:
-    """Return whether *clip_folder* (a sidecar folder value) is under *folder*.
+def _folder_in_scope(source_file: str, folder: str) -> bool:
+    """Return whether the clip at *source_file* is in scope for *folder*.
 
-    A clip is in scope when its folder equals *folder* exactly, or is nested
-    beneath it. Nesting is checked with a "folder + /" prefix, not a bare
-    startswith, so a scope of "shoot-a" does not also match a sibling folder
-    named "shoot-ab".
+    The left pane sends a monitored root's ABSOLUTE path as *folder*, so the
+    primary check is a path-prefix match on the clip's own absolute path: any
+    clip that lives under the folder (the folder itself, or any nested
+    subfolder) is in scope, and a scope of "/videos/shoot-a" never matches a
+    sibling "/videos/shoot-ab" because the match is component-wise, not a bare
+    string prefix. No sidecar row is required, so a freshly scene-indexed clip
+    the metadata pass has not reached yet still scopes correctly.
+
+    A *folder* that is not an absolute path is treated as a legacy relative
+    folder key (the value the metadata pass stores in the sidecar), compared
+    against the clip's stored folder with a "folder + /" nesting prefix.
     """
+    if os.path.isabs(folder):
+        return _is_within(Path(source_file), Path(folder))
+    meta = sidecar.get_file(source_file)
+    clip_folder = meta.get("folder") if meta else None
     if clip_folder is None:
         return False
     return clip_folder == folder or clip_folder.startswith(folder + "/")
@@ -967,40 +1020,27 @@ def _hit_passes_filters(
     source_file: str,
     *,
     folder: str | None,
-    min_dur: float | None,
-    max_dur: float | None,
     after: str | None,
     before: str | None,
-    min_res: int | None,
 ) -> bool:
     """Return whether the clip at *source_file* satisfies every active
-    folder/duration/date/resolution constraint.
+    folder/date constraint.
 
-    Looks up sidecar metadata once per hit and reuses it for every active
-    filter. A clip with no sidecar row is dropped only when a filter that
-    needs metadata is active; with no filters active this function is never
-    called (callers skip straight to keeping the hit), so a plain query
-    still returns clips the M1 metadata pass has not reached yet.
+    Folder scope is a pure path check (see _folder_in_scope), so a clip with
+    no sidecar row still scopes correctly. The date filter needs sidecar
+    metadata, so a clip with no row is dropped only when a date filter is
+    active. With no filters active this function is never called (callers skip
+    straight to keeping the hit), so a plain query still returns clips the
+    metadata pass has not reached yet.
     """
-    meta = sidecar.get_file(source_file)
-    if meta is None:
+    if folder and not _folder_in_scope(source_file, folder):
         return False
 
-    if folder and not _folder_in_scope(meta.get("folder"), folder):
-        return False
-
-    duration = meta.get("duration")
-    if min_dur is not None and (duration is None or duration < min_dur):
-        return False
-    if max_dur is not None and (duration is None or duration > max_dur):
-        return False
-
-    if (after or before) and not _date_in_range(meta.get("captured_at"), after, before):
-        return False
-
-    if min_res is not None:
-        height = meta.get("height")
-        if height is None or height < min_res:
+    if after or before:
+        meta = sidecar.get_file(source_file)
+        if meta is None:
+            return False
+        if not _date_in_range(meta.get("captured_at"), after, before):
             return False
 
     return True
@@ -1083,81 +1123,6 @@ def _group_hits_by_file(hits: list[dict]) -> list[dict]:
     return results
 
 
-def _hamming(a_hex: str | None, b_hex: str | None) -> int | None:
-    """Return the bit distance between two dHash hex strings, or None if
-    either is missing or empty.
-
-    A missing/empty phash means "not groupable": it never returns 0 (which
-    would wrongly imply an exact match), so callers must treat None as
-    "cannot cluster this pair" rather than "identical".
-    """
-    if not a_hex or not b_hex:
-        return None
-    return bin(int(a_hex, 16) ^ int(b_hex, 16)).count("1")
-
-
-def _take_dict(result: dict) -> dict:
-    """Compact form of a per-file result for a duplicate cluster's `takes`
-    list: just enough to render and open the clip, without repeating its
-    full `ranges` list."""
-    return {
-        "file": result["file"],
-        "filename": result["filename"],
-        "score": result["score"],
-        "thumb": result["thumb"],
-        "preview": result["preview"],
-        # Each take is a distinct file whose drive may be connected or not,
-        # independent of the representative clip, so it carries its own flag for
-        # the UI to gate play/drag the same way it does for a primary result,
-        # plus the same offline/moved reason.
-        "available": result.get("available", True),
-        "missing": result.get("missing"),
-    }
-
-
-def _cluster_duplicate_takes(results: list[dict]) -> list[dict]:
-    """Greedily cluster *results* (already ranked best score first) into
-    duplicate-take groups using each file's sidecar phash.
-
-    Two results cluster together when their Hamming distance is at or below
-    DUP_HAMMING_THRESHOLD. A missing/empty phash is never groupable, so that
-    file always stays its own singleton cluster. Since results are already
-    sorted best score first, the first result added to a cluster is its
-    highest-scoring member and becomes the representative; the rest go in
-    `takes`. This is a simple greedy pass (each result joins the first
-    cluster it is close enough to), not exhaustive clustering: good enough
-    for the small candidate sets /api/search returns, so it is not worth
-    over-engineering into a full clustering algorithm.
-    """
-    phashes = [sidecar.get_file(r["file"]) for r in results]
-    phashes = [m.get("phash") if m else None for m in phashes]
-
-    clusters: list[dict] = []  # each: {"representative": result, "takes": [result, ...]}
-    for result, phash in zip(results, phashes):
-        placed = False
-        if phash:
-            for cluster in clusters:
-                if cluster["phash"] is None:
-                    continue
-                distance = _hamming(phash, cluster["phash"])
-                if distance is not None and distance <= DUP_HAMMING_THRESHOLD:
-                    cluster["takes"].append(result)
-                    placed = True
-                    break
-        if not placed:
-            clusters.append({"phash": phash, "representative": result, "takes": []})
-
-    grouped = []
-    for cluster in clusters:
-        rep = dict(cluster["representative"])
-        take_count = 1 + len(cluster["takes"])
-        rep["take_count"] = take_count
-        if cluster["takes"]:
-            rep["takes"] = [_take_dict(t) for t in cluster["takes"]]
-        grouped.append(rep)
-    return grouped
-
-
 # --- Routes ---------------------------------------------------------------
 
 
@@ -1190,6 +1155,101 @@ def font_file(filename: str) -> FileResponse:
 @app.get("/api/folders")
 def folders() -> dict:
     return {"folders": sidecar.list_folders()}
+
+
+# How long a /api/folders_status result is reused before its stray-clip walk is
+# redone. Short enough that a just-finished index shows up quickly, long enough
+# that /api/status-rate polling never triggers back-to-back disk walks.
+FOLDERS_STATUS_TTL = 5.0
+
+
+def _folders_status_payload() -> dict:
+    """Build the per-monitored-root status the left pane renders: path, display
+    name, reachability, indexed clip count, and stray (on-disk-but-unindexed)
+    clip count. Cached with a short TTL (see FOLDERS_STATUS_TTL) so repeated
+    polling never re-walks the disk in a tight loop.
+
+    ``indexed_count`` comes from the scene store and is available even for an
+    offline root. ``stray_count`` walks the disk (same enumerator as indexing)
+    counting supported videos with no scene vectors yet, and is only computed
+    for a reachable root -- an offline root reports 0 strays, since we cannot
+    know what is on a drive we cannot read.
+
+    A clip the indexer deliberately skipped for exceeding the length limit
+    never enters the scene store, so it is NOT counted as stray (otherwise the
+    left pane's "not indexed yet" count would never clear after a full index).
+    Paths the user chose to "add anyway" (force-index) are the exception: they
+    ARE pending indexing, so a force-added clip not yet in the store still
+    counts as stray until it lands. All paths are compared as os.path.abspath
+    -- the exact form the scene store records (see sentrysearch/cli.py) -- so a
+    clip reached through an in-tree symlink is not mis-counted.
+    """
+    roots = list(FOOTAGE_ROOTS)
+    reach = [_root_readable(r) for r in roots]
+    # Cache key is roots + reachability only. Deliberately NOT the root's mtime:
+    # any file added or removed during an index bumps the directory mtime, which
+    # would bust the cache on every poll and defeat it exactly when polling is
+    # heaviest. The short TTL alone gives fresh strays a bounded time to appear.
+    key = tuple((str(r), rc) for r, rc in zip(roots, reach))
+
+    now = _now()
+    # Single-flight: hold the guard across the whole build (disk walk included),
+    # so two concurrent misses never both walk the disk. A caller that blocks
+    # here wakes to find the first caller's fresh cache entry and returns it.
+    with state.folders_status_lock:
+        cache = state.folders_status_cache
+        if cache is not None and cache["key"] == key and now - cache["at"] < FOLDERS_STATUS_TTL:
+            return cache["value"]
+
+        # Scene-indexed files, in the store's own abspath form, independent of
+        # whether the drive is reachable right now. A store hiccup degrades to
+        # "nothing indexed" rather than failing the whole panel.
+        try:
+            indexed = {
+                os.path.abspath(sf)
+                for sf in state.store.get_stats().get("source_files", [])
+            }
+        except Exception:  # noqa: BLE001
+            indexed = set()
+
+        # Clips the metadata stage recorded as skipped (over the length limit)
+        # are intentionally absent from the store; treat them as not-stray,
+        # except any the user force-added (those are pending indexing).
+        try:
+            skipped = {os.path.abspath(r["path"]) for r in sidecar.list_skipped()}
+            forced = {os.path.abspath(p) for p in sidecar.list_force_index()}
+            skipped -= forced
+        except Exception:  # noqa: BLE001 - a sidecar hiccup must not fail the panel
+            skipped = set()
+
+        folders_list = []
+        for root, reachable in zip(roots, reach):
+            root_abs = Path(os.path.abspath(str(root)))
+            indexed_count = sum(1 for sf in indexed if _is_within(Path(sf), root_abs))
+            stray_count = 0
+            if reachable:
+                for p in indexer_extra._iter_video_files(root):
+                    abs_p = os.path.abspath(str(p))
+                    if abs_p not in indexed and abs_p not in skipped:
+                        stray_count += 1
+            folders_list.append({
+                "path": str(root),
+                "name": root.name,
+                "exists": reachable,
+                "indexed_count": indexed_count,
+                "stray_count": stray_count,
+            })
+
+        value = {"folders": folders_list}
+        state.folders_status_cache = {"key": key, "value": value, "at": _now()}
+        return value
+
+
+@app.get("/api/folders_status")
+def folders_status() -> dict:
+    """Per-monitored-root status for the left pane: one entry per footage root
+    with its reachability, indexed clip count, and stray (unindexed) count."""
+    return _folders_status_payload()
 
 
 _VIDEO_SUFFIXES = {".mp4", ".mov"}
@@ -1476,17 +1536,75 @@ def index_one(body: IndexOneBody) -> dict:
     return {"ok": True}
 
 
+# Least time between two chroma-store reopens while an index is running, so
+# freshly written scene vectors become searchable mid-run without a stampede
+# of reopens under load. See _maybe_reopen_store_during_index.
+STORE_REOPEN_MIN_INTERVAL = 2.5
+
+# The scene stage runs an external `sentrysearch index` subprocess. If it dies
+# with its output pipe still held open by a lingering child, or hangs on a bad
+# clip or a drive that went to sleep, the worker's `for line in proc.stdout`
+# read would block forever -- freezing the progress bar at a stale percent with
+# running=True and no way to retry but restarting the app. A watchdog thread
+# checks every SCENE_WATCHDOG_INTERVAL seconds and force-stops the subprocess
+# once it has gone SCENE_STALL_TIMEOUT with no progress, so the run ends in a
+# clear, retryable "stopped" state instead. The timeout is generous so a
+# legitimately slow clip or first-run model load never trips it, and a
+# deliberate pause (which silences the subprocess by design) is exempt.
+SCENE_WATCHDOG_INTERVAL = 30.0
+SCENE_STALL_TIMEOUT = 600.0
+
+
+def _rebuild_search_store() -> None:
+    """Clear chromadb's stale cached reader, then build a fresh store and swap
+    it into state.store so newly indexed vectors are searchable.
+
+    Just reconstructing SentryStore is NOT enough: chromadb caches its System
+    (and with it the in-memory HNSW vector reader) per persist-path, so a
+    reconstructed client reuses the same stale reader and its query() keeps
+    omitting vectors the external `sentrysearch index` process wrote to disk.
+    clear_client_cache() forces the next client to re-read the DB. A fresh store
+    is built and assigned atomically (rather than reopening the shared handle in
+    place) so a concurrent search reading state.store never sees a half-rebuilt
+    handle. Callers hold store_reopen_lock so two reopens never clear+rebuild at
+    once. The clear does release the reader the OLD store handle points at, so a
+    search already in flight on it can error -- an accepted, rare trade-off for
+    keeping mid-index results fresh."""
+    clear_client_cache()
+    state.store = SentryStore(backend="local", model=MODEL)
+
+
+def _maybe_reopen_store_during_index() -> None:
+    """Reopen the chroma store so scene vectors written by the running
+    `sentrysearch index` subprocess become searchable mid-index.
+
+    The vectors are written by a separate process, so this server's chroma
+    client is stale until it re-reads the DB: count() sees the new rows but a
+    plain reconstruct leaves query() returning the old result set (chromadb
+    caches the vector reader by path -- see _rebuild_search_store). This clears
+    that cache and swaps in a fresh store. A no-op unless an index is running,
+    and throttled under store_reopen_lock to at most one reopen per
+    STORE_REOPEN_MIN_INTERVAL so concurrent searches never stampede."""
+    if not state.reindex_status.get("running"):
+        return
+    now = _now()
+    with state.store_reopen_lock:
+        if now - state.last_store_reopen < STORE_REOPEN_MIN_INTERVAL:
+            return
+        state.last_store_reopen = now
+        try:
+            _rebuild_search_store()
+        except Exception:  # noqa: BLE001 - a refresh failure must not fail search
+            pass
+
+
 def _grouped_search(
     embedding: list[float],
     *,
     n: int,
     folder: str | None,
-    min_dur: float | None,
-    max_dur: float | None,
     after: str | None,
     before: str | None,
-    min_res: int | None,
-    group: bool,
     min_score: float | None = None,
     exclude_file: str | None = None,
 ) -> list[dict]:
@@ -1504,11 +1622,12 @@ def _grouped_search(
     after grouping (so it compares each clip's best chunk) and before the
     trim to n, so the n slots fill with confident matches only.
     """
+    # Make mid-index scene vectors visible: reopen the (throttled) store handle
+    # so a search during an index sees clips written since the last reopen.
+    _maybe_reopen_store_during_index()
+
     folder = (folder or "").strip() or None
-    filters_active = bool(
-        folder or min_dur is not None or max_dur is not None
-        or after or before or min_res is not None
-    )
+    filters_active = bool(folder or after or before)
 
     # Always over-fetch: per-file grouping collapses multiple chunk hits from
     # the same clip into one result, and an active filter (or exclude_file)
@@ -1526,8 +1645,7 @@ def _grouped_search(
     passing_hits = [
         h for h in hits
         if not filters_active or _hit_passes_filters(
-            h["source_file"], folder=folder, min_dur=min_dur, max_dur=max_dur,
-            after=after, before=before, min_res=min_res,
+            h["source_file"], folder=folder, after=after, before=before,
         )
     ]
     # Group by file (one result per clip, ranked by that clip's best chunk),
@@ -1540,8 +1658,6 @@ def _grouped_search(
         # fill with confident matches rather than being spent on weak ones.
         grouped = [r for r in grouped if r["score"] >= min_score]
     results = grouped[:n]
-    if group:
-        results = _cluster_duplicate_takes(results)
     return results
 
 
@@ -1550,13 +1666,9 @@ def search(
     q: str,
     n: int = 24,
     folder: str | None = None,
-    min_dur: float | None = None,
-    max_dur: float | None = None,
     after: str | None = None,
     before: str | None = None,
-    min_res: int | None = None,
     min_score: float | None = None,
-    group: bool = False,
 ) -> dict:
     q = (q or "").strip()
     if not q:
@@ -1566,9 +1678,8 @@ def search(
         state.last_activity = _now()
         embedding = state.embedder.embed_query(q)
     results = _grouped_search(
-        embedding, n=n, folder=folder, min_dur=min_dur, max_dur=max_dur,
-        after=after, before=before, min_res=min_res, min_score=min_score,
-        group=group,
+        embedding, n=n, folder=folder,
+        after=after, before=before, min_score=min_score,
     )
     return {"query": q, "results": results}
 
@@ -1597,13 +1708,9 @@ async def search_image(
     file: UploadFile,
     n: int = Form(24),
     folder: str | None = Form(None),
-    min_dur: float | None = Form(None),
-    max_dur: float | None = Form(None),
     after: str | None = Form(None),
     before: str | None = Form(None),
-    min_res: int | None = Form(None),
     min_score: float | None = Form(None),
-    group: bool = Form(False),
 ) -> dict:
     """Search by a reference image: embed the upload locally into the same
     vector space as text search, then run the shared grouped-search pipeline.
@@ -1631,9 +1738,8 @@ async def search_image(
         temp_path.unlink(missing_ok=True)
 
     results = _grouped_search(
-        embedding, n=n, folder=folder, min_dur=min_dur, max_dur=max_dur,
-        after=after, before=before, min_res=min_res, min_score=min_score,
-        group=group,
+        embedding, n=n, folder=folder,
+        after=after, before=before, min_score=min_score,
     )
     return {"query": file.filename or "image", "results": results}
 
@@ -1644,13 +1750,9 @@ def similar(
     start: float,
     n: int = 24,
     folder: str | None = None,
-    min_dur: float | None = None,
-    max_dur: float | None = None,
     after: str | None = None,
     before: str | None = None,
-    min_res: int | None = None,
     min_score: float | None = None,
-    group: bool = False,
 ) -> dict:
     """Find clips visually similar to an existing result's matched chunk.
 
@@ -1664,9 +1766,9 @@ def similar(
         raise HTTPException(status_code=404, detail="No indexed chunk at that file and start time")
 
     results = _grouped_search(
-        embedding, n=n, folder=folder, min_dur=min_dur, max_dur=max_dur,
-        after=after, before=before, min_res=min_res, min_score=min_score,
-        group=group, exclude_file=str(p),
+        embedding, n=n, folder=folder,
+        after=after, before=before, min_score=min_score,
+        exclude_file=str(p),
     )
     return {"query": f"similar to {os.path.basename(file)}", "results": results}
 
@@ -1681,18 +1783,14 @@ def _highlight_result(h: dict) -> dict:
 
 
 def _in_scope_source_files(folder: str) -> set[str]:
-    """Return the subset of state.store's indexed source files whose
-    sidecar folder is in scope for *folder*.
-
-    A source file the store knows about but with no sidecar row (not yet
-    reached by the M1 metadata pass) is skipped, since there is no folder to
-    check it against.
+    """Return the subset of state.store's indexed source files that are in
+    scope for *folder* (see _folder_in_scope: a path-prefix match on a
+    monitored root's absolute path, or a legacy relative folder key).
     """
     all_files = state.store.get_stats()["source_files"]
     in_scope = set()
     for sf in all_files:
-        meta = sidecar.get_file(sf)
-        if meta is not None and _folder_in_scope(meta.get("folder"), folder):
+        if _folder_in_scope(sf, folder):
             in_scope.add(sf)
     return in_scope
 
@@ -1709,116 +1807,16 @@ def highlights(n: int = 24, folder: str | None = None, method: str = "knn") -> d
             detail=f"method must be one of {SCORING_METHODS}",
         )
 
+    # Make mid-index scene vectors visible in highlights too (throttled no-op
+    # unless an index is running).
+    _maybe_reopen_store_during_index()
+
     folder = (folder or "").strip() or None
     source_files = _in_scope_source_files(folder) if folder else None
 
     raw_results = rank_highlights(state.store, count=n, method=method, source_files=source_files)
     results = [_highlight_result(h) for h in raw_results]
     return {"results": results}
-
-
-_TEXT_SEARCH_SOURCES = ("ocr", "speech")
-
-# search_segments() returns FTS/LIKE rows, not vector-search hits, so there is
-# no similarity score to carry over. Every matched segment gets this fixed
-# stand-in score instead, just to keep the `score` field present for card-
-# shape compatibility with /api/search's results; it plays no role in
-# ordering ranges (see _group_segments_by_file, which sorts by start time).
-_TEXT_MATCH_SCORE = 1.0
-
-
-def _matched_dict(segment: dict) -> dict:
-    """Build one {start, source, text} entry for a text result's `matched`
-    list from a sidecar segment row."""
-    return {
-        "start": float(segment["start"]),
-        "source": segment["source"],
-        "text": segment["text"],
-    }
-
-
-def _group_segments_by_file(segments: list[dict]) -> list[dict]:
-    """Group already-filtered segment rows by file into one text-search
-    result per clip.
-
-    search_segments() returns rows in FTS5/LIKE match order, not chronological
-    order, so each file's segments are explicitly re-sorted by start time
-    ascending here. That makes the earliest match in the clip the primary
-    start/end _build_result seeks the preview to (ranges[0]) and the first
-    entry in `matched`, so "open this result" always jumps to the moment
-    closest to the clip's head rather than an indexing-order artifact.
-    Results are then ranked by match count descending, then filename,
-    matching /api/search_text's documented ranking; trimming to n is the
-    caller's job, same division of responsibility as
-    _group_hits_by_file/_grouped_search.
-    """
-    by_file: dict[str, list[dict]] = {}
-    for seg in segments:
-        by_file.setdefault(seg["file"], []).append(seg)
-
-    results = []
-    for file, file_segments in by_file.items():
-        file_segments = sorted(file_segments, key=lambda s: float(s["start"]))
-        ranges = [
-            _range_dict(float(s["start"]), float(s["end"]), _TEXT_MATCH_SCORE)
-            for s in file_segments
-        ]
-        result = _build_result(file, ranges)
-        result["matched"] = [_matched_dict(s) for s in file_segments]
-        result["source"] = file_segments[0]["source"]
-        results.append(result)
-
-    results.sort(key=lambda r: (-len(r["matched"]), r["filename"]))
-    return results
-
-
-@app.get("/api/search_text")
-def search_text(
-    q: str,
-    source: str | None = None,
-    n: int = 24,
-    folder: str | None = None,
-    min_dur: float | None = None,
-    max_dur: float | None = None,
-    after: str | None = None,
-    before: str | None = None,
-    min_res: int | None = None,
-) -> dict:
-    """Lexical search over indexed OCR and transcript segments.
-
-    Separate pipeline from /api/search: segments come from the sidecar's FTS
-    table, not the vector store, so grouping is per-file over segment rows
-    (_group_segments_by_file) rather than _group_hits_by_file. Card shape and
-    folder/duration/date/resolution filtering are still shared with the rest
-    of search via _build_result and _hit_passes_filters.
-    """
-    if source is not None and source not in _TEXT_SEARCH_SOURCES:
-        raise HTTPException(
-            status_code=422,
-            detail=f"source must be one of {_TEXT_SEARCH_SOURCES}",
-        )
-
-    q = (q or "").strip()
-    if not q:
-        return {"query": q, "results": []}
-
-    folder = (folder or "").strip() or None
-    filters_active = bool(
-        folder or min_dur is not None or max_dur is not None
-        or after or before or min_res is not None
-    )
-
-    segments = sidecar.search_segments(q, source=source)
-    passing_segments = [
-        s for s in segments
-        if not filters_active or _hit_passes_filters(
-            s["file"], folder=folder, min_dur=min_dur, max_dur=max_dur,
-            after=after, before=before, min_res=min_res,
-        )
-    ]
-
-    results = _group_segments_by_file(passing_segments)[:n]
-    return {"query": q, "source": source, "results": results}
 
 
 def _merge_face_spans(detections: list[tuple[float, float]]) -> list[dict]:
@@ -1848,11 +1846,8 @@ def _face_search_results(
     n: int,
     min_sim: float,
     folder: str | None,
-    min_dur: float | None,
-    max_dur: float | None,
     after: str | None,
     before: str | None,
-    min_res: int | None,
 ) -> list[dict]:
     """Shared matching pipeline for person search and photo search: each
     stored detection scores as its best cosine (a plain dot product, both
@@ -1877,10 +1872,7 @@ def _face_search_results(
     sims = (matrix @ queries.T).max(axis=1)
 
     folder = (folder or "").strip() or None
-    filters_active = bool(
-        folder or min_dur is not None or max_dur is not None
-        or after or before or min_res is not None
-    )
+    filters_active = bool(folder or after or before)
 
     by_file: dict[str, list[tuple[float, float]]] = {}
     for row, sim in zip(rows, sims):
@@ -1891,8 +1883,7 @@ def _face_search_results(
     results = []
     for file, detections in by_file.items():
         if filters_active and not _hit_passes_filters(
-            file, folder=folder, min_dur=min_dur, max_dur=max_dur,
-            after=after, before=before, min_res=min_res,
+            file, folder=folder, after=after, before=before,
         ):
             continue
         result = _build_result(file, _merge_face_spans(detections))
@@ -1910,19 +1901,16 @@ def search_face(
     n: int = 24,
     min_sim: float = FACE_MATCH_THRESHOLD,
     folder: str | None = None,
-    min_dur: float | None = None,
-    max_dur: float | None = None,
     after: str | None = None,
     before: str | None = None,
-    min_res: int | None = None,
 ) -> dict:
     """Find the clips a face appears in, each pointing at the moments they
     are on screen: either an enrolled person (person_id) or a single stored
     detection (face_id, the faces page's and highlighter's find-clips
     action, which reuses the stored embedding so nothing is re-detected or
-    re-embedded). Same response envelope as /api/search_text ({query,
-    source, results}) with source "face", so the frontend renders face
-    results through the existing card path.
+    re-embedded). Response envelope is {query, source, results} with source
+    "face", so the frontend renders face results through the existing card
+    path.
     """
     if (person_id is None) == (face_id is None):
         raise HTTPException(
@@ -1954,8 +1942,8 @@ def search_face(
         query_label = person["name"]
 
     results = _face_search_results(
-        references, n=n, min_sim=min_sim, folder=folder, min_dur=min_dur,
-        max_dur=max_dur, after=after, before=before, min_res=min_res,
+        references, n=n, min_sim=min_sim, folder=folder,
+        after=after, before=before,
     )
     return {"query": query_label, "source": "face", "results": results}
 
@@ -1966,11 +1954,8 @@ def search_face_photo(
     n: int = Form(24),
     min_sim: float = Form(FACE_MATCH_THRESHOLD),
     folder: str | None = Form(None),
-    min_dur: float | None = Form(None),
-    max_dur: float | None = Form(None),
     after: str | None = Form(None),
     before: str | None = Form(None),
-    min_res: int | None = Form(None),
 ) -> dict:
     """Find clips of the person in an uploaded photo without enrolling them:
     embed the photo's most prominent face on-device and run the same
@@ -1991,8 +1976,8 @@ def search_face_photo(
         )
 
     results = _face_search_results(
-        [faces[0]["embedding"]], n=n, min_sim=min_sim, folder=folder, min_dur=min_dur,
-        max_dur=max_dur, after=after, before=before, min_res=min_res,
+        [faces[0]["embedding"]], n=n, min_sim=min_sim, folder=folder,
+        after=after, before=before,
     )
     return {"query": file.filename or "photo", "source": "face", "results": results}
 
@@ -2479,8 +2464,7 @@ def _member_result(member: dict) -> dict:
     preview seeks there on open); a missing timecode defaults to 0.0, the
     start of the clip. Collection members have no matched-chunk end or
     score (they are not a search hit), so a zero-width range and a fixed
-    score of 1.0 stand in, matching /api/search_text's _TEXT_MATCH_SCORE
-    convention for the same "not a similarity score" situation.
+    score of 1.0 stand in for the same "not a similarity score" situation.
     """
     start = member["timecode"] if member["timecode"] is not None else 0.0
     ranges = [_range_dict(start, start, 1.0)]
@@ -3369,58 +3353,18 @@ def _run_metadata_stage(max_seconds: float = 0.0, force_paths: set[str] | None =
         indexer_extra.run(
             root, progress_cb=_on_progress,
             max_seconds=max_seconds, force_paths=force_paths,
-        )
-
-
-def _run_ocr_stage(max_seconds: float = 0.0, force_paths: set[str] | None = None) -> None:
-    """Run the incremental OCR pass and report it in reindex_status.
-
-    Runs after the metadata stage: on-screen text search wants a clip's
-    duration/folder recorded first, though the OCR pass itself only needs
-    ffmpeg (frame sampling) and the on-device Apple Vision recognizer, so
-    like the metadata stage it never loads the Qwen model either.
-    """
-    state.reindex_status.update(stage="ocr", done=0, total=0, message="ocr")
-
-    def _on_progress(stage: str, done: int, total: int) -> None:
-        state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
-
-    for root in _connected_roots():
-        indexer_extra.run_ocr(
-            root, progress_cb=_on_progress,
-            max_seconds=max_seconds, force_paths=force_paths,
-        )
-
-
-def _run_speech_stage(max_seconds: float = 0.0, force_paths: set[str] | None = None) -> None:
-    """Run the incremental transcript pass and report it in reindex_status.
-
-    Runs after the OCR stage: spoken-word search wants a clip's
-    duration/folder recorded first, though the transcript pass itself only
-    needs ffmpeg (audio extraction) and a resident, on-device Whisper model,
-    so like the metadata and OCR stages it never loads the Qwen model
-    either.
-    """
-    state.reindex_status.update(stage="speech", done=0, total=0, message="speech")
-
-    def _on_progress(stage: str, done: int, total: int) -> None:
-        state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
-
-    for root in _connected_roots():
-        indexer_extra.run_speech(
-            root, progress_cb=_on_progress,
-            max_seconds=max_seconds, force_paths=force_paths,
+            pause_event=state.pause_event,
         )
 
 
 def _run_faces_stage(max_seconds: float = 0.0, force_paths: set[str] | None = None) -> None:
     """Run the incremental faces pass and report it in reindex_status.
 
-    Runs after the speech stage (final stage in the reindex sequence):
+    Runs after the metadata stage (final stage in the reindex sequence):
     person search wants a clip's duration/folder recorded first, though the
     faces pass itself only needs ffmpeg (frame sampling) and on-device
-    InsightFace models via onnxruntime, so like every other extra stage it
-    never loads the Qwen model either.
+    InsightFace models via onnxruntime, so like the metadata stage it never
+    loads the Qwen model either.
     """
     state.reindex_status.update(stage="faces", done=0, total=0, message="faces")
 
@@ -3431,6 +3375,7 @@ def _run_faces_stage(max_seconds: float = 0.0, force_paths: set[str] | None = No
         indexer_extra.run_faces(
             root, progress_cb=_on_progress,
             max_seconds=max_seconds, force_paths=force_paths,
+            pause_event=state.pause_event,
         )
 
 
@@ -3477,15 +3422,121 @@ def _run_heal_stage() -> None:
         print(f"[webui] heal stage error: {exc}")
 
 
+def _register_scene_proc(proc) -> None:
+    """Record (or clear, with None) the currently running scene subprocess so
+    the pause/resume endpoints can SIGSTOP/SIGCONT it. Guarded by its lock
+    since the worker thread writes it and request threads read it."""
+    with state.scene_proc_lock:
+        state.scene_proc = proc
+
+
+def _signal_scene_proc(sig: int) -> None:
+    """Send *sig* (SIGSTOP to pause, SIGCONT to resume) to the running scene
+    subprocess, if any. A missing, already-exited, or unsignalable process is
+    a harmless no-op: the goal is best-effort suspend/resume, never an error.
+
+    The poll() liveness check and the os.kill are done while HOLDING
+    scene_proc_lock: releasing it between them would open a PID-reuse race
+    where the child exits and the OS recycles its PID before we signal,
+    landing the signal on an unrelated process."""
+    with state.scene_proc_lock:
+        proc = state.scene_proc
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            os.kill(proc.pid, sig)
+        except (ProcessLookupError, OSError):
+            pass
+
+
+def _kill_scene_group(proc) -> None:
+    """Best-effort SIGKILL of the scene subprocess's whole process group.
+
+    The subprocess is started with start_new_session=True, so its PID is its own
+    process-group id and any workers it spawned share that group. Killing the
+    group (not just proc.pid) also reaps a child that may be holding the stdout
+    pipe open -- which is exactly what wedges the worker's `for line in
+    proc.stdout` read when the main process dies but a grandchild lingers.
+    Closing every write end delivers EOF and lets that read return. Errors
+    (already dead, unknown pid) are swallowed: the watchdog must never raise."""
+    try:
+        pgid = os.getpgid(proc.pid)
+    except (ProcessLookupError, OSError):
+        return
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, OSError):
+        pass
+
+
+def _scene_watchdog_should_kill(status: dict, proc, last_progress: float, now: float) -> bool:
+    """Whether a running scene index looks wedged and its subprocess should be
+    force-killed. False while idle, deliberately paused, between subprocesses
+    (proc is None -- e.g. the preliminary/relink/heal stages, which own no
+    subprocess), or when progress is recent. Pure and side-effect-free so the
+    decision can be unit-tested without threads or real time."""
+    if not status.get("running"):
+        return False
+    if status.get("paused"):
+        return False
+    if proc is None:
+        return False
+    return (now - last_progress) >= SCENE_STALL_TIMEOUT
+
+
+def _reindex_watchdog(stop_evt: threading.Event) -> None:
+    """Force-stop a scene index that has stopped making progress, so the run
+    ends in a clear, retryable state instead of the bar freezing at a stale
+    percent with running=True forever (its subprocess died with its pipe held
+    open, hung on a bad clip, or a drive went away).
+
+    Only the external scene subprocess is force-killed; the other stages run
+    in-process and a thread cannot be safely force-stopped, so the watchdog
+    leaves them be. Killing the scene group releases the worker's blocked stdout
+    read, which then flows into the normal per-folder failure path and the
+    finally that resets run state and surfaces the error. Runs for the life of
+    one reindex and exits when stop_evt is set (worker finally) or running
+    clears."""
+    while not stop_evt.wait(SCENE_WATCHDOG_INTERVAL):
+        status = state.reindex_status
+        if not status.get("running"):
+            return
+        # A deliberate pause SIGSTOPs the subprocess, so it is silent by design:
+        # keep the stall clock fresh so a long pause is never read as a hang.
+        if status.get("paused"):
+            state.last_scene_progress = _now()
+            continue
+        with state.scene_proc_lock:
+            proc = state.scene_proc
+        if not _scene_watchdog_should_kill(
+            status, proc, state.last_scene_progress, _now()
+        ):
+            continue
+        # Wedged: record it so the run ends with a clear message, then kill the
+        # whole group to unblock the worker's stdout read.
+        state.scene_stalled = True
+        _kill_scene_group(proc)
+
+
 def _run_reindex() -> None:
     with state.reindex_lock:
         state.reindex_status.update(
-            running=True, stage="vectors", done=0, total=0, message="starting"
+            running=True, paused=False, stage="vectors", done=0, total=0,
+            message="starting",
         )
+        # A fresh run always starts un-paused: clear any leftover pause from a
+        # previous run so the in-process passes never block on a stale event.
+        state.pause_event.set()
         # Drop any heal summary left over from a previous run so /api/status
         # never shows a stale count before this run's heal stage recomputes it.
         # The key is (re)added only when the heal stage actually runs below.
         state.reindex_status.pop("heal", None)
+        # Reset the scene-stall watchdog for this run. The stop event is created
+        # here (before the try) so the finally can always signal the watchdog to
+        # exit; the thread itself is started as the first step inside the try.
+        state.scene_stalled = False
+        state.last_scene_progress = _now()
+        watchdog_stop = threading.Event()
         # The index runs in a separate `sentrysearch` process with its own model
         # copy. The web server's resident search model is idle during indexing,
         # so drop it first: otherwise an 8B model is held twice (~16GB wasted),
@@ -3496,6 +3547,12 @@ def _run_reindex() -> None:
             except Exception:  # noqa: BLE001 - freeing the model must not block indexing
                 pass
         try:
+            # Start the scene-stall watchdog (stopped in the finally). It force-
+            # stops a wedged scene subprocess so a run can never freeze the
+            # progress bar with running=True forever.
+            threading.Thread(
+                target=_reindex_watchdog, args=(watchdog_stop,), daemon=True
+            ).start()
             # Ensure the sidecar schema exists before this function reads the
             # skipped/force-index tables (the per-stage passes call init_db too,
             # but the length-limit bookkeeping below runs before any of them).
@@ -3512,6 +3569,13 @@ def _run_reindex() -> None:
             # what still can't be found gets pruned. Order matters -- pruning
             # first would destroy the derived data a reconnect preserves, and
             # the scene pass after would re-embed everything from scratch.
+            #
+            # This preliminary phase (relocate/relink/heal/prune/tidy) runs
+            # before any scene subprocess exists, so a pause here cannot be
+            # honored by SIGSTOP. Gate each stage on the pause event so a pause
+            # requested during prep actually stalls the worker on a stage
+            # boundary, instead of the UI saying "Paused" while work continues.
+            state.pause_event.wait()
             state.reindex_status.update(
                 stage="vectors", done=0, total=0, message="finding renamed folders"
             )
@@ -3519,6 +3583,7 @@ def _run_reindex() -> None:
                 _relocate_missing_roots()
             except Exception:  # noqa: BLE001 - reconnects are best-effort
                 pass
+            state.pause_event.wait()
             state.reindex_status.update(
                 stage="vectors", done=0, total=0, message="finding moved clips"
             )
@@ -3551,6 +3616,7 @@ def _run_reindex() -> None:
             # that follows. Self-isolated (see _run_heal_stage), so a heal
             # failure never reaches the outer except and aborts the
             # vector/metadata/OCR/speech/faces passes that follow.
+            state.pause_event.wait()
             _run_heal_stage()
 
             # Prune ghosts: clips whose file was moved/renamed/deleted while
@@ -3558,6 +3624,7 @@ def _run_reindex() -> None:
             # heal pass above could (safely) match. They can never resolve at
             # the old path, so drop them before re-indexing pulls the file in at
             # its new location. Offline-drive clips are untouched.
+            state.pause_event.wait()
             state.reindex_status.update(
                 stage="vectors", done=0, total=0, message="clearing moved clips"
             )
@@ -3572,10 +3639,14 @@ def _run_reindex() -> None:
             # the user force-added is exempt. The video files on disk are never
             # touched, only the search index and the sidecar rows.
             if max_seconds:
+                state.pause_event.wait()
                 state.reindex_status.update(
                     stage="vectors", done=0, total=0, message="tidying long clips"
                 )
                 for row in sidecar.files_over_duration(max_seconds):
+                    # Per-iteration gate: this loop can run for many clips, so a
+                    # pause must stall it promptly rather than only between stages.
+                    state.pause_event.wait()
                     path = row["path"]
                     if path in force_paths:
                         continue
@@ -3600,6 +3671,9 @@ def _run_reindex() -> None:
             n = len(connected)
             ok_count = 0
             for i, root in enumerate(connected, 1):
+                # Block here between folders if the user paused; the mid-folder
+                # pause is handled by SIGSTOP-ing the subprocess below.
+                state.pause_event.wait()
                 # --retry-failed: chunks that errored in a previous run are
                 # parked in the DLQ and silently skipped by default. A user
                 # pressing Re-index means "make my library right", so previously
@@ -3614,9 +3688,17 @@ def _run_reindex() -> None:
                 # in the expensive scene-embedding pass. 0/off omits the flag.
                 if max_seconds:
                     cmd += ["--max-duration", str(max_seconds)]
+                # start_new_session=True puts the subprocess in its own process
+                # group, so the watchdog can SIGKILL the whole group -- reaping a
+                # child that holds the stdout pipe open -- if the run wedges.
                 proc = subprocess.Popen(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                    start_new_session=True,
                 )
+                _register_scene_proc(proc)
+                # Fresh stall clock per folder: the first progress line only
+                # arrives after the model loads, which must not read as a hang.
+                state.last_scene_progress = _now()
                 for line in proc.stdout:
                     m = re.search(r"Indexing file (\d+)/(\d+)", line)
                     if m:
@@ -3626,30 +3708,63 @@ def _run_reindex() -> None:
                             total=int(m.group(2)),
                             message=f"indexing folder {i}/{n}" if n > 1 else "indexing",
                         )
+                        # Progress arrived: keep the watchdog's stall clock fresh.
+                        state.last_scene_progress = _now()
+                        # Surface freshly written scene vectors to searches
+                        # running against this server mid-index (throttled).
+                        _maybe_reopen_store_during_index()
                 proc.wait()
+                _register_scene_proc(None)
                 if proc.returncode == 0:
                     ok_count += 1
+                # The watchdog force-stopped this subprocess as wedged: end the
+                # scene stage now instead of starting the next folder.
+                if state.scene_stalled:
+                    break
 
             # Force-add pass: clips the user chose to index despite the length
             # limit are embedded one by one WITHOUT --max-duration, so the bulk
             # pass above skipped them but this pulls them in. Only files that
             # exist under a connected folder are attempted; the call is
             # incremental, so an already-indexed forced clip is a cheap no-op.
-            if n > 0 and force_paths:
+            if n > 0 and force_paths and not state.scene_stalled:
                 state.reindex_status.update(
                     stage="vectors", done=0, total=0, message="adding chosen clips"
                 )
                 for fp in sorted(force_paths):
+                    state.pause_event.wait()
                     fpath = Path(fp)
                     if not fpath.is_file() or not _under_any_footage_root(fpath):
                         continue
                     proc = subprocess.Popen(
                         ["sentrysearch", "index", fp, "--model", MODEL, "--retry-failed"],
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                        start_new_session=True,
                     )
+                    _register_scene_proc(proc)
+                    # One clip, no progress lines: reset the stall clock per clip
+                    # so each gets a full window before the watchdog acts.
+                    state.last_scene_progress = _now()
                     proc.wait()
+                    _register_scene_proc(None)
+                    if state.scene_stalled:
+                        break
 
-            if n == 0:
+            if state.scene_stalled:
+                # The watchdog force-stopped a wedged scene subprocess. Surface a
+                # clear, retryable stop -- the "error:" prefix drives the UI's
+                # "Indexing stopped" banner with its Re-index button -- and skip
+                # the metadata/faces passes. Re-index resumes right where it left
+                # off, since already-indexed clips are skipped.
+                state.reindex_status.update(
+                    message=(
+                        "error: it stopped responding for several minutes, so "
+                        "Brolly ended the run. An external drive may have gone to "
+                        "sleep or disconnected. Nothing was lost, so press "
+                        "Re-index to pick up where it left off."
+                    )
+                )
+            elif n == 0:
                 # Nothing to do: every tracked folder is on an unplugged drive.
                 # Surface it as a stop so the user knows to reconnect a drive,
                 # rather than silently reporting a clean finish.
@@ -3657,20 +3772,17 @@ def _run_reindex() -> None:
                     message="error: no connected folders to index (is the drive plugged in?)"
                 )
             elif ok_count > 0:
-                # Metadata/phash, OCR, transcript, and faces passes run when at
-                # least one folder's scene index finished; there is little point
-                # recording metadata, on-screen text, speech, or faces for a
-                # footage set whose scene index did not finish at all. A single
-                # folder that failed (a bad clip, a drive that dropped mid-pass)
-                # must not block these passes for the folders that succeeded, so
-                # this is gated on "some folder succeeded", not "all did". The
-                # passes themselves are incremental and per-folder, so a failed
-                # folder simply contributes nothing. Order matters: metadata
-                # before the others, so each later pass's clip already has its
-                # files row instead of needing to insert one of its own.
+                # Metadata/phash and faces passes run when at least one folder's
+                # scene index finished; there is little point recording metadata
+                # or faces for a footage set whose scene index did not finish at
+                # all. A single folder that failed (a bad clip, a drive that
+                # dropped mid-pass) must not block these passes for the folders
+                # that succeeded, so this is gated on "some folder succeeded",
+                # not "all did". The passes themselves are incremental and
+                # per-folder, so a failed folder simply contributes nothing.
+                # Order matters: metadata before faces, so the faces pass's clip
+                # already has its files row instead of needing to insert one.
                 _run_metadata_stage()
-                _run_ocr_stage()
-                _run_speech_stage()
                 _run_faces_stage()
                 if ok_count == n:
                     state.reindex_status.update(message="done")
@@ -3691,16 +3803,34 @@ def _run_reindex() -> None:
         except Exception as exc:  # noqa: BLE001
             state.reindex_status.update(message=f"error: {exc}")
         finally:
+            # Stop the scene-stall watchdog first, so it can never fire against
+            # the next run or re-clear state we are about to reset.
+            watchdog_stop.set()
             # The vectors were written by a separate `sentrysearch` process, so
-            # our chromadb client is now stale: count() sees the new rows but
-            # get()/query() raise "Error finding id". Re-open the store (the
-            # embedder reloads lazily on the next search) so search and
-            # highlights see the freshly indexed clips without a server restart.
+            # our chromadb client is now stale: count() sees the new rows but a
+            # plain reconstruct leaves query() returning the old (cached) result
+            # set. _rebuild_search_store clears that cache and swaps in a fresh
+            # store, so search and highlights see the freshly indexed clips
+            # without a server restart (the embedder reloads lazily on the next
+            # search). Held under store_reopen_lock so it can't clear+rebuild at
+            # the same instant as a mid-index reopen triggered by a live search.
             try:
-                state.store = SentryStore(backend="local", model=MODEL)
+                with state.store_reopen_lock:
+                    _rebuild_search_store()
             except Exception:  # noqa: BLE001 - a refresh failure must not wedge the server
                 pass
-            state.reindex_status["running"] = False
+            # Drop the pause gate and any lingering scene-proc handle so the
+            # next run starts clean and a stray pause/resume is a no-op. The
+            # running/paused reset and gate-set happen under reindex_start_lock
+            # (the same lock the pause/resume endpoints take), so a pause landing
+            # exactly as the run ends can't leave paused=True with running=False,
+            # nor re-clear the gate after we set it (which would stall the next
+            # run). _register_scene_proc takes its own lock; keep it outside.
+            _register_scene_proc(None)
+            with state.reindex_start_lock:
+                state.pause_event.set()
+                state.reindex_status["paused"] = False
+                state.reindex_status["running"] = False
 
 
 @app.post("/api/reindex")
@@ -3717,3 +3847,41 @@ def reindex() -> dict:
         state.reindex_status["running"] = True
     threading.Thread(target=_run_reindex, daemon=True).start()
     return {"ok": True}
+
+
+@app.post("/api/reindex/pause")
+def reindex_pause() -> dict:
+    """Pause a running index cleanly. The in-process metadata/faces passes stop
+    on the next clip boundary (they block on the pause gate), and the external
+    scene subprocess is suspended with SIGSTOP. A no-op when nothing is running.
+
+    The running-check and the paused/gate mutation happen under
+    reindex_start_lock (the same lock the worker's finally takes to clear run
+    state), so a pause racing the end of a run can't set paused=True after the
+    finally already cleared it, which would leave the UI stuck "Paused" with
+    nothing running."""
+    with state.reindex_start_lock:
+        if not state.reindex_status["running"]:
+            return {"ok": True, "paused": False}
+        state.reindex_status["paused"] = True
+        # Clear the gate so the in-process passes block between clips.
+        state.pause_event.clear()
+        # Suspend the scene subprocess; its output stops, so the worker's read
+        # loop blocks until SIGCONT rather than spinning.
+        _signal_scene_proc(signal.SIGSTOP)
+    return {"ok": True, "paused": True}
+
+
+@app.post("/api/reindex/resume")
+def reindex_resume() -> dict:
+    """Resume a paused index: reopen the pause gate so the in-process passes
+    continue, and SIGCONT the scene subprocess so it keeps writing. Harmless
+    when nothing is paused or running.
+
+    Under reindex_start_lock for the same reason as pause: the gate-set and
+    paused-clear must not interleave with the worker's finally reset."""
+    with state.reindex_start_lock:
+        state.reindex_status["paused"] = False
+        state.pause_event.set()
+        _signal_scene_proc(signal.SIGCONT)
+    return {"ok": True, "paused": False}

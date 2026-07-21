@@ -313,21 +313,16 @@ class TestRunErrorIsolation:
 
 
 # ---------------------------------------------------------------------------
-# OCR pass (run_ocr)
+# Shared multi-frame fixture
 # ---------------------------------------------------------------------------
-#
-# Recognition is always monkeypatched here: these tests exercise frame
-# sampling, dedup, sidecar wiring, and error isolation, never real Apple
-# Vision output. Real-footage OCR quality is smoke-tested separately by the
-# controller, per the task brief.
 
 
 @pytest.fixture
 def longer_clip(tmp_path):
     """A several-second generated clip, long enough to produce more than one
-    sampled frame at OCR_FRAME_INTERVAL_SEC. Generated fresh (never touches
-    BRolls/), since the dedup/multi-segment tests need a known duration
-    rather than whatever the smallest real clip happens to be."""
+    sampled frame at FACE_FRAME_INTERVAL_SEC. Generated fresh (never touches
+    BRolls/), since the frame-wiring tests need a known duration rather than
+    whatever the smallest real clip happens to be."""
     ffmpeg = _ffmpeg_exe()
     if not ffmpeg:
         pytest.skip("ffmpeg not available")
@@ -350,891 +345,22 @@ def longer_clip(tmp_path):
     return out
 
 
-def _stub_recognize(mapping: dict[int, str], calls: list | None = None):
-    """Build a fake replacement for indexer_extra's frame-recognition hook.
-
-    *mapping* maps a call index (0-based, in sampling order) to the text
-    that call should return; any index beyond the mapping returns "". If
-    *calls* is given, every frame path passed in is appended to it so a test
-    can assert how many times recognition actually ran.
-    """
-    state = {"n": 0}
-
-    def _fake(frame_path):
-        if calls is not None:
-            calls.append(frame_path)
-        text = mapping.get(state["n"], "")
-        state["n"] += 1
-        return text
-
-    return _fake
-
-
-class TestRunOcr:
-    def test_run_ocr_stores_recognized_text_with_timestamp_and_marks_done(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / sample_clip.name
-        dest.write_bytes(sample_clip.read_bytes())
-        resolved = str(dest.resolve())
-
-        monkeypatch.setattr(
-            indexer_extra, "_recognize_frame_text", _stub_recognize({0: "Booth 12"})
-        )
-
-        result = indexer_extra.run_ocr(str(root))
-
-        segments = sidecar.search_segments("Booth", source="ocr")
-        assert len(segments) == 1
-        assert segments[0]["file"] == resolved
-        assert segments[0]["text"] == "Booth 12"
-        # Both the real smallest BRolls/ clip and the generated fallback are
-        # ~1s long, so the only sampled frame is at t=0.
-        assert segments[0]["start"] == 0.0
-        assert segments[0]["end"] == 0.0
-        assert sidecar.is_ocr_done(resolved) is True
-        assert result["done"] == 1
-        assert result["total"] == 1
-        assert result["failed"] == 0
-
-    def test_run_ocr_timestamp_is_within_clip_duration(
-        self, isolated_data_dir, longer_clip, tmp_path, monkeypatch
-    ):
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / longer_clip.name
-        dest.write_bytes(longer_clip.read_bytes())
-        resolved = str(dest.resolve())
-
-        monkeypatch.setattr(
-            indexer_extra, "_recognize_frame_text", _stub_recognize({1: "Sale Today"})
-        )
-
-        indexer_extra.run_ocr(str(root))
-
-        segments = sidecar.search_segments("Sale", source="ocr")
-        assert len(segments) == 1
-        # Second sampled frame (index 1) at OCR_FRAME_INTERVAL_SEC=2.0 lands
-        # at t=2.0, well within the ~6s generated clip.
-        assert segments[0]["start"] == pytest.approx(
-            indexer_extra.OCR_FRAME_INTERVAL_SEC, abs=0.05
-        )
-        assert segments[0]["end"] == segments[0]["start"]
-
-    def test_run_ocr_no_text_stores_nothing_but_marks_done(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / sample_clip.name
-        dest.write_bytes(sample_clip.read_bytes())
-        resolved = str(dest.resolve())
-
-        monkeypatch.setattr(indexer_extra, "_recognize_frame_text", _stub_recognize({}))
-
-        result = indexer_extra.run_ocr(str(root))
-
-        assert sidecar.counts()["ocr"] == 0
-        assert sidecar.is_ocr_done(resolved) is True
-        assert result["failed"] == 0
-
-    def test_run_ocr_dedupes_consecutive_identical_text(
-        self, isolated_data_dir, longer_clip, tmp_path, monkeypatch
-    ):
-        """On-screen text often persists across several sampled frames; the
-        same text repeated back-to-back must be stored once, not once per
-        frame it was sampled in."""
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / longer_clip.name
-        dest.write_bytes(longer_clip.read_bytes())
-        resolved = str(dest.resolve())
-
-        # Same text on every sampled frame of the ~6s clip.
-        monkeypatch.setattr(
-            indexer_extra,
-            "_recognize_frame_text",
-            lambda frame_path: "Grand Opening",
-        )
-
-        indexer_extra.run_ocr(str(root))
-
-        segments = sidecar.search_segments("Grand", source="ocr")
-        assert len(segments) == 1
-        assert segments[0]["file"] == resolved
-
-    def test_run_ocr_stores_each_distinct_text_change(
-        self, isolated_data_dir, longer_clip, tmp_path, monkeypatch
-    ):
-        """A change in on-screen text (not just a repeat) must produce a new
-        stored segment, unlike the pure-duplicate case above."""
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / longer_clip.name
-        dest.write_bytes(longer_clip.read_bytes())
-
-        monkeypatch.setattr(
-            indexer_extra,
-            "_recognize_frame_text",
-            _stub_recognize({0: "Scene One", 1: "Scene Two", 2: "Scene Three"}),
-        )
-
-        indexer_extra.run_ocr(str(root))
-
-        assert sidecar.counts()["ocr"] == 3
-
-    def test_run_ocr_strips_and_drops_whitespace_only_text(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / sample_clip.name
-        dest.write_bytes(sample_clip.read_bytes())
-        resolved = str(dest.resolve())
-
-        monkeypatch.setattr(indexer_extra, "_recognize_frame_text", _stub_recognize({0: "   "}))
-
-        indexer_extra.run_ocr(str(root))
-
-        assert sidecar.counts()["ocr"] == 0
-        assert sidecar.is_ocr_done(resolved) is True
-
-    def test_run_ocr_reports_progress_via_callback(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / sample_clip.name
-        dest.write_bytes(sample_clip.read_bytes())
-
-        monkeypatch.setattr(indexer_extra, "_recognize_frame_text", _stub_recognize({}))
-
-        events = []
-        indexer_extra.run_ocr(str(root), progress_cb=lambda **kw: events.append(kw))
-
-        assert events, "progress_cb should be called at least once"
-        for event in events:
-            assert set(event.keys()) == {"stage", "done", "total"}
-            assert event["stage"] == "ocr"
-        assert events[-1]["done"] == 1
-        assert events[-1]["total"] == 1
-
-    def test_run_ocr_does_not_import_qwen_embedder(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / sample_clip.name
-        dest.write_bytes(sample_clip.read_bytes())
-
-        monkeypatch.setattr(indexer_extra, "_recognize_frame_text", _stub_recognize({}))
-
-        def _boom(*args, **kwargs):
-            raise AssertionError("run_ocr must not construct LocalEmbedder")
-
-        monkeypatch.setattr("sentrysearch.local_embedder.LocalEmbedder", _boom)
-
-        indexer_extra.run_ocr(str(root))  # must succeed without touching the embedder
-
-
-class TestRunOcrIncremental:
-    def test_run_ocr_skips_files_already_marked_ocr_done(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / sample_clip.name
-        dest.write_bytes(sample_clip.read_bytes())
-        resolved = str(dest.resolve())
-
-        calls: list = []
-        monkeypatch.setattr(
-            indexer_extra, "_recognize_frame_text", _stub_recognize({0: "First Pass"}, calls)
-        )
-
-        indexer_extra.run_ocr(str(root))
-        assert len(calls) > 0
-        first_pass_calls = len(calls)
-
-        indexer_extra.run_ocr(str(root))
-        assert len(calls) == first_pass_calls, "second run must not re-run recognition"
-        assert sidecar.counts()["ocr"] == 1  # not duplicated either
-
-    def test_run_ocr_skips_file_already_marked_done_by_someone_else(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        """A file already flagged ocr_done (e.g. from a prior process) is
-        skipped even though this is the first call to run_ocr in-process."""
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / sample_clip.name
-        dest.write_bytes(sample_clip.read_bytes())
-        resolved = str(dest.resolve())
-
-        # Pre-populate the files row and mark it done, simulating a clip the
-        # metadata pass already indexed and a prior OCR run already covered.
-        sidecar.upsert_file(resolved, duration=1.0)
-        sidecar.mark_ocr_done(resolved)
-
-        calls: list = []
-        monkeypatch.setattr(
-            indexer_extra, "_recognize_frame_text", _stub_recognize({0: "Should Not Run"}, calls)
-        )
-
-        indexer_extra.run_ocr(str(root))
-
-        assert calls == []
-        assert sidecar.counts()["ocr"] == 0
-
-
-class TestRunOcrErrorIsolation:
-    def test_frame_extraction_failure_on_one_file_does_not_abort_the_batch(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-
-        valid = root / sample_clip.name
-        valid.write_bytes(sample_clip.read_bytes())
-        resolved_valid = str(valid.resolve())
-
-        broken = root / "broken.mp4"
-        broken.write_text("this is not a video file")
-
-        monkeypatch.setattr(
-            indexer_extra, "_recognize_frame_text", _stub_recognize({0: "Still Works"})
-        )
-
-        result = indexer_extra.run_ocr(str(root))
-
-        assert sidecar.is_ocr_done(resolved_valid) is True
-        segments = sidecar.search_segments("Still", source="ocr")
-        assert len(segments) == 1
-        assert result["failed"] == 1
-        assert result["total"] == 2
-        assert result["done"] == 2
-
-    def test_recognition_error_on_one_file_does_not_abort_the_batch(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        """A file that extracts frames fine but whose recognition call
-        raises (e.g. a Vision framework hiccup) must be isolated the same
-        way a frame-extraction failure is: the failing file is skipped (not
-        marked ocr_done, so a later run can retry it), the other file in the
-        batch still completes normally, and the batch as a whole does not
-        raise. Which of the two files happens to fail is irrelevant here, so
-        the assertions are phrased over the aggregate outcome rather than a
-        specific filename.
-        """
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-
-        first = root / sample_clip.name
-        first.write_bytes(sample_clip.read_bytes())
-        second = root / f"second_{sample_clip.name}"
-        second.write_bytes(sample_clip.read_bytes())
-        resolved = {str(first.resolve()), str(second.resolve())}
-
-        def _fails_once(frame_path):
-            if not _fails_once.tripped:
-                _fails_once.tripped = True
-                raise RuntimeError("Vision recognition failed")
-            return "Fine"
-
-        _fails_once.tripped = False
-        monkeypatch.setattr(indexer_extra, "_recognize_frame_text", _fails_once)
-
-        result = indexer_extra.run_ocr(str(root))
-
-        done_files = {p for p in resolved if sidecar.is_ocr_done(p)}
-        assert len(done_files) == 1, "exactly one of the two files should complete"
-        assert result["failed"] == 1
-        assert result["total"] == 2
-        assert result["done"] == 2
-        assert sidecar.search_segments("Fine", source="ocr")
-
-
-# ---------------------------------------------------------------------------
-# Transcript pass (run_speech)
-# ---------------------------------------------------------------------------
-#
-# Whisper is always monkeypatched here via a fake Model class: these tests
-# exercise centisecond-to-second conversion, sidecar wiring, model-reuse,
-# and error isolation, never real pywhispercpp/whisper.cpp inference. Real
-# transcription quality on real footage is smoke-tested separately by the
-# controller, per the task brief.
-
-
-def _segment(t0: float, t1: float, text: str):
-    """Build a fake pywhispercpp Segment: only .t0/.t1 (centiseconds) and
-    .text are read by run_speech, so a tiny namedtuple-like stand-in is
-    enough without depending on the real Segment class's constructor."""
-    from types import SimpleNamespace
-
-    return SimpleNamespace(t0=t0, t1=t1, text=text, probability=1.0)
-
-
-class _FakeWhisperModel:
-    """Stands in for pywhispercpp.model.Model. Records every construction
-    (model name) and transcribe() call so tests can assert the model is
-    built at most once per run and reused across every clip in the batch.
-
-    *segments_by_call* maps a 0-based transcribe() call index to the list of
-    fake segments that call should return; any call index beyond the mapping
-    returns []. *instances* (a module-level list) records one entry per
-    constructed model so a test can assert construction count and the model
-    name passed in.
-    """
-
-    instances: list = []
-
-    def __init__(self, model_name: str, *args, **kwargs):
-        self.model_name = model_name
-        self.transcribe_calls: list = []
-        _FakeWhisperModel.instances.append(self)
-
-    def transcribe(self, wav_path, *args, **kwargs):
-        self.transcribe_calls.append(wav_path)
-        call_index = len(self.transcribe_calls) - 1
-        mapping = getattr(self, "segments_by_call", {})
-        return mapping.get(call_index, [])
-
-
-@pytest.fixture(autouse=True)
-def _reset_fake_whisper_instances():
-    """Ensure _FakeWhisperModel.instances starts empty for every test in
-    this module, since it is a class-level list shared across instances."""
-    _FakeWhisperModel.instances = []
-    yield
-    _FakeWhisperModel.instances = []
-
-
-def _install_fake_whisper(monkeypatch, indexer_extra, segments_by_call: dict | None = None):
-    """Monkeypatch indexer_extra.Model with _FakeWhisperModel, pre-seeded to
-    return *segments_by_call* from its first (and typically only, in a
-    single-clip test) transcribe() call. Returns the fake class so a test
-    can inspect .instances after run_speech returns."""
-
-    def _factory(model_name, *args, **kwargs):
-        fake = _FakeWhisperModel(model_name, *args, **kwargs)
-        fake.segments_by_call = segments_by_call or {}
-        return fake
-
-    monkeypatch.setattr(indexer_extra, "Model", _factory)
-    return _FakeWhisperModel
-
-
-class TestIsNonSpeechMarker:
-    """_is_non_speech_marker flags Whisper's non-lexical sound annotations
-    (e.g. [Music], (car engine starts)) so run_speech can skip storing them
-    as searchable transcript segments, without ever flagging real speech
-    that merely contains a bracket or parenthesis mid-sentence."""
-
-    @pytest.mark.parametrize(
-        "text",
-        [
-            "[Music]",
-            "[BLANK_AUDIO]",
-            "[inaudible]",
-            "(car engine starts)",
-            "*laughs*",
-            "   ",
-            "",
-        ],
-    )
-    def test_flags_non_speech_markers(self, text):
-        from webui import indexer_extra
-
-        assert indexer_extra._is_non_speech_marker(text) is True
-
-    @pytest.mark.parametrize(
-        "text",
-        [
-            "Wait, let's pull the car tray.",
-            "hello there",
-            "see [the] sign",
-        ],
-    )
-    def test_does_not_flag_real_speech(self, text):
-        from webui import indexer_extra
-
-        assert indexer_extra._is_non_speech_marker(text) is False
-
-
-class TestRunSpeech:
-    def test_run_speech_skips_non_speech_marker_segments(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        """A canned transcript mixing a real sentence with a [Music] marker
-        must only store the real sentence; the marker segment is dropped
-        while the file is still marked speech_done, the same "not real
-        speech" outcome as an empty-text segment."""
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / sample_clip.name
-        dest.write_bytes(sample_clip.read_bytes())
-        resolved = str(dest.resolve())
-
-        _install_fake_whisper(
-            monkeypatch, indexer_extra,
-            {0: [
-                _segment(0, 100, "Wait, let's pull the car tray."),
-                _segment(100, 200, "[Music]"),
-            ]},
-        )
-
-        result = indexer_extra.run_speech(str(root))
-
-        assert sidecar.counts()["speech"] == 1
-        segments = sidecar.search_segments("car tray", source="speech")
-        assert len(segments) == 1
-        assert segments[0]["text"] == "Wait, let's pull the car tray."
-        assert sidecar.search_segments("Music", source="speech") == []
-        assert sidecar.is_speech_done(resolved) is True
-        assert result["failed"] == 0
-
-    def test_run_speech_stores_segments_with_seconds_converted_from_centiseconds(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / sample_clip.name
-        dest.write_bytes(sample_clip.read_bytes())
-        resolved = str(dest.resolve())
-
-        # t0=256 centiseconds -> 2.56s, t1=512 centiseconds -> 5.12s.
-        _install_fake_whisper(
-            monkeypatch, indexer_extra,
-            {0: [_segment(256, 512, "hello there")]},
-        )
-
-        result = indexer_extra.run_speech(str(root))
-
-        segments = sidecar.search_segments("hello", source="speech")
-        assert len(segments) == 1
-        assert segments[0]["file"] == resolved
-        assert segments[0]["text"] == "hello there"
-        assert segments[0]["start"] == pytest.approx(2.56)
-        assert segments[0]["end"] == pytest.approx(5.12)
-        assert sidecar.is_speech_done(resolved) is True
-        assert result["done"] == 1
-        assert result["total"] == 1
-        assert result["failed"] == 0
-
-    def test_run_speech_stores_multiple_segments_from_one_clip(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / sample_clip.name
-        dest.write_bytes(sample_clip.read_bytes())
-
-        _install_fake_whisper(
-            monkeypatch, indexer_extra,
-            {0: [
-                _segment(0, 100, "first line"),
-                _segment(100, 250, "second line"),
-            ]},
-        )
-
-        indexer_extra.run_speech(str(root))
-
-        assert sidecar.counts()["speech"] == 2
-        first = sidecar.search_segments("first", source="speech")[0]
-        assert first["start"] == pytest.approx(0.0)
-        assert first["end"] == pytest.approx(1.0)
-        second = sidecar.search_segments("second", source="speech")[0]
-        assert second["start"] == pytest.approx(1.0)
-        assert second["end"] == pytest.approx(2.5)
-
-    def test_run_speech_skips_empty_text_segments(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / sample_clip.name
-        dest.write_bytes(sample_clip.read_bytes())
-        resolved = str(dest.resolve())
-
-        _install_fake_whisper(
-            monkeypatch, indexer_extra,
-            {0: [
-                _segment(0, 100, "   "),
-                _segment(100, 200, ""),
-                _segment(200, 300, "real text"),
-            ]},
-        )
-
-        indexer_extra.run_speech(str(root))
-
-        assert sidecar.counts()["speech"] == 1
-        segments = sidecar.search_segments("real", source="speech")
-        assert len(segments) == 1
-        assert sidecar.is_speech_done(resolved) is True
-
-    def test_run_speech_strips_segment_text(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / sample_clip.name
-        dest.write_bytes(sample_clip.read_bytes())
-
-        _install_fake_whisper(
-            monkeypatch, indexer_extra,
-            {0: [_segment(0, 100, "  padded text  ")]},
-        )
-
-        indexer_extra.run_speech(str(root))
-
-        segments = sidecar.search_segments("padded", source="speech")
-        assert segments[0]["text"] == "padded text"
-
-    def test_run_speech_no_speech_stores_nothing_but_marks_done(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / sample_clip.name
-        dest.write_bytes(sample_clip.read_bytes())
-        resolved = str(dest.resolve())
-
-        _install_fake_whisper(monkeypatch, indexer_extra, {0: []})
-
-        result = indexer_extra.run_speech(str(root))
-
-        assert sidecar.counts()["speech"] == 0
-        assert sidecar.is_speech_done(resolved) is True
-        assert result["failed"] == 0
-
-    def test_run_speech_reads_model_name_from_env(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / sample_clip.name
-        dest.write_bytes(sample_clip.read_bytes())
-
-        monkeypatch.setenv("BROLL_WHISPER_MODEL", "small")
-        fake_cls = _install_fake_whisper(monkeypatch, indexer_extra, {0: []})
-
-        indexer_extra.run_speech(str(root))
-
-        assert len(fake_cls.instances) == 1
-        assert fake_cls.instances[0].model_name == "small"
-
-    def test_run_speech_defaults_model_name_to_base(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / sample_clip.name
-        dest.write_bytes(sample_clip.read_bytes())
-
-        monkeypatch.delenv("BROLL_WHISPER_MODEL", raising=False)
-        fake_cls = _install_fake_whisper(monkeypatch, indexer_extra, {0: []})
-
-        indexer_extra.run_speech(str(root))
-
-        assert fake_cls.instances[0].model_name == "base"
-
-    def test_run_speech_loads_model_once_and_reuses_across_multiple_files(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        first = root / sample_clip.name
-        first.write_bytes(sample_clip.read_bytes())
-        second = root / f"second_{sample_clip.name}"
-        second.write_bytes(sample_clip.read_bytes())
-
-        fake_cls = _install_fake_whisper(monkeypatch, indexer_extra, {0: [], 1: []})
-
-        result = indexer_extra.run_speech(str(root))
-
-        assert len(fake_cls.instances) == 1, "Model must be constructed at most once per run"
-        assert result["total"] == 2
-        assert result["done"] == 2
-
-    def test_run_speech_reports_progress_via_callback(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / sample_clip.name
-        dest.write_bytes(sample_clip.read_bytes())
-
-        _install_fake_whisper(monkeypatch, indexer_extra, {0: []})
-
-        events = []
-        indexer_extra.run_speech(str(root), progress_cb=lambda **kw: events.append(kw))
-
-        assert events, "progress_cb should be called at least once"
-        for event in events:
-            assert set(event.keys()) == {"stage", "done", "total"}
-            assert event["stage"] == "speech"
-        assert events[-1]["done"] == 1
-        assert events[-1]["total"] == 1
-
-    def test_run_speech_does_not_import_qwen_embedder(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / sample_clip.name
-        dest.write_bytes(sample_clip.read_bytes())
-
-        _install_fake_whisper(monkeypatch, indexer_extra, {0: []})
-
-        def _boom(*args, **kwargs):
-            raise AssertionError("run_speech must not construct LocalEmbedder")
-
-        monkeypatch.setattr("sentrysearch.local_embedder.LocalEmbedder", _boom)
-
-        indexer_extra.run_speech(str(root))  # must succeed without touching the embedder
-
-
-class TestRunSpeechNoAudio:
-    def test_no_audio_stream_stores_nothing_but_marks_done(
-        self, isolated_data_dir, tmp_path, monkeypatch
-    ):
-        """A clip with no audio stream (e.g. silent screen recording) must
-        not fail the batch: ffmpeg's audio extraction produces no usable
-        WAV, so run_speech treats it the same as a clip with no intelligible
-        speech, storing nothing but still marking it done so it is not
-        retried every run."""
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-
-        ffmpeg = _ffmpeg_exe()
-        if not ffmpeg:
-            pytest.skip("ffmpeg not available")
-
-        # Generate a genuinely video-only clip (no -f lavfi audio input), so
-        # ffmpeg's -vn audio extraction produces an empty/unusable WAV.
-        silent = root / "silent.mp4"
-        subprocess.run(
-            [
-                ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=red:s=320x240:d=1",
-                "-frames:v", "25", str(silent),
-            ],
-            capture_output=True,
-            check=True,
-        )
-        resolved = str(silent.resolve())
-
-        # transcribe must never be reached for a clip with no audio: if
-        # run_speech's ffmpeg extraction step is broken and it accidentally
-        # feeds a bogus/empty path to Whisper anyway, this fake would return
-        # segments and the "stores nothing" assertion below would catch it.
-        _install_fake_whisper(monkeypatch, indexer_extra, {})
-
-        result = indexer_extra.run_speech(str(root))
-
-        assert sidecar.counts()["speech"] == 0
-        assert sidecar.is_speech_done(resolved) is True
-        assert result["failed"] == 0
-        assert result["done"] == 1
-        assert result["total"] == 1
-
-
-class TestRunSpeechIncremental:
-    def test_run_speech_skips_files_already_marked_speech_done(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / sample_clip.name
-        dest.write_bytes(sample_clip.read_bytes())
-        resolved = str(dest.resolve())
-
-        fake_cls = _install_fake_whisper(
-            monkeypatch, indexer_extra, {0: [_segment(0, 100, "first pass")]}
-        )
-
-        indexer_extra.run_speech(str(root))
-        assert len(fake_cls.instances) == 1
-        first_pass_transcribe_calls = len(fake_cls.instances[0].transcribe_calls)
-        assert first_pass_transcribe_calls == 1
-
-        indexer_extra.run_speech(str(root))
-        # A second run must not construct a new model or call transcribe
-        # again for a file already marked speech_done.
-        assert len(fake_cls.instances) == 1
-        assert len(fake_cls.instances[0].transcribe_calls) == first_pass_transcribe_calls
-        assert sidecar.counts()["speech"] == 1  # not duplicated either
-
-    def test_run_speech_skips_file_already_marked_done_by_someone_else(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        """A file already flagged speech_done (e.g. from a prior process) is
-        skipped even though this is the first call to run_speech in-process."""
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-        dest = root / sample_clip.name
-        dest.write_bytes(sample_clip.read_bytes())
-        resolved = str(dest.resolve())
-
-        sidecar.upsert_file(resolved, duration=1.0)
-        sidecar.mark_speech_done(resolved)
-
-        fake_cls = _install_fake_whisper(
-            monkeypatch, indexer_extra, {0: [_segment(0, 100, "should not run")]}
-        )
-
-        indexer_extra.run_speech(str(root))
-
-        assert fake_cls.instances == []
-        assert sidecar.counts()["speech"] == 0
-
-    def test_empty_run_does_not_construct_the_model(
-        self, isolated_data_dir, tmp_path, monkeypatch
-    ):
-        """run_speech on a root with no new files must not construct the
-        Whisper model at all, since loading it would be wasted work (and,
-        for a real Model, real disk/memory cost) for an empty batch."""
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-
-        fake_cls = _install_fake_whisper(monkeypatch, indexer_extra, {})
-
-        result = indexer_extra.run_speech(str(root))
-
-        assert fake_cls.instances == []
-        assert result["done"] == 0
-        assert result["total"] == 0
-
-
-class TestRunSpeechErrorIsolation:
-    def test_transcription_error_on_one_file_does_not_abort_the_batch(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        """A file whose transcription raises (e.g. a whisper.cpp hiccup, or
-        a corrupt audio extract) must be isolated the same way the OCR
-        pass's recognition-error isolation works: the failing file is
-        skipped (not marked speech_done, so a later run can retry it), the
-        other file in the batch still completes normally, and the batch as
-        a whole does not raise."""
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-
-        first = root / sample_clip.name
-        first.write_bytes(sample_clip.read_bytes())
-        second = root / f"second_{sample_clip.name}"
-        second.write_bytes(sample_clip.read_bytes())
-        resolved = {str(first.resolve()), str(second.resolve())}
-
-        class _FailsOnceModel(_FakeWhisperModel):
-            tripped = False
-
-            def transcribe(self, wav_path, *args, **kwargs):
-                if not _FailsOnceModel.tripped:
-                    _FailsOnceModel.tripped = True
-                    raise RuntimeError("whisper.cpp transcription failed")
-                return [_segment(0, 100, "fine")]
-
-        def _factory(model_name, *args, **kwargs):
-            return _FailsOnceModel(model_name, *args, **kwargs)
-
-        monkeypatch.setattr(indexer_extra, "Model", _factory)
-
-        result = indexer_extra.run_speech(str(root))
-
-        done_files = {p for p in resolved if sidecar.is_speech_done(p)}
-        assert len(done_files) == 1, "exactly one of the two files should complete"
-        assert result["failed"] == 1
-        assert result["total"] == 2
-        assert result["done"] == 2
-        assert sidecar.search_segments("fine", source="speech")
-
-    def test_invalid_video_file_is_treated_as_no_audio_not_a_failure(
-        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
-    ):
-        """A non-video file with a video extension makes ffmpeg's audio
-        extraction fail to produce a WAV, the same outward result as a
-        genuinely video-only clip with no audio track. Per spec, both
-        collapse into the same "no usable audio" continue path (store no
-        segments, still mark_speech_done): ffmpeg cannot distinguish
-        "corrupt file" from "no audio stream" from its exit code alone, so
-        this must not be counted as a batch failure, unlike run_ocr's
-        analogous test (there, invalid input fails an earlier ffprobe
-        duration lookup that run_speech never performs)."""
-        sidecar, indexer_extra = isolated_data_dir
-        root = tmp_path / "footage"
-        root.mkdir()
-
-        valid = root / sample_clip.name
-        valid.write_bytes(sample_clip.read_bytes())
-        resolved_valid = str(valid.resolve())
-
-        broken = root / "broken.mp4"
-        broken.write_text("this is not a video file")
-        resolved_broken = str(broken.resolve())
-
-        _install_fake_whisper(
-            monkeypatch, indexer_extra, {0: [_segment(0, 100, "still works")]}
-        )
-
-        result = indexer_extra.run_speech(str(root))
-
-        assert sidecar.is_speech_done(resolved_valid) is True
-        segments = sidecar.search_segments("still", source="speech")
-        assert len(segments) == 1
-
-        assert sidecar.is_speech_done(resolved_broken) is True
-        assert sidecar.search_segments("still", source="speech") == segments  # not duplicated
-
-        assert result["failed"] == 0
-        assert result["total"] == 2
-        assert result["done"] == 2
-
-
 # ---------------------------------------------------------------------------
 # CLI orchestration (main / __main__)
 # ---------------------------------------------------------------------------
 #
 # `python -m webui.indexer_extra <root>` must run every pass this module
-# owns (metadata, then OCR, then transcripts, then faces), in that order,
+# owns (metadata, then faces), in that order,
 # so a command-line index is complete without a caller having to invoke
 # each pass separately. Vectors are a separate stage (sentrysearch index, driven
 # by brolly.sh), not part of this module. Each pass here is monkeypatched
 # directly, since this section tests orchestration (order, argument
-# plumbing, output), never real ffmpeg/Whisper/Vision behavior, which the
+# plumbing, output), never real ffmpeg/InsightFace behavior, which the
 # pass-specific test classes above already cover.
 
 
 class TestMain:
-    def test_main_runs_metadata_then_ocr_then_speech_then_faces_in_order(
+    def test_main_runs_metadata_then_faces_in_order(
         self, isolated_data_dir, monkeypatch
     ):
         sidecar, indexer_extra = isolated_data_dir
@@ -1244,26 +370,16 @@ class TestMain:
             calls.append("metadata")
             return {"done": 1, "total": 1, "failed": 0}
 
-        def _fake_run_ocr(root, progress_cb=None):
-            calls.append("ocr")
-            return {"done": 2, "total": 2, "failed": 0}
-
-        def _fake_run_speech(root, progress_cb=None):
-            calls.append("speech")
-            return {"done": 3, "total": 3, "failed": 0}
-
         def _fake_run_faces(root, progress_cb=None):
             calls.append("faces")
             return {"done": 4, "total": 4, "failed": 0}
 
         monkeypatch.setattr(indexer_extra, "run", _fake_run)
-        monkeypatch.setattr(indexer_extra, "run_ocr", _fake_run_ocr)
-        monkeypatch.setattr(indexer_extra, "run_speech", _fake_run_speech)
         monkeypatch.setattr(indexer_extra, "run_faces", _fake_run_faces)
 
         indexer_extra.main(["/some/footage/root"])
 
-        assert calls == ["metadata", "ocr", "speech", "faces"]
+        assert calls == ["metadata", "faces"]
 
     def test_main_passes_the_given_root_to_every_pass(
         self, isolated_data_dir, monkeypatch
@@ -1276,31 +392,23 @@ class TestMain:
             return {"done": 0, "total": 0, "failed": 0}
 
         monkeypatch.setattr(indexer_extra, "run", _record)
-        monkeypatch.setattr(indexer_extra, "run_ocr", _record)
-        monkeypatch.setattr(indexer_extra, "run_speech", _record)
         monkeypatch.setattr(indexer_extra, "run_faces", _record)
 
         indexer_extra.main(["/my/footage"])
 
-        assert roots_seen == ["/my/footage"] * 4
+        assert roots_seen == ["/my/footage"] * 2
 
     def test_main_wires_a_progress_callback_into_every_pass(
         self, isolated_data_dir, monkeypatch
     ):
         sidecar, indexer_extra = isolated_data_dir
-        stages_reported: list[str] = []
 
         def _fake_pass(root, progress_cb=None):
             assert progress_cb is not None
             progress_cb(stage="whatever", done=1, total=1)
             return {"done": 1, "total": 1, "failed": 0}
 
-        def _capture(**kw):
-            stages_reported.append(kw["stage"])
-
         monkeypatch.setattr(indexer_extra, "run", _fake_pass)
-        monkeypatch.setattr(indexer_extra, "run_ocr", _fake_pass)
-        monkeypatch.setattr(indexer_extra, "run_speech", _fake_pass)
         monkeypatch.setattr(indexer_extra, "run_faces", _fake_pass)
 
         # main() builds its own progress printer; this test only needs to
@@ -1318,12 +426,6 @@ class TestMain:
             indexer_extra, "run", lambda root, progress_cb=None: {"done": 5, "total": 5, "failed": 1}
         )
         monkeypatch.setattr(
-            indexer_extra, "run_ocr", lambda root, progress_cb=None: {"done": 4, "total": 4, "failed": 0}
-        )
-        monkeypatch.setattr(
-            indexer_extra, "run_speech", lambda root, progress_cb=None: {"done": 3, "total": 3, "failed": 2}
-        )
-        monkeypatch.setattr(
             indexer_extra, "run_faces", lambda root, progress_cb=None: {"done": 6, "total": 6, "failed": 3}
         )
 
@@ -1335,16 +437,10 @@ class TestMain:
         # One summary line per pass, each self-contained (done/total/failed
         # all on the same line), regardless of whether that pass failed.
         metadata_lines = [ln for ln in lines if "metadata" in ln and "done" in ln]
-        ocr_lines = [ln for ln in lines if "ocr" in ln and "done" in ln]
-        speech_lines = [ln for ln in lines if "speech" in ln and "done" in ln]
         faces_lines = [ln for ln in lines if "faces" in ln and "done" in ln]
 
         assert len(metadata_lines) == 1
         assert "5" in metadata_lines[0] and "1" in metadata_lines[0]
-        assert len(ocr_lines) == 1
-        assert "4" in ocr_lines[0]
-        assert len(speech_lines) == 1
-        assert "3" in speech_lines[0] and "2" in speech_lines[0]
         assert len(faces_lines) == 1
         assert "6" in faces_lines[0] and "3" in faces_lines[0]
 
@@ -1360,12 +456,6 @@ class TestMain:
             indexer_extra, "run", lambda root, progress_cb=None: {"done": 2, "total": 2, "failed": 0}
         )
         monkeypatch.setattr(
-            indexer_extra, "run_ocr", lambda root, progress_cb=None: {"done": 2, "total": 2, "failed": 0}
-        )
-        monkeypatch.setattr(
-            indexer_extra, "run_speech", lambda root, progress_cb=None: {"done": 2, "total": 2, "failed": 0}
-        )
-        monkeypatch.setattr(
             indexer_extra, "run_faces", lambda root, progress_cb=None: {"done": 2, "total": 2, "failed": 0}
         )
 
@@ -1373,8 +463,6 @@ class TestMain:
 
         out = capsys.readouterr().out
         assert "metadata" in out
-        assert "ocr" in out
-        assert "speech" in out
         assert "faces" in out
 
     def test_main_requires_exactly_one_argument(self, isolated_data_dir):
@@ -1391,12 +479,6 @@ class TestMain:
 
         monkeypatch.setattr(
             indexer_extra, "run", lambda root, progress_cb=None: {"done": 0, "total": 0, "failed": 0}
-        )
-        monkeypatch.setattr(
-            indexer_extra, "run_ocr", lambda root, progress_cb=None: {"done": 0, "total": 0, "failed": 0}
-        )
-        monkeypatch.setattr(
-            indexer_extra, "run_speech", lambda root, progress_cb=None: {"done": 0, "total": 0, "failed": 0}
         )
         monkeypatch.setattr(
             indexer_extra, "run_faces", lambda root, progress_cb=None: {"done": 0, "total": 0, "failed": 0}
@@ -1744,9 +826,9 @@ class TestRunFacesErrorIsolation:
     def test_run_faces_second_run_does_no_further_work_and_no_duplicates(
         self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
     ):
-        """Run the pass twice in-process (the run_ocr/run_speech siblings'
-        two-run idiom): the second run must skip the already-done file, make
-        no detection calls, and store no duplicate rows."""
+        """Run the pass twice in-process: the second run must skip the
+        already-done file, make no detection calls, and store no duplicate
+        rows."""
         sidecar, indexer_extra = isolated_data_dir
         root = tmp_path / "footage"
         root.mkdir()
@@ -1784,7 +866,7 @@ class TestRunFacesFrameWiring:
         _install_fake_faces(monkeypatch, indexer_extra)
         extractions: list[dict] = []
 
-        def _record_extract(path, out_path, timestamp, width=indexer_extra._OCR_FRAME_WIDTH):
+        def _record_extract(path, out_path, timestamp, width=indexer_extra._FACE_FRAME_WIDTH):
             extractions.append({"timestamp": timestamp, "width": width})
             return False
 
@@ -2020,3 +1102,120 @@ class TestRunFingerprint:
         assert sidecar.has_file(str(broken.resolve())) is False
         assert sidecar.get_fingerprint(str(broken.resolve())) is None
         assert result["failed"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Pause gate (pause_event) shared by run() and run_faces()
+# ---------------------------------------------------------------------------
+#
+# run()/run_faces() accept an optional threading.Event, waited on between
+# files: SET means running, CLEAR means paused. These tests pin that a set (or
+# absent) event never stalls the pass, and that a cleared event blocks the walk
+# until it is set again.
+
+
+class TestPauseEvent:
+    def test_set_event_does_not_block_metadata_pass(
+        self, isolated_data_dir, sample_clip, tmp_path
+    ):
+        """A pause_event that is already SET (the running state) must let run()
+        finish exactly as it would with no event at all."""
+        import threading
+
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        (root / sample_clip.name).write_bytes(sample_clip.read_bytes())
+
+        ev = threading.Event()
+        ev.set()
+        result = indexer_extra.run(str(root), pause_event=ev)
+
+        assert result == {"done": 1, "total": 1, "failed": 0}
+
+    def test_cleared_event_pauses_walk_until_set(
+        self, isolated_data_dir, sample_clip, tmp_path
+    ):
+        """A CLEARED pause_event must block the walk between files; setting it
+        lets the pass run to completion."""
+        import threading
+
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        (root / sample_clip.name).write_bytes(sample_clip.read_bytes())
+
+        ev = threading.Event()  # cleared = paused
+        done = threading.Event()
+
+        def _worker():
+            indexer_extra.run(str(root), pause_event=ev)
+            done.set()
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+
+        # Paused: the worker blocks on the very first file, so it does not
+        # finish within a short grace period.
+        assert not done.wait(timeout=0.5)
+        assert not sidecar.has_file(str((root / sample_clip.name).resolve()))
+
+        # Resume: the worker proceeds and finishes, recording the clip.
+        ev.set()
+        assert done.wait(timeout=10)
+        assert sidecar.has_file(str((root / sample_clip.name).resolve()))
+
+    def test_set_event_does_not_block_faces_pass(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        """A SET pause_event must let run_faces() finish exactly as with no
+        event at all. The analyzer/detection seam is faked (via
+        _install_fake_faces) so no real InsightFace models load."""
+        import threading
+
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        (root / sample_clip.name).write_bytes(sample_clip.read_bytes())
+        _install_fake_faces(monkeypatch, indexer_extra)
+
+        ev = threading.Event()
+        ev.set()
+        result = indexer_extra.run_faces(str(root), pause_event=ev)
+
+        assert result == {"done": 1, "total": 1, "failed": 0}
+        assert sidecar.is_faces_done(str((root / sample_clip.name).resolve()))
+
+    def test_cleared_event_pauses_faces_walk_until_set(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        """A CLEARED pause_event must block run_faces() before the first clip;
+        setting it lets the pass run to completion and mark the clip done. This
+        pins the pause gate for the faces pass, not just the metadata pass."""
+        import threading
+
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        (root / sample_clip.name).write_bytes(sample_clip.read_bytes())
+        _install_fake_faces(monkeypatch, indexer_extra)
+
+        ev = threading.Event()  # cleared = paused
+        done = threading.Event()
+
+        def _worker():
+            indexer_extra.run_faces(str(root), pause_event=ev)
+            done.set()
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+
+        # Paused: run_faces blocks on the very first clip, so it neither
+        # finishes nor marks the clip faces_done within a short grace period.
+        assert not done.wait(timeout=0.5)
+        assert not sidecar.is_faces_done(str((root / sample_clip.name).resolve()))
+
+        # Resume: the pass proceeds and finishes, marking the clip done.
+        ev.set()
+        assert done.wait(timeout=10)
+        assert sidecar.is_faces_done(str((root / sample_clip.name).resolve()))

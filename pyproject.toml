@@ -45,8 +45,6 @@ webui = [
     "uvicorn>=0.30",
     "pytest>=7.0",
     "python-multipart>=0.0.9",
-    "ocrmac",
-    "pywhispercpp",
     # Face recognition (People search): InsightFace buffalo_l models via
     # onnxruntime, fully on-device. The insightface code is MIT, but the
     # pretrained buffalo_l weights are non-commercial research only; see
