@@ -19,6 +19,7 @@ from __future__ import annotations
 import importlib
 import json
 import math
+import os
 from pathlib import Path
 
 import pytest
@@ -75,12 +76,19 @@ class FakeStore:
         # tests can assert which clips the endpoint dropped from the vector
         # store. The real SentryStore.remove_file deletes a file's vectors.
         self.removed_files: list[str] = []
+        self.renamed_files: list[tuple[str, str]] = []
 
     def search(self, query_embedding: list[float], n_results: int = 5) -> list[dict]:
         return self._hits[:n_results]
 
     def remove_file(self, source_file: str) -> int:
         self.removed_files.append(source_file)
+        return 1
+
+    def rename_file(self, old_path: str, new_path: str) -> int:
+        # Records every (old, new) pair, so rename-recovery tests can assert
+        # which clips' vectors the code re-pointed.
+        self.renamed_files.append((old_path, new_path))
         return 1
 
     def get_chunk_embedding(self, source_file: str, start_time: float) -> list[float] | None:
@@ -413,6 +421,83 @@ class TestApiFolders:
 
         assert resp.status_code == 200
         assert resp.json() == {"folders": []}
+
+
+# ---------------------------------------------------------------------------
+# /api/browse: the Settings folder picker
+# ---------------------------------------------------------------------------
+
+
+class TestApiBrowse:
+    """First coverage for /api/browse, added with the `covered` flag: the
+    picker uses it to offer "check for new clips" on folders that are already
+    inside a tracked root, instead of letting Add dead-end on "already"."""
+
+    def test_untracked_folder_is_not_covered(self, app_module, tmp_path, client):
+        outside = tmp_path / "somewhere_else"
+        outside.mkdir()
+
+        resp = client.get("/api/browse", params={"path": str(outside)})
+
+        assert resp.status_code == 200
+        assert resp.json()["covered"] is False
+
+    def test_tracked_root_itself_is_covered(self, app_module, footage_root, client):
+        resp = client.get("/api/browse", params={"path": str(footage_root)})
+
+        assert resp.status_code == 200
+        assert resp.json()["covered"] is True
+
+    def test_subfolder_of_tracked_root_is_covered(self, app_module, footage_root, client):
+        """The bug report: a brand-new shoot-day folder dropped inside an
+        indexed drive must browse as covered, so the picker offers a scan for
+        its new clips rather than a dead-end Add."""
+        day4 = footage_root / "day 4"
+        day4.mkdir()
+
+        resp = client.get("/api/browse", params={"path": str(day4)})
+
+        assert resp.status_code == 200
+        assert resp.json()["covered"] is True
+
+    def test_sibling_sharing_a_name_prefix_is_not_covered(
+        self, app_module, footage_root, tmp_path, client
+    ):
+        """Coverage is judged per path component, never by string prefix: a
+        sibling whose name merely starts with the tracked root's name is a
+        different folder and must still offer a genuine Add."""
+        sibling = tmp_path / (footage_root.name + "2")
+        sibling.mkdir()
+
+        resp = client.get("/api/browse", params={"path": str(sibling)})
+
+        assert resp.status_code == 200
+        assert resp.json()["covered"] is False
+
+    def test_covered_under_any_tracked_root_not_just_the_first(
+        self, app_module, footage_root, tmp_path, client
+    ):
+        second = tmp_path / "second_drive"
+        second.mkdir()
+        added = client.post("/api/footage", json={"path": str(second)})
+        assert added.status_code == 200
+        inside = second / "day 1"
+        inside.mkdir()
+
+        resp = client.get("/api/browse", params={"path": str(inside)})
+
+        assert resp.status_code == 200
+        assert resp.json()["covered"] is True
+
+    def test_drives_screen_reports_not_covered(self, app_module, client):
+        """The no-path starting screen has no browsed folder to judge, and the
+        Add button is disabled there anyway."""
+        resp = client.get("/api/browse")
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["path"] is None
+        assert data["covered"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -831,6 +916,203 @@ class TestApiSearchAvailability:
         assert result["file"] == str(missing)
         assert result["available"] is False
 
+    def test_missing_reason_moved_when_root_connected(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        """A missing file whose footage folder is still connected is flagged
+        `missing == "moved"`: the drive is fine, the file just isn't there
+        anymore, so the UI says "file moved" not "drive not connected"."""
+        sidecar = isolated_data_dir
+        gone = footage_root / "gone.mp4"  # under a connected root, never created
+        sidecar.upsert_file(str(gone), folder=".", duration=3.0)
+        _install_fakes(app_module, monkeypatch, [_hit(str(gone), 0.0, 3.0, 0.9)])
+
+        result = client.get("/api/search", params={"q": "q"}).json()["results"][0]
+
+        assert result["available"] is False
+        assert result["missing"] == "moved"
+
+    def test_missing_reason_offline_when_root_disconnected(
+        self, app_module, isolated_data_dir, tmp_path, client, monkeypatch
+    ):
+        """A missing file under a footage folder whose drive is unplugged is
+        flagged `missing == "offline"`, so the UI keeps saying "drive not
+        connected" and the clip is never pruned."""
+        sidecar = isolated_data_dir
+        offline_root = tmp_path / "unplugged_drive"  # never created on disk
+        monkeypatch.setattr(app_module, "FOOTAGE_ROOTS", [offline_root])
+        clip = offline_root / "clip.mp4"
+        sidecar.upsert_file(str(clip), folder=".", duration=3.0)
+        _install_fakes(app_module, monkeypatch, [_hit(str(clip), 0.0, 3.0, 0.9)])
+
+        result = client.get("/api/search", params={"q": "q"}).json()["results"][0]
+
+        assert result["available"] is False
+        assert result["missing"] == "offline"
+
+
+class TestPruneMissingFiles:
+    def test_prunes_moved_clip_under_connected_root(
+        self, app_module, isolated_data_dir, footage_root, monkeypatch
+    ):
+        """A clip whose file is gone while its folder is connected is dropped
+        from both the vector store and the sidecar; a clip that still exists is
+        left alone."""
+        from webui.tests.test_app import FakeStore  # local FakeStore
+
+        sidecar = isolated_data_dir
+        real = footage_root / "here.mp4"
+        real.write_bytes(b"bytes")
+        ghost = footage_root / "moved_away.mp4"  # never created
+        sidecar.upsert_file(str(real), folder=".", duration=3.0)
+        sidecar.upsert_file(str(ghost), folder=".", duration=3.0)
+        store = FakeStore([])
+        monkeypatch.setattr(app_module.state, "store", store)
+
+        pruned = app_module._prune_missing_files()
+
+        assert pruned == 1
+        assert store.removed_files == [str(ghost)]
+        remaining = set(sidecar.list_paths())
+        assert str(real) in remaining
+        assert str(ghost) not in remaining
+
+    def test_keeps_clips_on_a_disconnected_drive(
+        self, app_module, isolated_data_dir, tmp_path, monkeypatch
+    ):
+        """When the only footage folder's drive is unplugged, nothing is
+        pruned even though every file is unreachable: an offline clip must come
+        back when the drive returns."""
+        from webui.tests.test_app import FakeStore
+
+        sidecar = isolated_data_dir
+        offline_root = tmp_path / "unplugged"  # never created
+        monkeypatch.setattr(app_module, "FOOTAGE_ROOTS", [offline_root])
+        clip = offline_root / "clip.mp4"
+        sidecar.upsert_file(str(clip), folder=".", duration=3.0)
+        store = FakeStore([])
+        monkeypatch.setattr(app_module.state, "store", store)
+
+        pruned = app_module._prune_missing_files()
+
+        assert pruned == 0
+        assert store.removed_files == []
+        assert str(clip) in set(sidecar.list_paths())
+
+    def test_refuses_to_prune_when_most_of_a_root_vanishes(
+        self, app_module, isolated_data_dir, footage_root, monkeypatch
+    ):
+        """The safety valve: if most of a connected root's clips read as
+        missing at once, that looks like an unreadable drive (mounted but not
+        yet listable / Full Disk Access not granted), not a batch of hand-moved
+        files -- so nothing is pruned rather than wiping the whole library."""
+        from webui.tests.test_app import FakeStore
+
+        sidecar = isolated_data_dir
+        real = footage_root / "still_here.mp4"
+        real.write_bytes(b"bytes")
+        # Three of four clips are gone -> 75% > the 50% ceiling -> refuse.
+        ghosts = [footage_root / f"gone{i}.mp4" for i in range(3)]
+        sidecar.upsert_file(str(real), folder=".", duration=3.0)
+        for g in ghosts:
+            sidecar.upsert_file(str(g), folder=".", duration=3.0)
+        store = FakeStore([])
+        monkeypatch.setattr(app_module.state, "store", store)
+
+        pruned = app_module._prune_missing_files()
+
+        assert pruned == 0
+        assert store.removed_files == []
+        assert len(set(sidecar.list_paths())) == 4  # nothing dropped
+
+    def test_keeps_clips_when_root_present_but_unreadable(
+        self, app_module, isolated_data_dir, footage_root, monkeypatch
+    ):
+        """A root that exists (is_dir True) but can't be listed -- a drive that
+        mounted without read access yet -- must never have its clips pruned,
+        even a single missing one."""
+        from webui.tests.test_app import FakeStore
+
+        sidecar = isolated_data_dir
+        ghost = footage_root / "gone.mp4"  # never created
+        sidecar.upsert_file(str(ghost), folder=".", duration=3.0)
+        # Simulate an unreadable-but-present root.
+        monkeypatch.setattr(app_module, "_root_readable", lambda r: False)
+        store = FakeStore([])
+        monkeypatch.setattr(app_module.state, "store", store)
+
+        pruned = app_module._prune_missing_files()
+
+        assert pruned == 0
+        assert store.removed_files == []
+        assert str(ghost) in set(sidecar.list_paths())
+
+    def test_keeps_a_broken_symlink_whose_target_drive_is_offline(
+        self, app_module, isolated_data_dir, footage_root, monkeypatch
+    ):
+        """A clip that is a symlink under a connected root, pointing at a target
+        on an unplugged drive, is offline (comes back with the drive), not
+        moved -- lexists sees the link, so it is never pruned as a ghost."""
+        from webui.tests.test_app import FakeStore
+
+        sidecar = isolated_data_dir
+        link = footage_root / "link.mp4"
+        link.symlink_to(footage_root / "nonexistent_target_on_other_drive.mp4")
+        sidecar.upsert_file(str(link), folder=".", duration=3.0)
+        store = FakeStore([])
+        monkeypatch.setattr(app_module.state, "store", store)
+
+        pruned = app_module._prune_missing_files()
+
+        assert pruned == 0
+        assert store.removed_files == []
+        assert str(link) in set(sidecar.list_paths())
+
+
+# ---------------------------------------------------------------------------
+# /api/search: min_score (hide low-confidence matches) filter
+# ---------------------------------------------------------------------------
+
+
+class TestApiSearchMinScore:
+    def test_min_score_hides_weak_matches(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        """With min_score set, clips whose best chunk scores below it are
+        dropped, so the grid shows only confident matches."""
+        sidecar = isolated_data_dir
+        strong = footage_root / "strong.mp4"
+        weak = footage_root / "weak.mp4"
+        for f in (strong, weak):
+            f.write_bytes(b"bytes")
+        sidecar.upsert_file(str(strong), folder=".", duration=3.0)
+        sidecar.upsert_file(str(weak), folder=".", duration=3.0)
+        _install_fakes(app_module, monkeypatch, [
+            _hit(str(strong), 0.0, 3.0, 0.72),
+            _hit(str(weak), 0.0, 3.0, 0.31),
+        ])
+
+        resp = client.get("/api/search", params={"q": "q", "min_score": "0.4"})
+
+        files = [r["file"] for r in resp.json()["results"]]
+        assert str(strong) in files
+        assert str(weak) not in files
+
+    def test_no_min_score_keeps_every_match(
+        self, app_module, isolated_data_dir, footage_root, client, monkeypatch
+    ):
+        """Without min_score the weak match is still returned, so the filter is
+        strictly opt-in and default behavior is unchanged."""
+        sidecar = isolated_data_dir
+        weak = footage_root / "weak.mp4"
+        weak.write_bytes(b"bytes")
+        sidecar.upsert_file(str(weak), folder=".", duration=3.0)
+        _install_fakes(app_module, monkeypatch, [_hit(str(weak), 0.0, 3.0, 0.31)])
+
+        resp = client.get("/api/search", params={"q": "q"})
+
+        assert [r["file"] for r in resp.json()["results"]] == [str(weak)]
+
 
 # ---------------------------------------------------------------------------
 # /api/search: a degenerate chunk embedding must not poison a result
@@ -901,7 +1183,7 @@ class TestApiSearchDefaultBehaviorUnchanged:
         result = data["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
-            "ranges", "available",
+            "ranges", "available", "missing",
         }
         assert result["file"] == "/videos/a.mp4"
         assert result["filename"] == "a.mp4"
@@ -1799,7 +2081,7 @@ class TestApiSearchImage:
         result = data["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
-            "ranges", "available",
+            "ranges", "available", "missing",
         }
         assert result["file"] == "/videos/a.mp4"
         assert result["score"] == 0.77
@@ -2020,7 +2302,7 @@ class TestApiSimilar:
         result = resp.json()["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
-            "ranges", "available",
+            "ranges", "available", "missing",
         }
 
     def test_query_field_notes_it_is_a_similarity_search(
@@ -2154,7 +2436,7 @@ class TestApiHighlights:
         result = data["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
-            "ranges", "available",
+            "ranges", "available", "missing",
         }
         assert result["file"] == "/videos/a.mp4"
         assert result["filename"] == "a.mp4"
@@ -6057,15 +6339,26 @@ def _stub_heal_moves(*args, **kwargs):
     }
 
 
-def test_run_reindex_unloads_resident_model_before_indexing(monkeypatch):
+def test_run_reindex_unloads_resident_model_before_indexing(monkeypatch, tmp_path):
     """The web server's resident search model is idle during a re-index (which
     spawns its own indexer process), so _run_reindex drops it first to avoid
     holding an 8B model in memory twice."""
     from unittest.mock import MagicMock
     from webui import app as webui_app
 
+    # Isolate the sidecar the relocate/relink/prune passes read and point the
+    # footage list at an empty tmp root, so the whole moved-clip pipeline is a
+    # no-op on a throwaway library instead of touching the real ~/.sentrysearch.
+    monkeypatch.setenv("BROLL_DATA", str(tmp_path / "data"))
+    root = tmp_path / "footage"; root.mkdir()
+    monkeypatch.setattr(webui_app, "FOOTAGE_ROOTS", [root])
+
     fake_embedder = MagicMock()
     monkeypatch.setattr(webui_app.state, "embedder", fake_embedder)
+    # No store to heal/relink/prune against, and a stubbed store reopen so the
+    # finally never builds a real one: this test is only about the unload.
+    monkeypatch.setattr(webui_app.state, "store", None)
+    monkeypatch.setattr(webui_app, "SentryStore", lambda *a, **k: MagicMock())
     # The heal stage is covered by its own tests below; stub it so this reindex
     # test never scans the real footage roots or reads the real sidecar.
     monkeypatch.setattr(webui_app.heal, "heal_moves", _stub_heal_moves)
@@ -6082,13 +6375,20 @@ def test_run_reindex_unloads_resident_model_before_indexing(monkeypatch):
     fake_embedder.unload.assert_called_once()
 
 
-def test_run_reindex_reopens_store_so_new_vectors_are_visible(monkeypatch):
+def test_run_reindex_reopens_store_so_new_vectors_are_visible(monkeypatch, tmp_path):
     """The index is written by a separate `sentrysearch` process, which leaves
     the server's chromadb client stale: count() sees the new rows but
     get()/query() raise 'Error finding id'. _run_reindex must re-open
     state.store, or search and highlights stay broken until a server restart."""
     from unittest.mock import MagicMock
     from webui import app as webui_app
+
+    # Isolate the sidecar the relocate/relink/prune passes read and point the
+    # footage list at an empty tmp root, so the moved-clip pipeline is a no-op
+    # on a throwaway library instead of touching the real ~/.sentrysearch.
+    monkeypatch.setenv("BROLL_DATA", str(tmp_path / "data"))
+    root = tmp_path / "footage"; root.mkdir()
+    monkeypatch.setattr(webui_app, "FOOTAGE_ROOTS", [root])
 
     old_store = MagicMock()
     new_store = MagicMock()
@@ -6120,6 +6420,9 @@ def test_run_reindex_runs_enrichment_when_one_folder_fails(monkeypatch, tmp_path
     from unittest.mock import MagicMock
     from webui import app as webui_app
 
+    # _run_reindex now reads the sidecar (skip-long bookkeeping), so isolate
+    # BROLL_DATA to a tmp dir; without it the run would touch the real library.
+    monkeypatch.setenv("BROLL_DATA", str(tmp_path / "data"))
     good = tmp_path / "good"; good.mkdir()
     bad = tmp_path / "bad"; bad.mkdir()
     monkeypatch.setattr(webui_app, "FOOTAGE_ROOTS", [good, bad])
@@ -6166,6 +6469,7 @@ def test_run_reindex_reports_error_when_no_folder_connected(monkeypatch, tmp_pat
     from unittest.mock import MagicMock
     from webui import app as webui_app
 
+    monkeypatch.setenv("BROLL_DATA", str(tmp_path / "data"))
     missing = tmp_path / "unplugged"   # never created, so not a directory
     monkeypatch.setattr(webui_app, "FOOTAGE_ROOTS", [missing])
     monkeypatch.setattr(webui_app.state, "embedder", MagicMock())
@@ -6185,13 +6489,18 @@ def test_run_reindex_reports_error_when_no_folder_connected(monkeypatch, tmp_pat
 
 
 def _reindex_heal_harness(monkeypatch, webui_app, tmp_path, *, store):
-    """Wire a hermetic _run_reindex for the heal tests: one connected footage
-    root, a mock embedder, a *store* the caller chooses (a mock to run heal, or
-    None to skip it), a subprocess that "indexes" one folder cleanly, and
-    no-op enrichment stages. The caller installs its own heal.heal_moves and
-    subprocess.Popen where it needs to observe them."""
+    """Wire a hermetic _run_reindex for the heal tests: an isolated BROLL_DATA
+    (so the relocate, relink, and prune passes read an empty tmp sidecar, never
+    the real ~/.sentrysearch), one connected footage root, a mock embedder, a
+    *store* the caller chooses (a mock to run heal, or None to skip it), a
+    subprocess that "indexes" one folder cleanly, and no-op enrichment stages.
+    The caller installs its own heal.heal_moves and subprocess.Popen where it
+    needs to observe them."""
     from unittest.mock import MagicMock
 
+    # The relocate/relink/prune passes that run before heal read the sidecar; an
+    # empty tmp library stands in for ~/.sentrysearch so they stay no-ops here.
+    monkeypatch.setenv("BROLL_DATA", str(tmp_path / "data"))
     root = tmp_path / "footage"; root.mkdir()
     monkeypatch.setattr(webui_app, "FOOTAGE_ROOTS", [root])
     monkeypatch.setattr(webui_app.state, "embedder", MagicMock())
@@ -6252,6 +6561,9 @@ def test_run_reindex_survives_a_heal_failure(monkeypatch, tmp_path):
     from unittest.mock import MagicMock
     from webui import app as webui_app
 
+    # Isolate the sidecar the relocate/relink/prune passes read, so an empty tmp
+    # library stands in for ~/.sentrysearch and those passes stay no-ops.
+    monkeypatch.setenv("BROLL_DATA", str(tmp_path / "data"))
     root = tmp_path / "footage"; root.mkdir()
     monkeypatch.setattr(webui_app, "FOOTAGE_ROOTS", [root])
     monkeypatch.setattr(webui_app.state, "embedder", MagicMock())
@@ -6354,3 +6666,369 @@ def test_reindex_endpoint_refuses_a_second_concurrent_run(app_module, client, mo
 
     # Don't leak the running flag into other tests sharing the reloaded module.
     app_module.state.reindex_status["running"] = False
+
+
+# ---------------------------------------------------------------------------
+# webui.indexer_extra._length_blocked: pure unit test, no FastAPI involved.
+# Importing indexer_extra pulls in heavy optional deps (insightface, etc.), so
+# this is guarded with importorskip rather than a bare import, matching how
+# test_shelf.py skips when an optional dependency is unavailable.
+# ---------------------------------------------------------------------------
+
+
+def test_length_blocked():
+    indexer_extra = pytest.importorskip("webui.indexer_extra")
+
+    # Over the limit, not force-listed: blocked.
+    assert indexer_extra._length_blocked(400, "/x", 180, None) is True
+    # Under the limit: never blocked.
+    assert indexer_extra._length_blocked(100, "/x", 180, None) is False
+    # No limit set (max_seconds falsy): never blocked.
+    assert indexer_extra._length_blocked(400, "/x", 0, None) is False
+    # Duration unknown (0, probe failed): never blocked.
+    assert indexer_extra._length_blocked(0, "/x", 180, None) is False
+    # Over the limit but the user force-added this exact path: not blocked.
+    assert indexer_extra._length_blocked(400, "/x", 180, {"/x"}) is False
+
+
+# ---------------------------------------------------------------------------
+# /api/index_settings: skip-long-videos settings (GET default, POST + clamp)
+# ---------------------------------------------------------------------------
+
+
+class TestApiIndexSettings:
+    def test_get_returns_default_on_fresh_data_dir(self, app_module, isolated_data_dir, client):
+        resp = client.get("/api/index_settings")
+
+        assert resp.status_code == 200
+        assert resp.json() == {"skip_long": True, "max_minutes": 3.0}
+
+    def test_post_then_get_round_trips_a_value(self, app_module, isolated_data_dir, client):
+        post_resp = client.post(
+            "/api/index_settings", json={"skip_long": False, "max_minutes": 10}
+        )
+
+        assert post_resp.status_code == 200
+        post_data = post_resp.json()
+        assert post_data["skip_long"] is False
+        assert post_data["max_minutes"] == 10.0
+        assert post_data["persisted"] is True
+
+        get_resp = client.get("/api/index_settings")
+
+        assert get_resp.status_code == 200
+        assert get_resp.json() == {"skip_long": False, "max_minutes": 10.0}
+
+    def test_post_clamps_max_minutes_below_floor_to_half_a_minute(
+        self, app_module, isolated_data_dir, client
+    ):
+        resp = client.post(
+            "/api/index_settings", json={"skip_long": True, "max_minutes": 0}
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["max_minutes"] == 0.5
+
+    def test_post_clamps_negative_max_minutes_to_half_a_minute(
+        self, app_module, isolated_data_dir, client
+    ):
+        resp = client.post(
+            "/api/index_settings", json={"skip_long": True, "max_minutes": -3}
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["max_minutes"] == 0.5
+
+
+# ---------------------------------------------------------------------------
+# /api/skipped: videos discovered but not indexed for exceeding the length
+# limit
+# ---------------------------------------------------------------------------
+
+
+class TestApiSkipped:
+    def test_empty_when_nothing_skipped(self, app_module, isolated_data_dir, client):
+        resp = client.get("/api/skipped")
+
+        assert resp.status_code == 200
+        assert resp.json() == {"skipped": []}
+
+    def test_skipped_row_appears_with_basename_as_name(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        sidecar.record_skipped("/videos/shoot-a/long_interview.mp4", "shoot-a", 900.0)
+
+        resp = client.get("/api/skipped")
+
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "skipped": [
+                {
+                    "path": "/videos/shoot-a/long_interview.mp4",
+                    "name": "long_interview.mp4",
+                    "folder": "shoot-a",
+                    "duration": 900.0,
+                }
+            ]
+        }
+
+
+# ---------------------------------------------------------------------------
+# /api/index_one: force-add a single over-length clip from the skipped list
+# ---------------------------------------------------------------------------
+
+
+class TestApiIndexOne:
+    def test_empty_path_returns_400(self, app_module, footage_root, client):
+        resp = client.post("/api/index_one", json={"path": ""})
+
+        assert resp.status_code == 400
+
+    def test_path_outside_footage_root_returns_403(
+        self, app_module, footage_root, tmp_path, client
+    ):
+        outside = tmp_path / "not_tracked"
+        outside.mkdir()
+        a_file = outside / "clip.mp4"
+        a_file.write_bytes(b"fake video bytes")
+
+        resp = client.post("/api/index_one", json={"path": str(a_file)})
+
+        assert resp.status_code == 403
+
+    def test_bogus_nonexistent_path_returns_404(self, app_module, footage_root, client):
+        missing = footage_root / "does_not_exist.mp4"
+
+        resp = client.post("/api/index_one", json={"path": str(missing)})
+
+        assert resp.status_code == 404
+
+    def test_valid_path_inside_tracked_root_force_indexes(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        """A real file inside a tracked footage root is force-indexed and a
+        re-index is kicked off. _run_reindex is stubbed to a no-op (an
+        allowed test technique used elsewhere in this file, e.g.
+        test_reindex_endpoint_refuses_a_second_concurrent_run) so the test
+        never runs the real heavy indexer thread."""
+        monkeypatch.setattr(app_module, "_run_reindex", lambda: None)
+        clip = footage_root / "long_clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+
+        resp = client.post("/api/index_one", json={"path": str(clip)})
+
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True}
+
+        # Don't leak the running flag into other tests sharing the reloaded
+        # module (same precaution as test_reindex_endpoint_refuses_a_second_concurrent_run).
+        app_module.state.reindex_status["running"] = False
+
+    def test_returns_ok_false_when_a_reindex_is_already_running(
+        self, app_module, footage_root, client, monkeypatch
+    ):
+        monkeypatch.setattr(app_module, "_run_reindex", lambda: None)
+        clip = footage_root / "another_clip.mp4"
+        clip.write_bytes(b"fake video bytes")
+        app_module.state.reindex_status["running"] = True
+
+        try:
+            resp = client.post("/api/index_one", json={"path": str(clip)})
+        finally:
+            app_module.state.reindex_status["running"] = False
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is False
+        assert "message" in data
+
+
+# ---------------------------------------------------------------------------
+# Rename recovery: following renamed roots, holding back probable renames
+# ---------------------------------------------------------------------------
+
+
+def _fake_probe_ok(monkeypatch, app_module, fingerprint=None):
+    """Make every content probe report the fingerprint the tests seed rows
+    with, standing in for ffprobe/ffmpeg on files that are empty stubs."""
+    meta = {"duration": 12.0, "width": 1920, "height": 1080,
+            "captured_at": "2026-07-01T10:00:00", "captured_approx": 0,
+            "phash": "aaaa111122223333"}
+    meta.update(fingerprint or {})
+    monkeypatch.setattr(
+        app_module.indexer_extra, "probe_metadata", lambda path: dict(meta)
+    )
+
+
+def _seed_indexed(sidecar, path, folder):
+    sidecar.upsert_file(
+        str(path), folder=folder, duration=12.0,
+        captured_at="2026-07-01T10:00:00", width=1920, height=1080,
+        phash="aaaa111122223333",
+    )
+
+
+class TestRelocateMissingRoots:
+    def _second_root(self, app_module, tmp_path, isolated_data_dir):
+        """Add a second tracked root with two indexed clips on disk."""
+        shoot = tmp_path / "shootA"
+        (shoot / "day1").mkdir(parents=True)
+        (shoot / "day1" / "C1.MP4").write_bytes(b"")
+        (shoot / "C2.MP4").write_bytes(b"")
+        assert app_module._add_footage_root(shoot)[0] == "added"
+        _seed_indexed(isolated_data_dir, shoot / "day1" / "C1.MP4", "day1")
+        _seed_indexed(isolated_data_dir, shoot / "C2.MP4", ".")
+        return shoot
+
+    def test_renamed_root_is_followed_whole(
+        self, app_module, isolated_data_dir, tmp_path, monkeypatch
+    ):
+        shoot = self._second_root(app_module, tmp_path, isolated_data_dir)
+        store = FakeStore([])
+        monkeypatch.setattr(app_module.state, "store", store)
+        _fake_probe_ok(monkeypatch, app_module)
+        new = tmp_path / "shootB"
+        os.rename(shoot, new)
+
+        followed = app_module._relocate_missing_roots()
+
+        assert followed == [(str(shoot), str(new))]
+        assert new in app_module.FOOTAGE_ROOTS
+        assert shoot not in app_module.FOOTAGE_ROOTS
+        # Every stored record moved; folder labels stayed relative.
+        assert isolated_data_dir.has_file(str(new / "day1" / "C1.MP4"))
+        assert not isolated_data_dir.has_file(str(shoot / "day1" / "C1.MP4"))
+        assert isolated_data_dir.get_file(str(new / "day1" / "C1.MP4"))["folder"] == "day1"
+        assert sorted(store.renamed_files) == [
+            (str(shoot / "C2.MP4"), str(new / "C2.MP4")),
+            (str(shoot / "day1" / "C1.MP4"), str(new / "day1" / "C1.MP4")),
+        ]
+        # The follow is persisted and reported for the one-time page notice.
+        assert app_module.RENAMED_ROOTS[-1] == {"from": str(shoot), "to": str(new)}
+        saved = json.loads(app_module.ROOTS_FILE.read_text())
+        assert str(new) in saved and str(shoot) not in saved
+
+    def test_status_reports_followed_renames(
+        self, app_module, isolated_data_dir, tmp_path, monkeypatch, client
+    ):
+        shoot = self._second_root(app_module, tmp_path, isolated_data_dir)
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+        _fake_probe_ok(monkeypatch, app_module)
+        new = tmp_path / "shootB"
+        os.rename(shoot, new)
+        app_module._relocate_missing_roots()
+
+        resp = client.get("/api/status")
+
+        assert resp.status_code == 200
+        assert {"from": str(shoot), "to": str(new)} in resp.json()["renamed_roots"]
+
+    def test_unplugged_drive_is_left_alone(
+        self, app_module, isolated_data_dir, tmp_path, monkeypatch
+    ):
+        """A root whose parent folder is gone too is an unplugged drive, not
+        a rename: nothing moves, nothing is dropped."""
+        gone_parent = tmp_path / "drive" / "shootA"
+        gone_parent.mkdir(parents=True)
+        assert app_module._add_footage_root(gone_parent)[0] == "added"
+        _seed_indexed(isolated_data_dir, gone_parent / "C1.MP4", ".")
+        import shutil as _sh
+        _sh.rmtree(tmp_path / "drive")
+
+        assert app_module._relocate_missing_roots() == []
+        assert gone_parent in app_module.FOOTAGE_ROOTS
+        assert isolated_data_dir.has_file(str(gone_parent / "C1.MP4"))
+
+    def test_volume_roots_never_auto_follow(
+        self, app_module, isolated_data_dir, tmp_path, monkeypatch
+    ):
+        """A tracked folder directly under /Volumes IS a drive: unplugged and
+        renamed look identical there, and a mounted backup clone could pass
+        validation -- so it is deliberately left for the user."""
+        volumes = tmp_path / "Volumes"
+        drive = volumes / "ShootDrive"
+        drive.mkdir(parents=True)
+        (drive / "C1.MP4").write_bytes(b"")
+        assert app_module._add_footage_root(drive)[0] == "added"
+        _seed_indexed(isolated_data_dir, drive / "C1.MP4", ".")
+        monkeypatch.setattr(app_module, "_VOLUMES_DIR", volumes)
+        _fake_probe_ok(monkeypatch, app_module)
+        os.rename(drive, volumes / "RenamedDrive")
+
+        assert app_module._relocate_missing_roots() == []
+        assert drive in app_module.FOOTAGE_ROOTS
+
+    def test_two_matching_siblings_are_ambiguous(
+        self, app_module, isolated_data_dir, tmp_path, monkeypatch
+    ):
+        shoot = self._second_root(app_module, tmp_path, isolated_data_dir)
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+        _fake_probe_ok(monkeypatch, app_module)
+        new = tmp_path / "shootB"
+        os.rename(shoot, new)
+        # A second sibling with the same relative layout (a hand copy).
+        twin = tmp_path / "shootC"
+        (twin / "day1").mkdir(parents=True)
+        (twin / "day1" / "C1.MP4").write_bytes(b"")
+        (twin / "C2.MP4").write_bytes(b"")
+
+        assert app_module._relocate_missing_roots() == []
+        assert shoot in app_module.FOOTAGE_ROOTS
+
+    def test_follow_dedupes_when_user_already_added_new_path(
+        self, app_module, isolated_data_dir, tmp_path, monkeypatch
+    ):
+        shoot = self._second_root(app_module, tmp_path, isolated_data_dir)
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+        _fake_probe_ok(monkeypatch, app_module)
+        new = tmp_path / "shootB"
+        os.rename(shoot, new)
+        assert app_module._add_footage_root(new)[0] == "added"
+
+        app_module._relocate_missing_roots()
+
+        assert app_module.FOOTAGE_ROOTS.count(new) == 1
+        assert shoot not in app_module.FOOTAGE_ROOTS
+
+
+class TestPruneHoldsProbableRenames:
+    def test_startup_prune_spares_renamed_looking_clips(
+        self, app_module, isolated_data_dir, footage_root, monkeypatch
+    ):
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+        old = footage_root / "day 4" / "C1.MP4"
+        _seed_indexed(isolated_data_dir, old, "day 4")
+        moved = footage_root / "day4 final" / "C1.MP4"
+        moved.parent.mkdir(parents=True)
+        moved.write_bytes(b"")
+
+        assert app_module._prune_missing_files(hold_probable_renames=True) == 0
+        assert isolated_data_dir.has_file(str(old))
+
+    def test_reindex_prune_still_clears_them(
+        self, app_module, isolated_data_dir, footage_root, monkeypatch
+    ):
+        """The re-index runs the reconnect first, so its prune pass (the
+        default, no hold) may clear what the reconnect chose not to touch."""
+        store = FakeStore([])
+        monkeypatch.setattr(app_module.state, "store", store)
+        old = footage_root / "day 4" / "C1.MP4"
+        _seed_indexed(isolated_data_dir, old, "day 4")
+        moved = footage_root / "day4 final" / "C1.MP4"
+        moved.parent.mkdir(parents=True)
+        moved.write_bytes(b"")
+
+        assert app_module._prune_missing_files() == 1
+        assert not isolated_data_dir.has_file(str(old))
+        assert store.removed_files == [str(old)]
+
+    def test_truly_deleted_clips_still_prune_at_startup(
+        self, app_module, isolated_data_dir, footage_root, monkeypatch
+    ):
+        monkeypatch.setattr(app_module.state, "store", FakeStore([]))
+        gone = footage_root / "day 4" / "C1.MP4"
+        _seed_indexed(isolated_data_dir, gone, "day 4")
+
+        assert app_module._prune_missing_files(hold_probable_renames=True) == 1
+        assert not isolated_data_dir.has_file(str(gone))

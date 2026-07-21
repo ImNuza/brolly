@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from shutil import which
 from urllib.parse import quote, urlparse
@@ -36,7 +37,7 @@ from sentrysearch.highlights import SCORING_METHODS, rank_highlights
 from sentrysearch.local_embedder import LocalEmbedder
 from sentrysearch.store import SentryStore
 
-from webui import capcut, heal, indexer_extra, sidecar
+from webui import capcut, heal, indexer_extra, relink, sidecar
 from webui.faces import CLUSTER_THRESHOLDS, FACE_CLUSTER_THRESHOLD, cluster_faces
 
 
@@ -100,6 +101,60 @@ FOOTAGE_ROOTS = _load_footage_roots()
 # Back-compat alias: a few call sites (and tests) still name a single root; it
 # always mirrors the first tracked folder and is kept in sync on every change.
 FOOTAGE_ROOT = FOOTAGE_ROOTS[0]
+
+# --- Indexing length limit ("skip long videos") --------------------------
+# The user can tell Brolly not to index anything longer than N minutes (long
+# interviews, full recordings, ...) so the library stays full of short, usable
+# B-roll. Persisted as JSON next to the sidecar DB, the same place the folder
+# list lives, so the choice survives a restart. Defaults to ON at 3 minutes.
+# A clip the user later chooses to "add anyway" is force-indexed regardless of
+# this limit (tracked in the sidecar's force_index table).
+INDEX_SETTINGS_FILE = ROOTS_FILE.parent / "index_settings.json"
+_DEFAULT_INDEX_SETTINGS = {"skip_long": True, "max_minutes": 3.0}
+
+
+def _load_index_settings() -> dict:
+    """Read the skip-long-videos settings, tolerant of a missing/corrupt file.
+
+    Any parse failure or out-of-range value falls back to the default (ON,
+    3 minutes) rather than wedging startup, matching _load_footage_roots.
+    """
+    settings = dict(_DEFAULT_INDEX_SETTINGS)
+    try:
+        raw = json.loads(INDEX_SETTINGS_FILE.read_text())
+        if isinstance(raw, dict):
+            if isinstance(raw.get("skip_long"), bool):
+                settings["skip_long"] = raw["skip_long"]
+            mm = raw.get("max_minutes")
+            if isinstance(mm, (int, float)) and not isinstance(mm, bool) and mm > 0:
+                settings["max_minutes"] = float(mm)
+    except (OSError, ValueError, TypeError):
+        pass
+    return settings
+
+
+def _save_index_settings(settings: dict) -> bool:
+    try:
+        INDEX_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        INDEX_SETTINGS_FILE.write_text(json.dumps(settings, indent=2))
+        return True
+    except OSError:
+        return False
+
+
+INDEX_SETTINGS = _load_index_settings()
+
+
+def _max_index_seconds() -> float:
+    """The active length limit in seconds, or 0.0 when the feature is off.
+
+    0.0 is the "no limit" sentinel every indexer stage (and the sentrysearch
+    CLI's --max-duration) already understands, so callers can pass it straight
+    through without a separate on/off flag.
+    """
+    if not INDEX_SETTINGS.get("skip_long"):
+        return 0.0
+    return float(INDEX_SETTINGS.get("max_minutes", 0) or 0) * 60.0
 CACHE_DIR = Path(
     os.environ.get("BROLL_CACHE", str(Path.home() / ".sentrysearch" / "webui_cache"))
 )
@@ -293,6 +348,28 @@ def _under_any_footage_root(p: Path) -> bool:
     return any(_is_within(p, r) for r in FOOTAGE_ROOTS)
 
 
+def _clip_availability(file: str) -> tuple[bool, str | None]:
+    """Whether *file* can be played/exported right now, and if not, why.
+
+    Returns ``(available, reason)``. ``reason`` is None when available,
+    ``"offline"`` when the file is gone because its footage drive is
+    unplugged (it comes back when the drive is reconnected), or ``"moved"``
+    when the drive IS connected but nothing is at that path anymore -- the
+    file was moved, renamed, or deleted after indexing, so it is a stale index
+    entry that will never resolve here. The UI shows the two differently, and
+    only "moved" clips get pruned on the next index.
+    """
+    if os.path.exists(file):
+        return True, None
+    p = Path(file)
+    for r in FOOTAGE_ROOTS:
+        if _is_within(p, r):
+            # Root mounted but file gone -> moved; root unplugged -> offline.
+            return (False, "moved") if r.is_dir() else (False, "offline")
+    # Under no tracked folder: nothing will bring it back at this path.
+    return False, "moved"
+
+
 def _connected_roots() -> list[Path]:
     """The tracked folders whose drive is reachable right now.
 
@@ -301,6 +378,264 @@ def _connected_roots() -> list[Path]:
     was indexed before, ready to reappear when the drive is back.
     """
     return [r for r in FOOTAGE_ROOTS if r.is_dir()]
+
+
+def _root_readable(root: Path) -> bool:
+    """Whether *root* is not just present but actually READABLE right now -- we
+    can enumerate it. A drive that mounted slowly, half-mounted, or whose Full
+    Disk Access hasn't been granted to this process can leave the mount point
+    as a directory (is_dir True) whose contents we still can't list; treating
+    that as "connected" is what lets a raw exists() check mistake every clip on
+    it for deleted. Requiring a successful listing is positive proof the files
+    we can't see really aren't there."""
+    try:
+        os.listdir(root)
+        return True
+    except OSError:
+        return False
+
+
+def _file_truly_gone(path: str) -> bool:
+    """Whether *path* is genuinely absent (checked only for files under a root
+    already proven readable by `_root_readable`). Uses lexists, not exists, so
+    a broken symlink -- one whose target lives on an unplugged drive -- counts
+    as still-present and is never pruned as a ghost."""
+    return not os.path.lexists(path)
+
+
+# A sweep that would delete more than this fraction of a single connected
+# root's indexed clips is treated as a mount/permission glitch, not a real
+# batch of moved files, and is refused for that root -- the whole point being
+# that "the entire folder vanished at once" is far likelier a drive that came
+# up unreadable (yet still listable-but-empty) than the user hand-moving
+# hundreds of clips.
+_PRUNE_MAX_FRACTION = 0.5
+
+
+def _prune_missing_files(hold_probable_renames: bool = False) -> int:
+    """Drop indexed clips whose file has vanished while its footage folder is
+    still connected -- it was moved, renamed, or deleted after indexing, so the
+    old path is a stale "ghost" entry that shows a dead, ungreyable card.
+    Returns the number pruned.
+
+    Only clips under a *connected* root are considered, so a clip on an
+    unplugged drive is never touched -- it comes back when the drive is. The
+    video files on disk are never touched either; only the search index and the
+    sidecar rows for paths that no longer exist are removed.
+
+    Safety valves, because this runs unattended on every startup and re-index:
+    a path is pruned only when `_file_truly_gone` can PROVE it is absent (a
+    readable parent that doesn't contain it), and a root that would lose more
+    than `_PRUNE_MAX_FRACTION` of its clips in one sweep is skipped wholesale --
+    a whole folder reading as empty is almost always a drive that mounted
+    unreadable (slow spin-up, Full Disk Access not yet granted), not hundreds
+    of hand-moved files. Every prune is logged to prune.log so a wrong sweep is
+    diagnosable and the removed favorites/collections are recoverable by hand.
+
+    *hold_probable_renames* (startup) keeps any missing clip whose basename
+    still exists among not-yet-indexed files on disk: that pattern is a
+    renamed folder, and the clip's expensive derived data must survive until
+    the next re-index gets the chance to reconnect it. The re-index itself
+    passes False -- it runs the reconnect first, so whatever is still missing
+    afterwards really is gone (or was too ambiguous to trust) and pruning is
+    the correct end state.
+    """
+    connected = _connected_roots()
+    if not connected:
+        return 0
+
+    # Bucket every indexed path under the connected root it belongs to, so the
+    # per-root "too much at once" guard can reason about each root separately.
+    by_root: dict[Path, list[str]] = {r: [] for r in connected}
+    for path in sidecar.list_paths():
+        p = Path(path)
+        for r in connected:
+            if _is_within(p, r):
+                by_root[r].append(path)
+                break
+
+    # Built lazily on the first missing file: the disk walk costs nothing on
+    # the overwhelmingly common startup where nothing has moved.
+    unindexed_basenames: set[str] | None = None
+
+    pruned_paths: list[str] = []
+    for root, paths in by_root.items():
+        if not paths:
+            continue
+        # Positive proof the drive is readable before deleting anything under
+        # it. If we can't list the root, every file "missing" underneath is
+        # untrustworthy -- keep them all and wait for the drive to come up.
+        if not _root_readable(root):
+            print(f"[webui] prune skipped for {root}: folder not readable yet")
+            continue
+        gone = [path for path in paths if _file_truly_gone(path)]
+        if gone and hold_probable_renames:
+            if unindexed_basenames is None:
+                unindexed_basenames = {
+                    p.name.casefold() for p in relink.find_unindexed_files(connected)
+                }
+            held = [
+                path for path in gone
+                if Path(path).name.casefold() in unindexed_basenames
+            ]
+            if held:
+                print(
+                    f"[webui] prune held back {len(held)} clip(s) under {root}: "
+                    f"same-named files exist unindexed -- likely a renamed "
+                    f"folder; re-index will reconnect them"
+                )
+                gone = [path for path in gone if path not in set(held)]
+        if not gone:
+            continue
+        # Refuse a sweep that empties (most of) a root in one go: that reads as
+        # an unreadable mount, not a real batch of moved clips. Keep everything
+        # and let the user sort out the drive.
+        if len(gone) > max(1, int(len(paths) * _PRUNE_MAX_FRACTION)):
+            print(
+                f"[webui] prune skipped for {root}: {len(gone)}/{len(paths)} clips "
+                f"look missing -- likely an unreadable drive, not moved files"
+            )
+            continue
+        for path in gone:
+            if state.store is not None:
+                try:
+                    state.store.remove_file(path)
+                except Exception:  # noqa: BLE001 - a stale id must not wedge the sweep
+                    pass
+            try:
+                sidecar.remove_file(path)
+            except Exception:  # noqa: BLE001
+                pass
+            pruned_paths.append(path)
+
+    if pruned_paths:
+        _log_pruned(pruned_paths)
+    return len(pruned_paths)
+
+
+def _log_pruned(paths: list[str]) -> None:
+    """Append the paths a prune removed to prune.log next to the sidecar DB, so
+    an over-eager sweep leaves a trail: the user can see exactly what was
+    dropped and re-index (or re-favorite) from it. Best-effort; never raises."""
+    try:
+        log = sidecar.data_dir() / "prune.log"
+        stamp = datetime.now().isoformat(timespec="seconds")
+        with log.open("a", encoding="utf-8") as fh:
+            for path in paths:
+                fh.write(f"{stamp}\t{path}\n")
+    except Exception:  # noqa: BLE001 - logging must never block the prune
+        pass
+
+
+# Renamed roots this process auto-followed, oldest first, exposed via
+# /api/status so the page can tell the user their folder path updated itself.
+RENAMED_ROOTS: list[dict] = []
+
+# A tracked folder directly under /Volumes IS a drive: when it goes missing,
+# an unplugged drive and a renamed drive look identical from here (both leave
+# /Volumes readable), and a mounted backup clone could then pass validation
+# and hijack the whole library onto the wrong disk. Folders deeper than one
+# level are safe: their drive is still mounted, so a missing path really was
+# renamed or moved.
+_VOLUMES_DIR = Path("/Volumes")
+
+
+def _relocation_sample(root: Path, k: int = 8) -> list[tuple[str, Path]]:
+    """Up to *k* indexed (path, relative-path) samples spread across *root*,
+    used to test whether a candidate folder holds the same files."""
+    under = sorted(p for p in sidecar.list_paths() if _is_within(Path(p), root))
+    if not under:
+        return []
+    step = max(1, len(under) // k)
+    picked = under[::step][:k]
+    return [(p, Path(p).relative_to(root)) for p in picked]
+
+
+def _relocation_content_ok(samples: list[tuple[str, Path]], candidate: Path) -> bool:
+    """Content-verify a candidate folder against up to two sampled clips: the
+    file at the same relative spot must probe to the same duration and
+    fingerprint the library recorded. Structure alone (same names in the same
+    places) could be a different shoot with the same card layout."""
+    checked = 0
+    for old_path, rel in samples:
+        if checked >= 2:
+            break
+        row = sidecar.get_file(old_path)
+        if not row:
+            continue
+        try:
+            meta = indexer_extra.probe_metadata(candidate / rel)
+        except Exception:  # noqa: BLE001 - unreadable candidate file: not a match
+            return False
+        if not relink._fingerprints_match(row, meta, allow_date_fallback=True):
+            return False
+        checked += 1
+    return checked > 0
+
+
+def _relocate_missing_roots() -> list[tuple[str, str]]:
+    """Follow tracked footage folders that were renamed or moved on the same
+    drive, re-pointing the folder list and every stored record -- so a rename
+    never strands the library. Returns the (old, new) pairs followed.
+
+    A root qualifies only when its own path is gone but the folder holding it
+    is still readable (the drive is mounted; an unplugged drive fails this and
+    is left alone, exactly like before). The new location must be the ONE
+    sibling folder that contains the indexed files at their same relative
+    paths, with sampled clips content-verified -- anything ambiguous is left
+    for the user, and behaves exactly as it does today.
+    """
+    global FOOTAGE_ROOTS, FOOTAGE_ROOT
+    followed: list[tuple[str, str]] = []
+    for root in list(FOOTAGE_ROOTS):
+        try:
+            if root.is_dir():
+                continue
+            parent = root.parent
+            if parent == root or parent == _VOLUMES_DIR:
+                continue
+            if not parent.is_dir() or not _root_readable(parent):
+                continue
+            samples = _relocation_sample(root)
+            if not samples:
+                # Nothing indexed under it: nothing to preserve, and nothing
+                # to validate a candidate against.
+                continue
+            candidates = []
+            for sib in sorted(parent.iterdir()):
+                try:
+                    if not sib.is_dir():
+                        continue
+                except OSError:
+                    continue
+                if all((sib / rel).is_file() for _, rel in samples):
+                    candidates.append(sib)
+            if len(candidates) != 1:
+                continue
+            new_root = candidates[0]
+            if not _relocation_content_ok(samples, new_root):
+                continue
+            pairs = sidecar.rename_under_root(str(root), str(new_root))
+            if state.store is not None:
+                for old, new in pairs:
+                    try:
+                        state.store.rename_file(old, new)
+                    except Exception:  # noqa: BLE001 - vectors best-effort per file
+                        pass
+            # The new location may already be tracked (the user re-added the
+            # renamed folder by hand): swapping then deduping collapses the
+            # two entries instead of listing the folder twice.
+            kept = [new_root if r == root else r for r in FOOTAGE_ROOTS]
+            FOOTAGE_ROOTS = _dedupe_roots(kept)
+            FOOTAGE_ROOT = FOOTAGE_ROOTS[0]
+            _save_footage_roots(FOOTAGE_ROOTS)
+            followed.append((str(root), str(new_root)))
+            print(f"[webui] followed renamed folder: {root} -> {new_root}")
+        except Exception as exc:  # noqa: BLE001 - one root must not wedge the rest
+            print(f"[webui] rename-follow skipped for {root}: {exc}")
+    if followed:
+        RENAMED_ROOTS.extend({"from": a, "to": b} for a, b in followed)
+    return followed
 
 
 def _add_footage_root(candidate: Path) -> tuple[str, bool]:
@@ -467,6 +802,24 @@ async def lifespan(app: FastAPI):
     sidecar.init_db()
     state.embedder = LocalEmbedder(MODEL)
     state.store = SentryStore(backend="local", model=MODEL)
+    # Follow tracked folders that were renamed/moved on a still-mounted drive
+    # BEFORE the prune below can see their clips as missing: the whole library
+    # under a renamed root re-points in seconds, nothing re-processes.
+    try:
+        _relocate_missing_roots()
+    except Exception as exc:  # noqa: BLE001 - never block startup on cleanup
+        print(f"[webui] rename-follow skipped: {exc}")
+    # Clear out "ghost" clips whose file was moved/renamed/deleted while their
+    # drive stayed connected, so a restart tidies stale cards without waiting
+    # for a full re-index. Clips on an unplugged drive are left alone, and so
+    # is anything that looks like a renamed folder (same names still on disk,
+    # unindexed) -- the next re-index reconnects those instead of losing them.
+    try:
+        gone = _prune_missing_files(hold_probable_renames=True)
+        if gone:
+            print(f"[webui] pruned {gone} moved/deleted clip(s) from the index")
+    except Exception as exc:  # noqa: BLE001 - never block startup on cleanup
+        print(f"[webui] prune-missing skipped: {exc}")
     # Warm the model so the first user search is instant, not a cold start.
     try:
         state.embedder.embed_query("warmup")
@@ -675,6 +1028,13 @@ def _build_result(file: str, ranges: list[dict]) -> dict:
     start = best["start"]
     end = best["end"]
     mid = start + max(0.0, end - start) / 2
+    # `available` is False when the clip's file is not reachable right now; when
+    # so, `missing` says why -- "offline" (its drive is unplugged; comes back on
+    # reconnect) vs "moved" (drive connected but the file was moved/deleted).
+    # The UI greys the card either way but labels the two differently, and only
+    # a "moved" clip is a stale entry pruned on the next index. A handful of
+    # os.path.exists calls per result page is cheap.
+    available, missing = _clip_availability(file)
     return {
         "file": file,
         "filename": os.path.basename(file),
@@ -685,10 +1045,8 @@ def _build_result(file: str, ranges: list[dict]) -> dict:
         "thumb": f"/api/thumb?file={quote(file)}&t={mid:.2f}",
         "preview": f"/api/preview?file={quote(file)}",
         "ranges": ranges,
-        # False when the clip's file is not reachable right now (its drive is
-        # unplugged), so the UI can grey the card and block play/export until
-        # the drive is back. os.path.exists over a handful of results is cheap.
-        "available": os.path.exists(file),
+        "available": available,
+        "missing": missing,
     }
 
 
@@ -750,8 +1108,10 @@ def _take_dict(result: dict) -> dict:
         "preview": result["preview"],
         # Each take is a distinct file whose drive may be connected or not,
         # independent of the representative clip, so it carries its own flag for
-        # the UI to gate play/drag the same way it does for a primary result.
+        # the UI to gate play/drag the same way it does for a primary result,
+        # plus the same offline/moved reason.
         "available": result.get("available", True),
+        "missing": result.get("missing"),
     }
 
 
@@ -844,6 +1204,10 @@ def browse(path: str | None = None) -> dict:
     (this picker chooses a folder to index); hidden dot-folders and any child
     that raises on stat are skipped. This is a localhost, single-user tool, so
     walking the machine's own filesystem here is intended, not a leak.
+
+    ``covered`` reports whether the browsed folder is already inside a tracked
+    root, so the picker can offer "check for new clips" up front instead of
+    letting an Add dead-end on the server's "already" answer.
     """
     if not path:
         entries = []
@@ -857,7 +1221,7 @@ def browse(path: str | None = None) -> dict:
                         entries.append({"name": child.name, "path": str(child)})
                 except OSError:
                     continue
-        return {"path": None, "parent": None, "entries": entries, "video_count": 0}
+        return {"path": None, "parent": None, "entries": entries, "video_count": 0, "covered": False}
 
     target = Path(path).expanduser()
     try:
@@ -884,7 +1248,13 @@ def browse(path: str | None = None) -> dict:
         raise HTTPException(status_code=403, detail="No permission to open that folder")
 
     parent = str(target.parent) if target.parent != target else None
-    return {"path": str(target), "parent": parent, "entries": entries, "video_count": video_count}
+    return {
+        "path": str(target),
+        "parent": parent,
+        "entries": entries,
+        "video_count": video_count,
+        "covered": _under_any_footage_root(target),
+    }
 
 
 def _roots_payload() -> list[dict]:
@@ -1017,6 +1387,95 @@ def remove_footage(body: FootageBody) -> dict:
     }
 
 
+# --- Skip-long-videos: settings, skipped list, add-anyway ----------------
+
+
+class IndexSettingsBody(BaseModel):
+    skip_long: bool
+    max_minutes: float
+
+
+@app.get("/api/index_settings")
+def get_index_settings() -> dict:
+    """Current skip-long-videos settings: {skip_long, max_minutes}."""
+    return dict(INDEX_SETTINGS)
+
+
+@app.post("/api/index_settings")
+def set_index_settings(body: IndexSettingsBody) -> dict:
+    """Save the skip-long-videos settings. Takes effect on the next re-index.
+
+    max_minutes is clamped to a sane floor (0.5 min) so a stray 0 or negative
+    value can never mean "skip everything"; there is no hard ceiling since a
+    very large value simply behaves like the feature being off.
+    """
+    global INDEX_SETTINGS
+    minutes = body.max_minutes
+    if not isinstance(minutes, (int, float)) or minutes < 0.5:
+        minutes = 0.5
+    INDEX_SETTINGS = {"skip_long": bool(body.skip_long), "max_minutes": float(minutes)}
+    persisted = _save_index_settings(INDEX_SETTINGS)
+    return {**INDEX_SETTINGS, "persisted": persisted}
+
+
+@app.get("/api/skipped")
+def get_skipped() -> dict:
+    """Videos discovered but not indexed because they exceed the length limit.
+
+    Each entry carries the file's basename (for display), its folder, and its
+    duration in seconds, so the UI can show a human length and offer an
+    "add anyway" button per clip.
+    """
+    skipped = [
+        {
+            "path": row["path"],
+            "name": Path(row["path"]).name,
+            "folder": row.get("folder"),
+            "duration": row.get("duration", 0.0),
+        }
+        for row in sidecar.list_skipped()
+    ]
+    return {"skipped": skipped}
+
+
+class IndexOneBody(BaseModel):
+    path: str
+
+
+@app.post("/api/index_one")
+def index_one(body: IndexOneBody) -> dict:
+    """Force-add one over-length clip the user picked from the skipped list.
+
+    Marks the path as force-indexed (so every stage, and a targeted vectors
+    pass, will process it despite the length limit), drops it from the skipped
+    list, then kicks off a re-index to actually pull it in. Refuses if a
+    re-index is already running.
+    """
+    raw = (body.path or "").strip()
+    if not raw or "\x00" in raw:
+        raise HTTPException(status_code=400, detail="No clip chosen")
+    target = Path(raw).expanduser()
+    try:
+        target = target.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise HTTPException(status_code=404, detail="That clip is not there (is the drive connected?)")
+    if not _under_any_footage_root(target):
+        raise HTTPException(status_code=403, detail="That clip is outside your footage folders")
+
+    resolved = str(target)
+    sidecar.add_force_index(resolved)
+    sidecar.unrecord_skipped(resolved)
+
+    with state.reindex_start_lock:
+        if state.reindex_status["running"]:
+            # The clip is queued (force-indexed); it will be pulled in by the
+            # run already in progress or the next one, so this is not an error.
+            return {"ok": False, "message": "Indexing is already running; this clip will be added on the next run."}
+        state.reindex_status["running"] = True
+    threading.Thread(target=_run_reindex, daemon=True).start()
+    return {"ok": True}
+
+
 def _grouped_search(
     embedding: list[float],
     *,
@@ -1028,6 +1487,7 @@ def _grouped_search(
     before: str | None,
     min_res: int | None,
     group: bool,
+    min_score: float | None = None,
     exclude_file: str | None = None,
 ) -> list[dict]:
     """Run the shared search-and-grouping pipeline for any query embedding
@@ -1038,6 +1498,11 @@ def _grouped_search(
     grouping. Find-similar uses this to keep the query clip's own file out
     of its own results, since embedding a chunk and searching for it would
     otherwise always return that same clip as the trivial top hit.
+
+    *min_score*, when given, drops results whose best-chunk similarity is
+    below it, so the caller can hide low-confidence (weak) matches. Applied
+    after grouping (so it compares each clip's best chunk) and before the
+    trim to n, so the n slots fill with confident matches only.
     """
     folder = (folder or "").strip() or None
     filters_active = bool(
@@ -1068,7 +1533,13 @@ def _grouped_search(
     # Group by file (one result per clip, ranked by that clip's best chunk),
     # then trim to n FILES, not n chunks, so a clip that matched several
     # times still only takes one of the n result slots.
-    results = _group_hits_by_file(passing_hits)[:n]
+    grouped = _group_hits_by_file(passing_hits)
+    if min_score is not None:
+        # Hide low-confidence (weak) matches: keep only clips whose best chunk
+        # scored at or above the threshold. Done before the trim so the n slots
+        # fill with confident matches rather than being spent on weak ones.
+        grouped = [r for r in grouped if r["score"] >= min_score]
+    results = grouped[:n]
     if group:
         results = _cluster_duplicate_takes(results)
     return results
@@ -1084,6 +1555,7 @@ def search(
     after: str | None = None,
     before: str | None = None,
     min_res: int | None = None,
+    min_score: float | None = None,
     group: bool = False,
 ) -> dict:
     q = (q or "").strip()
@@ -1095,7 +1567,8 @@ def search(
         embedding = state.embedder.embed_query(q)
     results = _grouped_search(
         embedding, n=n, folder=folder, min_dur=min_dur, max_dur=max_dur,
-        after=after, before=before, min_res=min_res, group=group,
+        after=after, before=before, min_res=min_res, min_score=min_score,
+        group=group,
     )
     return {"query": q, "results": results}
 
@@ -1129,6 +1602,7 @@ async def search_image(
     after: str | None = Form(None),
     before: str | None = Form(None),
     min_res: int | None = Form(None),
+    min_score: float | None = Form(None),
     group: bool = Form(False),
 ) -> dict:
     """Search by a reference image: embed the upload locally into the same
@@ -1158,7 +1632,8 @@ async def search_image(
 
     results = _grouped_search(
         embedding, n=n, folder=folder, min_dur=min_dur, max_dur=max_dur,
-        after=after, before=before, min_res=min_res, group=group,
+        after=after, before=before, min_res=min_res, min_score=min_score,
+        group=group,
     )
     return {"query": file.filename or "image", "results": results}
 
@@ -1174,6 +1649,7 @@ def similar(
     after: str | None = None,
     before: str | None = None,
     min_res: int | None = None,
+    min_score: float | None = None,
     group: bool = False,
 ) -> dict:
     """Find clips visually similar to an existing result's matched chunk.
@@ -1189,8 +1665,8 @@ def similar(
 
     results = _grouped_search(
         embedding, n=n, folder=folder, min_dur=min_dur, max_dur=max_dur,
-        after=after, before=before, min_res=min_res, group=group,
-        exclude_file=str(p),
+        after=after, before=before, min_res=min_res, min_score=min_score,
+        group=group, exclude_file=str(p),
     )
     return {"query": f"similar to {os.path.basename(file)}", "results": results}
 
@@ -2866,16 +3342,23 @@ def status() -> dict:
         "faces": sidecar.face_counts(),
         "reindex": state.reindex_status,
         "idle_unload": _idle_block(),
+        # Folder renames this server followed automatically, so the page can
+        # mention it once -- the user's one chance to notice a wrong guess.
+        "renamed_roots": RENAMED_ROOTS,
     }
 
 
-def _run_metadata_stage() -> None:
+def _run_metadata_stage(max_seconds: float = 0.0, force_paths: set[str] | None = None) -> None:
     """Run the incremental metadata/phash pass and report it in reindex_status.
 
     A separate stage from the vector index above: it shells out to ffprobe
     and ffmpeg only and never loads the Qwen model, so it is safe to run
     right after the vector index without stacking a second model on the
     resident one.
+
+    *max_seconds*/*force_paths* carry the skip-long-videos limit: this stage
+    is the authoritative walk that records over-limit clips into the skipped
+    list (and clears them when they drop back under the limit).
     """
     state.reindex_status.update(stage="metadata", done=0, total=0, message="metadata")
 
@@ -2883,10 +3366,13 @@ def _run_metadata_stage() -> None:
         state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
 
     for root in _connected_roots():
-        indexer_extra.run(root, progress_cb=_on_progress)
+        indexer_extra.run(
+            root, progress_cb=_on_progress,
+            max_seconds=max_seconds, force_paths=force_paths,
+        )
 
 
-def _run_ocr_stage() -> None:
+def _run_ocr_stage(max_seconds: float = 0.0, force_paths: set[str] | None = None) -> None:
     """Run the incremental OCR pass and report it in reindex_status.
 
     Runs after the metadata stage: on-screen text search wants a clip's
@@ -2900,10 +3386,13 @@ def _run_ocr_stage() -> None:
         state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
 
     for root in _connected_roots():
-        indexer_extra.run_ocr(root, progress_cb=_on_progress)
+        indexer_extra.run_ocr(
+            root, progress_cb=_on_progress,
+            max_seconds=max_seconds, force_paths=force_paths,
+        )
 
 
-def _run_speech_stage() -> None:
+def _run_speech_stage(max_seconds: float = 0.0, force_paths: set[str] | None = None) -> None:
     """Run the incremental transcript pass and report it in reindex_status.
 
     Runs after the OCR stage: spoken-word search wants a clip's
@@ -2918,10 +3407,13 @@ def _run_speech_stage() -> None:
         state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
 
     for root in _connected_roots():
-        indexer_extra.run_speech(root, progress_cb=_on_progress)
+        indexer_extra.run_speech(
+            root, progress_cb=_on_progress,
+            max_seconds=max_seconds, force_paths=force_paths,
+        )
 
 
-def _run_faces_stage() -> None:
+def _run_faces_stage(max_seconds: float = 0.0, force_paths: set[str] | None = None) -> None:
     """Run the incremental faces pass and report it in reindex_status.
 
     Runs after the speech stage (final stage in the reindex sequence):
@@ -2936,7 +3428,10 @@ def _run_faces_stage() -> None:
         state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
 
     for root in _connected_roots():
-        indexer_extra.run_faces(root, progress_cb=_on_progress)
+        indexer_extra.run_faces(
+            root, progress_cb=_on_progress,
+            max_seconds=max_seconds, force_paths=force_paths,
+        )
 
 
 def _run_heal_stage() -> None:
@@ -3001,12 +3496,100 @@ def _run_reindex() -> None:
             except Exception:  # noqa: BLE001 - freeing the model must not block indexing
                 pass
         try:
-            # Re-link moved clips before the vector pass, so a moved clip is
-            # re-keyed in place instead of being re-embedded as if it were new
-            # (see _run_heal_stage). Runs inside this try but is self-isolated,
-            # so a heal failure never reaches the outer except and aborts the
+            # Ensure the sidecar schema exists before this function reads the
+            # skipped/force-index tables (the per-stage passes call init_db too,
+            # but the length-limit bookkeeping below runs before any of them).
+            sidecar.init_db()
+            # The "skip long videos" limit (0 = off) and the user's "add
+            # anyway" set, read once for the whole run. Every stage below honors
+            # them: the vectors pass via --max-duration, the extra passes via
+            # their own gate, and a force-added clip is indexed regardless.
+            max_seconds = _max_index_seconds()
+            force_paths = set(sidecar.list_force_index())
+
+            # Reconnect before cleaning: a renamed root is followed whole, then
+            # renamed/moved clips are matched back to their records, and only
+            # what still can't be found gets pruned. Order matters -- pruning
+            # first would destroy the derived data a reconnect preserves, and
+            # the scene pass after would re-embed everything from scratch.
+            state.reindex_status.update(
+                stage="vectors", done=0, total=0, message="finding renamed folders"
+            )
+            try:
+                _relocate_missing_roots()
+            except Exception:  # noqa: BLE001 - reconnects are best-effort
+                pass
+            state.reindex_status.update(
+                stage="vectors", done=0, total=0, message="finding moved clips"
+            )
+            try:
+                def _relink_progress(done: int, total: int) -> None:
+                    state.reindex_status.update(
+                        stage="vectors", done=done, total=total,
+                        message="finding moved clips",
+                    )
+
+                # Readable roots only: a half-mounted drive's clips all look
+                # missing, and relinking them onto same-content copies under
+                # another root would strand the real files when it recovers.
+                readable = [r for r in _connected_roots() if _root_readable(r)]
+                moved = relink.relink_moved_files(
+                    state.store, readable,
+                    file_gone=_file_truly_gone, progress_cb=_relink_progress,
+                )
+                if moved:
+                    print(f"[webui] reconnected {moved} moved/renamed clip(s)")
+            except Exception:  # noqa: BLE001 - reconnects are best-effort
+                pass
+
+            # Content-exact fallback, after the rename-shaped relink above and
+            # before the prune below: heal re-keys any clip relink left
+            # unclaimed onto its new path by content fingerprint, so the vector
+            # pass sees it as already-indexed instead of re-probing and
+            # re-embedding multi-GB footage as new. Ordering is the whole point
+            # -- a clip rescued by either relink or heal must survive the prune
+            # that follows. Self-isolated (see _run_heal_stage), so a heal
+            # failure never reaches the outer except and aborts the
             # vector/metadata/OCR/speech/faces passes that follow.
             _run_heal_stage()
+
+            # Prune ghosts: clips whose file was moved/renamed/deleted while
+            # their drive stayed connected and that neither the relink nor the
+            # heal pass above could (safely) match. They can never resolve at
+            # the old path, so drop them before re-indexing pulls the file in at
+            # its new location. Offline-drive clips are untouched.
+            state.reindex_status.update(
+                stage="vectors", done=0, total=0, message="clearing moved clips"
+            )
+            try:
+                _prune_missing_files()
+            except Exception:  # noqa: BLE001 - cleanup must not wedge the run
+                pass
+
+            # Retroactive cleanup: if the limit is on, drop clips already in the
+            # library that now exceed it (limit just turned on, or lowered), so
+            # the limit is honored everywhere and not just for new clips. A clip
+            # the user force-added is exempt. The video files on disk are never
+            # touched, only the search index and the sidecar rows.
+            if max_seconds:
+                state.reindex_status.update(
+                    stage="vectors", done=0, total=0, message="tidying long clips"
+                )
+                for row in sidecar.files_over_duration(max_seconds):
+                    path = row["path"]
+                    if path in force_paths:
+                        continue
+                    if state.store is not None:
+                        try:
+                            state.store.remove_file(path)
+                        except Exception:  # noqa: BLE001 - a stale id must not wedge the run
+                            pass
+                    try:
+                        sidecar.remove_file(path)
+                        sidecar.record_skipped(path, row["folder"], row["duration"])
+                    except Exception:  # noqa: BLE001
+                        pass
+
             # Index every tracked folder in turn. Disconnected folders (drive
             # unplugged) are skipped rather than indexed: the CLI's directory
             # argument requires the folder to exist, so pointing it at a missing
@@ -3027,6 +3610,10 @@ def _run_reindex() -> None:
                     "sentrysearch", "index", str(root),
                     "--model", MODEL, "--retry-failed",
                 ]
+                # --max-duration skips long clips (interviews, full recordings)
+                # in the expensive scene-embedding pass. 0/off omits the flag.
+                if max_seconds:
+                    cmd += ["--max-duration", str(max_seconds)]
                 proc = subprocess.Popen(
                     cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
                 )
@@ -3042,6 +3629,26 @@ def _run_reindex() -> None:
                 proc.wait()
                 if proc.returncode == 0:
                     ok_count += 1
+
+            # Force-add pass: clips the user chose to index despite the length
+            # limit are embedded one by one WITHOUT --max-duration, so the bulk
+            # pass above skipped them but this pulls them in. Only files that
+            # exist under a connected folder are attempted; the call is
+            # incremental, so an already-indexed forced clip is a cheap no-op.
+            if n > 0 and force_paths:
+                state.reindex_status.update(
+                    stage="vectors", done=0, total=0, message="adding chosen clips"
+                )
+                for fp in sorted(force_paths):
+                    fpath = Path(fp)
+                    if not fpath.is_file() or not _under_any_footage_root(fpath):
+                        continue
+                    proc = subprocess.Popen(
+                        ["sentrysearch", "index", fp, "--model", MODEL, "--retry-failed"],
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                    )
+                    proc.wait()
+
             if n == 0:
                 # Nothing to do: every tracked folder is on an unplugged drive.
                 # Surface it as a stop so the user knows to reconnect a drive,

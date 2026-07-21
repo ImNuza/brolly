@@ -173,6 +173,29 @@ CREATE TABLE IF NOT EXISTS person_photos (
 )
 """
 
+# Videos discovered during indexing but skipped because they exceed the
+# user's configured length limit. Kept separate from files (which is only
+# ever populated for clips that were actually indexed) so the UI can tell
+# the user what was left out and offer to index it anyway.
+_SCHEMA_SKIPPED_FILES = """
+CREATE TABLE IF NOT EXISTS skipped_files (
+    path TEXT PRIMARY KEY,
+    folder TEXT,
+    duration REAL,
+    updated_at TEXT
+)
+"""
+
+# Paths the user explicitly opted to index despite exceeding the length
+# limit ("index anyway"). Checked by the indexer alongside the length limit
+# so a force-indexed file is no longer skipped on future runs.
+_SCHEMA_FORCE_INDEX = """
+CREATE TABLE IF NOT EXISTS force_index (
+    path TEXT PRIMARY KEY,
+    added_at TEXT
+)
+"""
+
 
 _PER_PASS_TRACKING_COLUMNS = ("ocr_done", "speech_done", "faces_done")
 
@@ -263,6 +286,8 @@ def init_db() -> None:
         con.execute(_SCHEMA_PERSONS)
         _migrate_persons_folder_column(con)
         con.execute(_SCHEMA_PERSON_PHOTOS)
+        con.execute(_SCHEMA_SKIPPED_FILES)
+        con.execute(_SCHEMA_FORCE_INDEX)
         con.commit()
     finally:
         con.close()
@@ -1048,6 +1073,403 @@ def remove_folder(root: str) -> list[str]:
     return removed
 
 
+def remove_file(path: str) -> None:
+    """Delete *path*'s indexed clip from all footage-derived tables.
+
+    Mirrors remove_folder but for a single exact path rather than everything
+    under a root, so removing one clip leaves every other clip (in the same
+    or a different folder), the person library, and collection names intact.
+    Deliberately leaves skipped_files and force_index untouched: those track
+    a path's length-limit status independent of whether it is (or ever was)
+    indexed.
+    """
+    con = connect()
+    try:
+        con.execute("DELETE FROM files WHERE path = ?", (path,))
+        for table, column in (
+            ("segments", "file"),
+            ("faces", "file"),
+            ("favorites", "file"),
+            ("collection_members", "file"),
+        ):
+            try:
+                con.execute(f"DELETE FROM {table} WHERE {column} = ?", (path,))
+            except sqlite3.OperationalError:
+                # A table an older DB has not migrated to yet; nothing to clear.
+                pass
+        con.commit()
+    finally:
+        con.close()
+
+
+def list_paths() -> list[str]:
+    """Every indexed clip's path (the files table's path column), so a caller
+    can check which ones still exist on disk and prune the ones that don't."""
+    con = connect()
+    try:
+        rows = con.execute("SELECT path FROM files").fetchall()
+    finally:
+        con.close()
+    return [row["path"] for row in rows]
+
+
+def _apply_rename(
+    con: sqlite3.Connection, path: str, new_path: str, new_folder: str | None
+) -> bool:
+    """Move one clip's rows from *path* to *new_path* on an open connection.
+
+    When *new_path* has no files row (the normal rename), every table's rows
+    simply re-point and nothing is re-derived. When it already has one (the
+    target got indexed on its own before the rename was noticed), the
+    existing rows win: the old files/segments/faces rows are dropped rather
+    than re-pointed -- transferring them would double the target's OCR text
+    and face detections -- while favorites and collection memberships merge
+    in without duplicating a (collection, clip) pair. Returns whether a
+    files row moved.
+    """
+    target_indexed = con.execute(
+        "SELECT 1 FROM files WHERE path = ?", (new_path,)
+    ).fetchone() is not None
+    changed = False
+    if target_indexed:
+        con.execute("DELETE FROM files WHERE path = ?", (path,))
+        for table in ("segments", "faces"):
+            try:
+                con.execute(f"DELETE FROM {table} WHERE file = ?", (path,))
+            except sqlite3.OperationalError:
+                pass
+    else:
+        if new_folder is not None:
+            cur = con.execute(
+                "UPDATE files SET path = ?, folder = ? WHERE path = ?",
+                (new_path, new_folder, path),
+            )
+        else:
+            cur = con.execute(
+                "UPDATE files SET path = ? WHERE path = ?", (new_path, path)
+            )
+        changed = cur.rowcount > 0
+        for table in ("segments", "faces"):
+            try:
+                con.execute(
+                    f"UPDATE {table} SET file = ? WHERE file = ?", (new_path, path)
+                )
+            except sqlite3.OperationalError:
+                pass
+    # Favorites: PK on file, so OR IGNORE keeps an existing target favorite;
+    # the stale old row (left behind only on that collision) then goes.
+    try:
+        con.execute(
+            "UPDATE OR IGNORE favorites SET file = ? WHERE file = ?",
+            (new_path, path),
+        )
+        con.execute("DELETE FROM favorites WHERE file = ?", (path,))
+    except sqlite3.OperationalError:
+        pass
+    # Collection memberships: no PK, so dedupe by hand -- drop the old rows
+    # whose collection already lists the target, re-point the rest.
+    try:
+        con.execute(
+            "DELETE FROM collection_members WHERE file = ? AND EXISTS ("
+            " SELECT 1 FROM collection_members cm2"
+            " WHERE cm2.collection_id = collection_members.collection_id"
+            " AND cm2.file = ?)",
+            (path, new_path),
+        )
+        con.execute(
+            "UPDATE collection_members SET file = ? WHERE file = ?",
+            (new_path, path),
+        )
+    except sqlite3.OperationalError:
+        pass
+    # Skipped/force-index status is a property of the path; it follows too.
+    try:
+        if new_folder is not None:
+            con.execute(
+                "UPDATE OR IGNORE skipped_files SET path = ?, folder = ? "
+                "WHERE path = ?",
+                (new_path, new_folder, path),
+            )
+        else:
+            con.execute(
+                "UPDATE OR IGNORE skipped_files SET path = ? WHERE path = ?",
+                (new_path, path),
+            )
+        con.execute("DELETE FROM skipped_files WHERE path = ?", (path,))
+    except sqlite3.OperationalError:
+        pass
+    try:
+        con.execute(
+            "UPDATE OR IGNORE force_index SET path = ? WHERE path = ?",
+            (new_path, path),
+        )
+        con.execute("DELETE FROM force_index WHERE path = ?", (path,))
+    except sqlite3.OperationalError:
+        pass
+    return changed
+
+
+def rename_file(old_path: str, new_path: str, new_folder: str | None = None) -> bool:
+    """Re-point one clip from *old_path* to *new_path* across every
+    path-bearing table, preserving everything else about it: metadata,
+    fingerprint, per-pass done flags, favorites, collection memberships,
+    OCR/speech segments, face detections, and skipped/force-index status.
+
+    Used when the file was renamed or moved on disk -- the clip is the same,
+    only its address changed, so nothing has to be re-derived. *new_folder*,
+    when given, replaces the folder label on files/skipped rows (a move can
+    land the clip in a different subfolder); when None the label is left
+    alone. Returns whether a files row moved; skipped/force rows follow the
+    rename even when no files row exists.
+
+    Raises ValueError when *new_path* already has a files row, BEFORE any
+    write: folding a move onto an occupied path would merge two distinct
+    clips' rows with no way to separate them again, and heal's rollback
+    contract depends on the refusal (the same guard the vector store's
+    rename_file makes). Deliberate folder-level merges still exist, via
+    rename_under_root, which calls _apply_rename directly.
+    """
+    con = connect()
+    try:
+        if con.execute(
+            "SELECT 1 FROM files WHERE path = ?", (new_path,)
+        ).fetchone() is not None:
+            raise ValueError(
+                f"cannot rename onto {new_path!r}: it already has a files row"
+            )
+        changed = _apply_rename(con, old_path, new_path, new_folder)
+        con.commit()
+        return changed
+    finally:
+        con.close()
+
+
+def rename_under_root(old_root: str, new_root: str) -> list[tuple[str, str]]:
+    """Rewrite every stored path under *old_root* to live under *new_root*,
+    across all path-bearing tables. Folder labels are untouched: they are
+    relative to the root, and a renamed/relocated root preserves the files'
+    relative layout exactly.
+
+    Returns the (old, new) pairs from the files table so the caller can move
+    the vector store's entries the same way. skipped/force rows under the
+    root are rewritten too even when they have no files row, and a pair
+    whose target is already indexed merges instead of duplicating (the user
+    re-added the renamed folder by hand and re-indexed before this ran).
+    """
+    prefix = old_root.rstrip(os.sep) + os.sep
+    new_prefix = new_root.rstrip(os.sep) + os.sep
+
+    def _new_for(p: str) -> str:
+        return new_prefix + p[len(prefix):] if p != old_root else new_root
+
+    pairs: list[tuple[str, str]] = []
+    con = connect()
+    try:
+        rows = con.execute("SELECT path FROM files").fetchall()
+        olds = sorted({r["path"] for r in rows if _path_under(r["path"], old_root)})
+        for old in olds:
+            new = _new_for(old)
+            _apply_rename(con, old, new, None)
+            pairs.append((old, new))
+        # skipped/force rows with no files row (never-indexed long clips)
+        # still live under the old root; sweep whatever the pair loop above
+        # didn't already move.
+        for table in ("skipped_files", "force_index"):
+            try:
+                left = con.execute(f"SELECT path FROM {table}").fetchall()
+            except sqlite3.OperationalError:
+                continue
+            stragglers = sorted(
+                {r["path"] for r in left if _path_under(r["path"], old_root)}
+            )
+            for old in stragglers:
+                con.execute(
+                    f"UPDATE OR IGNORE {table} SET path = ? WHERE path = ?",
+                    (_new_for(old), old),
+                )
+                con.execute(f"DELETE FROM {table} WHERE path = ?", (old,))
+        con.commit()
+    finally:
+        con.close()
+    return pairs
+
+
+def remap_person_folders(mapping: dict[str, str]) -> int:
+    """Re-label person visibility scopes after a folder rename: a person
+    scoped to an old folder label follows the clips to the new label instead
+    of silently pointing at a scope that no longer exists. Exact-label
+    matches only, applied against a snapshot so a shift-rename ({a: b, b: c})
+    can never cascade one person through two hops. Returns how many persons
+    changed."""
+    if not mapping:
+        return 0
+    con = connect()
+    try:
+        rows = con.execute("SELECT id, folder FROM persons").fetchall()
+        updates = [
+            (mapping[r["folder"]], r["id"]) for r in rows if r["folder"] in mapping
+        ]
+        if updates:
+            con.executemany("UPDATE persons SET folder = ? WHERE id = ?", updates)
+            con.commit()
+        return len(updates)
+    finally:
+        con.close()
+
+
+# --- Skipped files and force-index (length-limit handling) ------------------
+#
+# skipped_files tracks videos the indexer discovered but did not index
+# because they exceed the user's configured length limit, so the UI can show
+# what was left out. force_index tracks paths the user explicitly chose to
+# "index anyway" despite that limit, so a re-run indexes them instead of
+# skipping them again. The two tables are independent of files/segments/etc:
+# neither remove_folder nor remove_file touches them, since a path's
+# length-limit status is a property of the path, not of whatever clip data
+# happens to be indexed for it right now.
+
+
+def record_skipped(path: str, folder: str | None, duration: float) -> None:
+    """Record that *path* was discovered but skipped for exceeding the
+    length limit. Upserts: re-recording an already-skipped path refreshes
+    its folder, duration, and updated_at rather than creating a duplicate
+    row, since skipped_files has path as its PRIMARY KEY.
+    """
+    con = connect()
+    try:
+        con.execute(
+            "INSERT INTO skipped_files (path, folder, duration, updated_at) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(path) DO UPDATE SET "
+            "folder = excluded.folder, duration = excluded.duration, "
+            "updated_at = excluded.updated_at",
+            (path, folder, duration, _now_iso()),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def unrecord_skipped(path: str) -> None:
+    """Remove *path* from skipped_files. A no-op if it was never recorded
+    (e.g. it has since been indexed or force-indexed)."""
+    con = connect()
+    try:
+        con.execute("DELETE FROM skipped_files WHERE path = ?", (path,))
+        con.commit()
+    finally:
+        con.close()
+
+
+def is_skipped(path: str) -> bool:
+    """Return whether *path* is currently recorded as skipped."""
+    con = connect()
+    try:
+        row = con.execute("SELECT 1 FROM skipped_files WHERE path = ?", (path,)).fetchone()
+        return row is not None
+    finally:
+        con.close()
+
+
+def list_skipped() -> list[dict]:
+    """Return every skipped file as {path, folder, duration}, ordered by
+    path. duration is coerced to float (0.0 when NULL) so callers never have
+    to guard against None arithmetic."""
+    con = connect()
+    try:
+        rows = con.execute(
+            "SELECT path, folder, duration FROM skipped_files ORDER BY path"
+        ).fetchall()
+        return [
+            {
+                "path": row["path"],
+                "folder": row["folder"],
+                "duration": float(row["duration"]) if row["duration"] is not None else 0.0,
+            }
+            for row in rows
+        ]
+    finally:
+        con.close()
+
+
+def files_over_duration(max_seconds: float) -> list[dict]:
+    """Return already-indexed files longer than *max_seconds* as
+    {path, folder, duration}, ordered by path.
+
+    Used by the re-index retroactive cleanup: when the length limit is turned
+    on (or lowered), clips already in the library that now exceed it must be
+    dropped from search. Only rows with a recorded duration greater than the
+    limit are returned; a NULL/0 duration (never probed) is never swept, the
+    same "only skip clips we can prove are over the limit" rule the indexer's
+    _length_blocked uses.
+    """
+    con = connect()
+    try:
+        rows = con.execute(
+            "SELECT path, folder, duration FROM files "
+            "WHERE duration IS NOT NULL AND duration > ? ORDER BY path",
+            (max_seconds,),
+        ).fetchall()
+        return [
+            {
+                "path": row["path"],
+                "folder": row["folder"],
+                "duration": float(row["duration"]),
+            }
+            for row in rows
+        ]
+    finally:
+        con.close()
+
+
+def add_force_index(path: str) -> None:
+    """Record that the user chose to index *path* anyway, despite exceeding
+    the length limit. Upserts: re-adding an already-force-indexed path
+    refreshes added_at rather than creating a duplicate row, since
+    force_index has path as its PRIMARY KEY.
+    """
+    con = connect()
+    try:
+        con.execute(
+            "INSERT INTO force_index (path, added_at) VALUES (?, ?) "
+            "ON CONFLICT(path) DO UPDATE SET added_at = excluded.added_at",
+            (path, _now_iso()),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def remove_force_index(path: str) -> None:
+    """Remove *path* from force_index. A no-op if it was never added."""
+    con = connect()
+    try:
+        con.execute("DELETE FROM force_index WHERE path = ?", (path,))
+        con.commit()
+    finally:
+        con.close()
+
+
+def is_force_index(path: str) -> bool:
+    """Return whether *path* is currently marked to be indexed anyway."""
+    con = connect()
+    try:
+        row = con.execute("SELECT 1 FROM force_index WHERE path = ?", (path,)).fetchone()
+        return row is not None
+    finally:
+        con.close()
+
+
+def list_force_index() -> list[str]:
+    """Return every force-indexed path, ordered by path."""
+    con = connect()
+    try:
+        rows = con.execute("SELECT path FROM force_index ORDER BY path").fetchall()
+        return [row["path"] for row in rows]
+    finally:
+        con.close()
+
+
 def reroot_folders(root: str) -> int:
     """Re-label the folder value of every clip under *root* to be relative to
     *root*, returning how many rows changed.
@@ -1081,69 +1503,6 @@ def reroot_folders(root: str) -> int:
     finally:
         con.close()
     return changed
-
-
-def rename_file(old_path: str, new_path: str) -> bool:
-    """Re-key every footage-derived row from *old_path* to *new_path* in one
-    transaction, returning whether a rename happened.
-
-    A clip that only moved on disk is the same footage under a new name, so
-    everything keyed by its path (its files row plus its segments, favorite
-    flag, collection memberships, and face detections) must follow it rather
-    than be recomputed. Every path-keyed table is updated inside a single
-    transaction, so a failure part-way can never leave the clip half-renamed,
-    with some tables pointing at the old path and some at the new.
-
-    Returns False when *old_path* has no files row (nothing to rename). Raises
-    ValueError when *new_path* already has a files row: folding a move onto an
-    occupied path would merge two distinct clips' rows with no way to separate
-    them again (the same guard the vector store's rename_file makes). Every
-    non-path column value is preserved, including the fingerprint (which a move
-    does not change) and the folder label (re-labeling folders is
-    reroot_folders' job, never a side effect of a rename).
-    """
-    con = connect()
-    try:
-        if con.execute("SELECT 1 FROM files WHERE path = ?", (old_path,)).fetchone() is None:
-            return False
-        if con.execute("SELECT 1 FROM files WHERE path = ?", (new_path,)).fetchone() is not None:
-            raise ValueError(f"cannot rename onto {new_path!r}: it already has a files row")
-
-        # files: the primary row. Only the path key moves; duration, phash,
-        # fingerprint, the per-pass done flags, and the folder label all stay.
-        con.execute("UPDATE files SET path = ? WHERE path = ?", (new_path, old_path))
-
-        # segments (OCR + transcript text): re-key FTS5 rows by delete then
-        # re-insert rather than an in-place UPDATE, matching how this module
-        # writes the segments table elsewhere (add_segment inserts; there is no
-        # column-update path). The SQL is identical for the plain-table
-        # fallback, so no branch on which one is in use is needed, and every
-        # segment's start/end/source/text is carried over untouched.
-        seg_rows = con.execute(
-            'SELECT start, "end", source, text FROM segments WHERE file = ?', (old_path,)
-        ).fetchall()
-        con.execute("DELETE FROM segments WHERE file = ?", (old_path,))
-        for seg in seg_rows:
-            con.execute(
-                'INSERT INTO segments (file, start, "end", source, text) '
-                "VALUES (?, ?, ?, ?, ?)",
-                (new_path, seg["start"], seg["end"], seg["source"], seg["text"]),
-            )
-
-        # favorites, collection_members, faces: plain path columns updated in
-        # place. collection_members and faces put no uniqueness on file, so a
-        # clip that sits in several collections or carries many detections has
-        # all of its rows re-keyed at once.
-        con.execute("UPDATE favorites SET file = ? WHERE file = ?", (new_path, old_path))
-        con.execute(
-            "UPDATE collection_members SET file = ? WHERE file = ?", (new_path, old_path)
-        )
-        con.execute("UPDATE faces SET file = ? WHERE file = ?", (new_path, old_path))
-
-        con.commit()
-        return True
-    finally:
-        con.close()
 
 
 def delete_person(person_id: int) -> None:

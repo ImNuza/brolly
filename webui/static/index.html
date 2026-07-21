@@ -452,7 +452,7 @@
   .enroll-acts { display: flex; gap: 10px; justify-content: flex-end; }
 
   /* Settings: footage-folder picker (reuses .enroll-overlay backdrop) */
-  .set-card { width: min(560px, calc(100vw - 40px)); max-height: calc(100vh - 40px); overflow-y: auto; }
+  .set-card { width: min(560px, calc(100vw - 40px)); max-height: calc(100vh - 80px); overflow-y: auto; }
   .set-current { font-family: var(--mono); font-size: 12px; color: var(--muted); word-break: break-all; }
   .set-current b { color: var(--text); font-weight: 500; }
   .set-crumb {
@@ -544,6 +544,35 @@
     font-family: var(--mono); font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase;
     color: var(--faint); margin-top: 4px;
   }
+
+  /* Skip-long-videos toggle row: a checkbox inline with a sentence that
+     embeds the minutes number, so it reads like plain English rather than
+     a form. The minutes input greys out (not just disabled-looking, but a
+     real disabled input) when the toggle is off. */
+  .set-skip-toggle { display: flex; align-items: center; gap: 8px; font-size: 13.5px; color: var(--text); cursor: pointer; line-height: 1.5; }
+  .set-skip-toggle input[type="checkbox"] { accent-color: var(--accent); flex: none; }
+  .skip-minutes-input {
+    width: 4rem; font-family: var(--sans); font-size: 13px; color: var(--text); background: var(--bg-3);
+    border: 1px solid var(--line-2); border-radius: 6px; padding: 4px 6px; text-align: center;
+    outline: none; transition: border-color 0.2s ease, opacity 0.2s ease;
+  }
+  .skip-minutes-input:focus { border-color: var(--accent); }
+  .skip-minutes-input:disabled { opacity: 0.45; cursor: default; }
+
+  /* "Not added yet" list: one row per skipped video, same visual grammar as
+     .set-folder-row so it reads as part of the same panel. */
+  .skip-row {
+    display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-radius: 8px;
+    font-size: 13.5px; color: var(--text); transition: background 0.12s ease;
+  }
+  .skip-row:hover { background: var(--accent-soft); }
+  .skip-row .skip-info { flex: 1; min-width: 0; }
+  .skip-row .skip-name {
+    font-family: var(--mono); font-size: 12.5px; color: var(--text); font-weight: 500;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .skip-row .skip-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .skip-add { flex: none; padding: 6px 12px; font-size: 12px; }
 
   /* Unavailable clips: the file/drive isn't reachable right now, so the card
      is dimmed, its thumb desaturated, and file-dependent actions are blocked
@@ -1209,6 +1238,15 @@
         </select>
       </div>
       <div class="sep"></div>
+      <div class="grp">
+        <span class="lbl">Confidence</span>
+        <select id="fMinScore" title="Hide weak matches that probably don't fit what you searched for">
+          <option value="">Show all</option>
+          <option value="0.4">Medium &amp; up</option>
+          <option value="0.5">High only</option>
+        </select>
+      </div>
+      <div class="sep"></div>
       <label class="grp group-toggle">
         <input id="fGroup" type="checkbox" />
         <span class="lbl">Group takes</span>
@@ -1352,11 +1390,21 @@
         <span id="setPath">Pick a drive or folder</span>
       </div>
       <div class="set-list" id="setList"></div>
-      <p class="set-hint" id="setHint">Open a folder, then add it. Adding keeps the folders you already index, so a sibling folder or a second drive stacks on. Adding a parent folder that contains one you already track replaces it with the parent.</p>
+      <p class="set-hint" id="setHint">Open a folder, then add it. Adding keeps the folders you already index, so a sibling folder or a second drive stacks on. Adding a parent folder that contains one you already track replaces it with the parent. Adding a folder that's already in your library just checks it for new clips instead.</p>
       <div class="enroll-acts">
         <button class="btn" id="setCancel" type="button">Cancel</button>
         <button class="btn primary" id="setUse" type="button" disabled>Add this folder</button>
       </div>
+      <p class="set-section-label">Skip long videos</p>
+      <label class="set-skip-toggle" id="skipLongRow">
+        <input id="skipLongToggle" type="checkbox" />
+        <span>Don't add videos longer than <input id="skipLongMinutes" type="number" min="0.5" step="0.5" value="3" class="skip-minutes-input" /> minutes</span>
+      </label>
+      <p class="set-hint">Long clips like interviews or full recordings are skipped so your library stays fast and full of short, usable B-roll. Your video files are never changed. Turning this on and re-indexing will also remove any long clips already in your library.</p>
+
+      <p class="set-section-label">Not added yet (too long)</p>
+      <div class="set-folders" id="skippedList"></div>
+
       <div class="set-idle">
         <p class="set-section-label">Model memory</p>
         <label class="idle-toggle">
@@ -1531,6 +1579,16 @@
     return m + ":" + String(r).padStart(2, "0");
   }
 
+  // Plain-English duration for the "skipped, too long" list, e.g.
+  // "2 min 30 sec", "5 min", "45 sec" — never bare seconds/minutes math.
+  function fmtDurHuman(s) {
+    s = Math.max(0, Math.round(s || 0));
+    const m = Math.floor(s / 60), r = s % 60;
+    if (m === 0) return r + " sec";
+    if (r === 0) return m + " min";
+    return m + " min " + r + " sec";
+  }
+
   // HH:MM:SS.mmm, the standard timecode format copy-timecode places on the
   // clipboard, so it can be pasted straight into an editor's go-to-time field.
   function fmtTimecode(s) {
@@ -1623,9 +1681,29 @@
     return n === 1 ? "1 moved clip re-linked" : n + " moved clips re-linked";
   }
 
+  // One toast per followed folder rename, per tab: the server remembers the
+  // renames it followed for its whole lifetime (so a reload still learns of
+  // them), and sessionStorage keeps the repeat polls from re-toasting.
+  function noticeRenamedRoots(list) {
+    (list || []).forEach((rr) => {
+      try {
+        const key = "renamedRootSeen:" + rr.from + "->" + rr.to;
+        if (sessionStorage.getItem(key)) return;
+        sessionStorage.setItem(key, "1");
+      } catch (e) { /* storage blocked: worst case the toast repeats */ }
+      const base = (p) => {
+        const t = String(p || "").replace(/\/+$/, "");
+        const i = t.lastIndexOf("/");
+        return i >= 0 ? t.slice(i + 1) : t;
+      };
+      toast("Found your renamed folder: " + base(rr.from) + " → " + base(rr.to));
+    });
+  }
+
   async function refreshStatus() {
     try {
       const r = await fetch("/api/status"); const s = await r.json();
+      noticeRenamedRoots(s.renamed_roots);
       const rx = s.reindex || {};
       const bar = $("reindexBar");
       const isError = !rx.running && typeof rx.message === "string"
@@ -1668,9 +1746,15 @@
           }
         } else {
           // Stage just started, count not known yet (or model still loading).
+          // Multi-word messages are real narration from the server ("finding
+          // moved clips", "tidying long clips"); single code words (a bare
+          // stage name, "starting") fall back to the generic line.
           fill.classList.add("indet");
           $("rbPct").textContent = "";
-          $("rbSub").textContent = "getting ready…";
+          const phrase = (typeof rx.message === "string" && rx.message.indexOf(" ") > 0)
+            ? rx.message + "…"
+            : "getting ready…";
+          $("rbSub").textContent = phrase;
           $("rbEta").textContent = "";
         }
         $("rbHeading").innerHTML = "Step <b>" + info.n + "</b> of " + RX_TOTAL_STAGES + " · " + info.label;
@@ -1773,6 +1857,7 @@
     $("fAfter").value = "";
     $("fBefore").value = "";
     $("fMinRes").value = "";
+    $("fMinScore").value = "";
     if ($("q").value.trim()) run();
   }
 
@@ -1799,6 +1884,8 @@
     if (before) params.before = before;
     const minRes = $("fMinRes").value;
     if (minRes) params.min_res = minRes;
+    const minScore = $("fMinScore").value;
+    if (minScore) params.min_score = minScore;
     return params;
   }
 
@@ -2392,14 +2479,23 @@
       // Treat a missing field as available so pre-`available` result shapes
       // (or endpoints that don't set it) keep working unchanged.
       const unavailable = res.available === false;
+      // Distinguish the two "unavailable" reasons: an offline drive comes back
+      // when it's reconnected; a moved/deleted file never resolves at this path
+      // and is cleared on the next index. Default to "offline" for older result
+      // shapes that don't carry `missing`.
+      const movedAway = unavailable && res.missing === "moved";
+      const badgeText = movedAway ? "file moved" : "drive not connected";
+      const thumbTitle = !unavailable
+        ? "Drag into CapCut or Finder; a small chip finishes the drop"
+        : movedAway
+          ? "File renamed, moved, or deleted. Re-index to reconnect it (favorites kept) — or clear it if it's really gone."
+          : "Drive not connected. Reconnect it to play or export";
       const card = document.createElement("div");
       card.className = "card" + (selectMode ? " selectable" : "") +
         (isSelected ? " selected" : "") + (unavailable ? " unavailable" : "");
       card.style.animationDelay = (i * 45) + "ms";
       card.innerHTML =
-        '<div class="thumb" title="' + (unavailable
-          ? "Drive not connected. Reconnect it to play or export"
-          : "Drag into CapCut or Finder; a small chip finishes the drop") + '">' +
+        '<div class="thumb" title="' + thumbTitle + '">' +
           '<img loading="lazy" alt="' + res.filename + '" src="' + res.thumb + '" />' +
           '<div class="select-check" data-act="select">' +
             '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>' +
@@ -2411,7 +2507,7 @@
           // Score sits top-left; the offline badge takes that spot instead
           // when the clip is unavailable, so the two never overlap.
           (unavailable
-            ? '<div class="offline-badge">drive not connected</div>'
+            ? '<div class="offline-badge">' + badgeText + '</div>'
             : '<div class="score ' + scoreClass + '">' + fmtScore(res.score) + '</div>') +
           (takeCount > 1
             ? '<div class="takes-badge" data-act="toggle-takes">' + takeCount + ' takes</div>'
@@ -2477,7 +2573,9 @@
         // isn't reachable. Block both paths (play and select-toggle) with the
         // same guidance instead of silently doing nothing.
         if (unavailable) {
-          toast("That clip's drive isn't connected. Reconnect it to play or export.");
+          toast(movedAway
+            ? "That clip's file was renamed, moved, or deleted. Re-index to fix this card."
+            : "That clip's drive isn't connected. Reconnect it to play or export.");
           return;
         }
         if (selectMode) { toggleSelected(res, card); return; }
@@ -2632,7 +2730,9 @@
     // the timecode chips, the matched-text snippets, and the take rows), so a
     // single check covers them all instead of each caller re-checking.
     if (res && res.available === false) {
-      toast("That clip's drive isn't connected. Reconnect it to play or export.");
+      toast(res.missing === "moved"
+        ? "That clip's file was renamed, moved, or deleted. Re-index to fix this card."
+        : "That clip's drive isn't connected. Reconnect it to play or export.");
       return;
     }
     // The modal covers the pointer without firing pointerleave on the card,
@@ -3897,7 +3997,7 @@
   });
   $("highlightsBtn").onclick = runHighlights;
   $("clearFilters").onclick = clearFilters;
-  ["fFolder", "fMinDur", "fMaxDur", "fAfter", "fBefore", "fMinRes", "fGroup"].forEach((id) => {
+  ["fFolder", "fMinDur", "fMaxDur", "fAfter", "fBefore", "fMinRes", "fMinScore", "fGroup"].forEach((id) => {
     $(id).addEventListener("change", () => {
       // In People mode a filter change re-runs whatever face search is on
       // screen (person or photo), matching the strictness control; the
@@ -4015,6 +4115,8 @@
     await loadFootageList();
     $("settingsOverlay").classList.add("open");
     await browseTo(null);
+    await loadIndexSettings();
+    await loadSkippedList();
     refreshIdle();
     if (!idlePoll) idlePoll = setInterval(refreshIdle, 1000);
   }
@@ -4071,6 +4173,100 @@
     } catch (e) { /* leave the controls as-is; a poll re-syncs shortly */ }
   }
 
+  // --- Settings: skip long videos + the "too long, not added yet" list ---
+  // Loads the current skip-long setting from GET /api/index_settings and
+  // paints the toggle + minutes input. Falls back to whatever is already on
+  // screen (the HTML defaults) if the fetch fails, same pattern as
+  // loadFootageList's try/catch.
+  async function loadIndexSettings() {
+    try {
+      const r = await fetch("/api/index_settings");
+      const data = await r.json();
+      $("skipLongToggle").checked = !!data.skip_long;
+      if (data.max_minutes) $("skipLongMinutes").value = data.max_minutes;
+    } catch (e) { /* leave the defaults already in the markup */ }
+    syncSkipLongMinutesState();
+  }
+
+  // Grey out the minutes input whenever the toggle is off, so it visually
+  // reads as "not in effect" without a separate disabled-looking style.
+  function syncSkipLongMinutesState() {
+    $("skipLongMinutes").disabled = !$("skipLongToggle").checked;
+  }
+
+  // POST the current toggle + minutes to the server. Minutes is coerced to
+  // at least 0.5 (and the input corrected to match) so an empty or garbage
+  // value never reaches the backend. Fires on 'change' of either control.
+  async function saveIndexSettings() {
+    let minutes = parseFloat($("skipLongMinutes").value);
+    if (!minutes || minutes < 0.5) minutes = 0.5;
+    $("skipLongMinutes").value = minutes;
+    const skipLong = $("skipLongToggle").checked;
+    try {
+      const r = await fetch("/api/index_settings", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ skip_long: skipLong, max_minutes: minutes }),
+      });
+      const res = await r.json().catch(() => ({}));
+      if (!r.ok || !res.ok) throw new Error(res.detail || "Could not save that setting");
+      toast("Saved. Re-index to apply.");
+    } catch (e) { toast(e.message || "Could not save that setting"); }
+  }
+
+  // (Re)load the list of videos skipped for being too long from
+  // GET /api/skipped and paint it into #skippedList.
+  async function loadSkippedList() {
+    let skipped = [];
+    try {
+      const r = await fetch("/api/skipped");
+      const data = await r.json();
+      skipped = Array.isArray(data.skipped) ? data.skipped : [];
+    } catch (e) { /* renders the empty state below */ }
+    renderSkippedList(skipped);
+  }
+
+  // Build one row per skipped video: name, folder + human duration, and an
+  // "Add anyway" button that indexes just that file. Empty state matches the
+  // other Settings hints (.set-hint) rather than the bordered-list empty copy.
+  function renderSkippedList(list) {
+    const host = $("skippedList");
+    host.innerHTML = "";
+    if (!list.length) {
+      host.innerHTML = '<p class="set-hint">Nothing skipped. Any videos longer than your limit will show up here so you can add them one by one whenever you want.</p>';
+      return;
+    }
+    list.forEach((item) => {
+      const row = document.createElement("div");
+      row.className = "skip-row";
+      row.innerHTML =
+        '<span class="skip-info">' +
+          '<span class="skip-name" title="' + escapeHtml(item.name || "") + '">' + escapeHtml(item.name || "") + '</span>' +
+          '<span class="skip-meta">' + escapeHtml(item.folder || "") + ' &middot; ' + fmtDurHuman(item.duration) + '</span>' +
+        '</span>' +
+        '<button class="btn skip-add" type="button">Add anyway</button>';
+      row.querySelector(".skip-add").onclick = () => addSkippedAnyway(item.path);
+      host.appendChild(row);
+    });
+  }
+
+  // "Add anyway": index just this one file. On success it kicks off a
+  // re-index server-side, so start the progress-bar poll and refresh the
+  // list (the file should no longer come back from /api/skipped once it's
+  // been indexed, or at least is being processed).
+  async function addSkippedAnyway(path) {
+    try {
+      const r = await fetch("/api/index_one", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path }),
+      });
+      const res = await r.json().catch(() => ({}));
+      if (!res.ok) { toast(res.message || "Couldn't add that video right now"); return; }
+      toast("Adding it now — re-indexing…");
+      startReindexPoll();
+      await loadSkippedList();
+    } catch (e) { toast(e.message || "Couldn't add that video right now"); }
+  }
+
   // (Re)load the set of tracked folders from GET /api/footage and paint the
   // list at the top of the Settings card. `roots` is the source of truth; the
   // legacy top-level path/exists fields are ignored here.
@@ -4122,7 +4318,8 @@
 
   async function removeFootageFolder(path) {
     if (!confirm("Remove this folder from Brolly?\n\n" + path +
-      "\n\nIts clips leave search. The video files on disk are NOT touched.")) return;
+      "\n\nIts clips leave search. The video files on disk are NOT touched." +
+      "\n\nIf you renamed or moved this folder, press Cancel and use Re-index instead — Brolly finds it again and keeps everything.")) return;
     try {
       const r = await fetch("/api/footage/remove", {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -4164,9 +4361,15 @@
     $("setUp").dataset.parent = data.parent || "";
     $("setPath").textContent = data.path || "Pick a drive or folder";
     $("setUse").disabled = !data.path;            // can only add a real folder
-    $("setUse").textContent = data.path
-      ? "Add this folder" + (data.video_count ? " (" + data.video_count + " videos here)" : "")
-      : "Add this folder";
+    // A folder already inside the library can't be added again, so the same
+    // button becomes a scan for new clips. That state drops the video count:
+    // the count is everything on disk (mostly already indexed), and next to
+    // "new clips" it would read as the number of NEW ones, which it isn't.
+    $("setUse").textContent = !data.path
+      ? "Add this folder"
+      : data.covered
+        ? "Check for new clips"
+        : "Add this folder" + (data.video_count ? " (" + data.video_count + " videos here)" : "");
 
     if (!data.entries.length) {
       list.innerHTML = '<div class="set-empty">' + (data.path ? "No sub-folders here; you can still use this folder." : "No drives found.") + "</div>";
@@ -4189,8 +4392,11 @@
   $("setUp").onclick = () => browseTo($("setUp").dataset.parent || null);
   // Add (never replace) the browsed folder. Adding stacks onto the tracked
   // set, so there is no destructive confirm. A folder already covered by one
-  // you track is a no-op (toast + refresh, no re-index); a genuine add
-  // refreshes the list in place and kicks off a re-index of every folder.
+  // you track adds nothing to the list, but still kicks off the incremental
+  // re-index: whoever presses the button on a covered folder (a new shoot-day
+  // dropped inside an indexed drive) wants its new clips in the library, not
+  // a lecture that the folder is already tracked. A genuine add refreshes the
+  // list in place and kicks off the same re-index of every folder.
   $("setUse").onclick = async () => {
     if (!browseOpen) return;
     try {
@@ -4204,7 +4410,10 @@
       // covered) state is visible without closing the modal.
       renderFootageList(Array.isArray(res.roots) ? res.roots : []);
       if (res.already) {
-        toast("That folder is already covered by one you index.");
+        toast("Already in your library — checking for new clips…");
+        rxTrack = { stage: null, startT: 0, startDone: 0 };
+        await fetch("/api/reindex", { method: "POST" });
+        startReindexPoll();
         return;
       }
       if (res.added) {
@@ -4216,6 +4425,11 @@
       }
     } catch (e) { toast(e.message || "Could not add folder"); }
   };
+
+  // Skip-long-videos toggle + minutes both save on 'change', not every
+  // keystroke, so a save fires once the user is done editing.
+  $("skipLongToggle").addEventListener("change", () => { syncSkipLongMinutesState(); saveIndexSettings(); });
+  $("skipLongMinutes").addEventListener("change", saveIndexSettings);
 
   $("selectModeBtn").onclick = toggleSelectMode;
   $("etFolder").onclick = () => triggerExport();

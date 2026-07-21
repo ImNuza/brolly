@@ -367,6 +367,9 @@ def init():
               help="Chunk duration in seconds.")
 @click.option("--overlap", default=5, show_default=True,
               help="Overlap between chunks in seconds.")
+@click.option("--max-duration", default=0.0, show_default=True,
+              help="Skip videos longer than this many seconds (0 = no limit). "
+                   "Used to skip long clips like interviews.")
 @click.option("--preprocess/--no-preprocess", default=True, show_default=True,
               help="Downscale and reduce frame rate before embedding.")
 @click.option("--target-resolution", default=480, show_default=True,
@@ -391,7 +394,7 @@ def init():
 @click.option("--retry-failed", is_flag=True,
               help="Retry chunks that previously failed and were routed to the DLQ.")
 @click.option("--verbose", is_flag=True, help="Show debug info.")
-def index(directory, chunk_duration, overlap, preprocess, target_resolution,
+def index(directory, chunk_duration, overlap, max_duration, preprocess, target_resolution,
           target_fps, skip_still, backend, model, dashscope_model, quantize,
           retry_failed, verbose):
     """Index supported video files in DIRECTORY for searching."""
@@ -471,6 +474,13 @@ def index(directory, chunk_duration, overlap, preprocess, target_resolution,
             # through to the normal path.
             try:
                 duration = _get_video_duration(abs_path)
+                if max_duration and duration > max_duration:
+                    click.echo(
+                        f"  Skipping {basename}: {duration:.0f}s exceeds "
+                        f"max-duration {max_duration:.0f}s",
+                        err=True,
+                    )
+                    continue
                 expected_spans = expected_chunk_spans(
                     duration, chunk_duration=chunk_duration, overlap=overlap,
                 )

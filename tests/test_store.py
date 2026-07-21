@@ -504,3 +504,60 @@ class TestDetectIndex:
             "source_file": "v.mp4", "start_time": 0.0, "end_time": 30.0,
         })
         assert detect_index(tmp_path / "db") == ("qwen-cloud", "qwen3-vl-embedding")
+
+
+class TestRenameFile:
+    """rename_file re-keys a moved/renamed file's chunks without touching the
+    embeddings, so a folder rename never costs a re-embed."""
+
+    def test_moves_chunks_and_keeps_embeddings(self, tmp_store):
+        emb1, emb2 = _make_embedding(seed=1.0), _make_embedding(seed=2.0)
+        old = "/vids/day 4/C0001.MP4"
+        new = "/vids/day4 final/C0001.MP4"
+        tmp_store.add_chunks([
+            {"source_file": old, "start_time": 0.0, "end_time": 30.0, "embedding": emb1},
+            {"source_file": old, "start_time": 30.0, "end_time": 60.0, "embedding": emb2},
+        ])
+
+        moved = tmp_store.rename_file(old, new)
+
+        assert moved == 2
+        assert not tmp_store.is_indexed(old)
+        assert tmp_store.is_indexed(new)
+        stats = tmp_store.get_stats()
+        assert stats["total_chunks"] == 2
+        assert stats["unique_source_files"] == 1
+        got = tmp_store.get_chunk_embedding(new, 30.0)
+        assert got == pytest.approx(emb2, abs=1e-5)
+
+    def test_new_ids_match_what_the_indexer_would_compute(self, tmp_store):
+        """The incremental scene pass gates per chunk on
+        has_chunk(make_chunk_id(path, start)); the moved chunks must land on
+        exactly those IDs or the pass would re-embed the whole file."""
+        old, new = "/a/v.mp4", "/b/v.mp4"
+        tmp_store.add_chunks([
+            {"source_file": old, "start_time": 12.5, "end_time": 30.0,
+             "embedding": _make_embedding()},
+        ])
+
+        tmp_store.rename_file(old, new)
+
+        assert tmp_store.has_chunk(_make_chunk_id(new, 12.5))
+        assert not tmp_store.has_chunk(_make_chunk_id(old, 12.5))
+
+    def test_missing_file_is_a_noop(self, tmp_store):
+        assert tmp_store.rename_file("/nope.mp4", "/still-nope.mp4") == 0
+
+    def test_other_files_untouched(self, tmp_store):
+        keep = "/vids/keep.mp4"
+        tmp_store.add_chunks([
+            {"source_file": keep, "start_time": 0.0, "end_time": 30.0,
+             "embedding": _make_embedding(seed=3.0)},
+            {"source_file": "/vids/move.mp4", "start_time": 0.0, "end_time": 30.0,
+             "embedding": _make_embedding(seed=4.0)},
+        ])
+
+        tmp_store.rename_file("/vids/move.mp4", "/vids/moved.mp4")
+
+        assert tmp_store.is_indexed(keep)
+        assert tmp_store.has_chunk(_make_chunk_id(keep, 0.0))
