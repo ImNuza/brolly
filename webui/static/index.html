@@ -1538,6 +1538,20 @@
   // Tracks whether the scene stage is currently showing Highlights (vs a query
   // search), so a folder-scope change re-runs the right kind of scene view.
   let highlightsActive = false;
+  // Which kind of scene result is currently on the stage, so a folder-scope
+  // change or a "Clear filters" re-runs THAT view under the new scope instead
+  // of falling back to the query box. The query box + highlightsActive alone
+  // can't tell an image search or a find-similar apart (both leave the query
+  // box untouched), so those retain the file / anchor they last ran with and
+  // this records which one to re-issue. Values: "query" | "image" | "similar"
+  // | "highlights" | null.
+  let lastSceneView = null;
+  // The reference image last searched (a File object stays readable for the
+  // whole session, like lastFacePhotoFile below), and the result whose matched
+  // chunk find-similar last searched from, so either search can be re-issued
+  // under a new folder scope without asking the user to pick the file again.
+  let lastImageFile = null;
+  let lastSimilarRes = null;
 
   // People mode state: the enrolled person list (loaded on entering the
   // mode and after enroll/delete), the id whose clips are currently shown
@@ -1964,23 +1978,74 @@
     folderScope = path;
     renderFolderList();
     if (currentMode === "people") {
+      // The folder changed, so the rail's folder-filtered person list may too.
       loadPersons();
       if (facesViewOpen) openFacesView();
       else rerunActiveFaceSearch();
       return;
     }
+    rerunActiveSceneView();
+  }
+
+  // Re-run whichever scene result is on the stage under the current scope +
+  // filters. Shared by the folder-scope click, the filter-change listener and
+  // "Clear filters" so all three behave identically. Highlights and plain
+  // query searches re-run from their live inputs; image and find-similar
+  // searches leave the query box untouched, so they re-run from the file /
+  // anchor retained when they last ran. If that anchor is somehow gone
+  // (defensive — a File/result reference normally survives the whole session),
+  // clear back to the welcome state rather than leave results stranded under a
+  // scope they no longer match.
+  function rerunActiveSceneView() {
+    if (highlightsActive) { runHighlights(); return; }
+    if (lastSceneView === "image") {
+      if (lastImageFile) runImageSearch(lastImageFile);
+      else showWelcome();
+      return;
+    }
+    if (lastSceneView === "similar") {
+      if (lastSimilarRes) findSimilar(lastSimilarRes);
+      else showWelcome();
+      return;
+    }
     if ($("q").value.trim()) run();
-    else if (highlightsActive) runHighlights();
+    // Otherwise nothing searchable is on the stage; leave the welcome/empty
+    // state as it is.
+  }
+
+  // Reset the stage to the first-run welcome state and hide the results head,
+  // used when a scope change would otherwise strand results from a search that
+  // can no longer be re-issued under the new scope.
+  function showWelcome() {
+    highlightsActive = false;
+    lastSceneView = null;
+    lastRender = null;
+    rhead.style.display = "none";
+    stage.innerHTML =
+      '<div class="state" id="welcome">'
+      + '<div class="big">What are you looking for?</div>'
+      + '<p>Describe a moment in plain language and get the clips that match, ranked by relevance. Or skip the query and hit Highlights to surface the most visually distinctive clips instead.</p>'
+      + '</div>';
   }
 
   // Clear the right-pane filters only (Confidence + Shoot-date). Folder scope
   // is a left-pane selection and is left untouched, so clearing filters never
-  // silently changes which folder you are looking at.
+  // silently changes which folder you are looking at. After resetting the
+  // inputs, re-run the active view with the same dispatch the filter-change
+  // listener uses, so the grid reflects the now-cleared filters in People mode
+  // and Highlights too, not only when the query box has text.
   function clearFilters() {
     $("fAfter").value = "";
     $("fBefore").value = "";
     $("fMinScore").value = "";
-    if ($("q").value.trim()) run();
+    if (currentMode === "people") {
+      // Filters changed but the folder did not, so the person rail list is
+      // still valid — no loadPersons(), matching the filter-change listener.
+      if (facesViewOpen) openFacesView();
+      else rerunActiveFaceSearch();
+      return;
+    }
+    rerunActiveSceneView();
   }
 
   function skeletons(n) {
@@ -2025,6 +2090,7 @@
       return;
     }
     highlightsActive = false;
+    lastSceneView = "query";
     rhead.style.display = "flex";
     $("rq").textContent = "“" + q + "”";
     $("rn").textContent = "searching...";
@@ -2075,6 +2141,8 @@
   async function runImageSearch(file) {
     if (!file) return;
     highlightsActive = false;
+    lastSceneView = "image";
+    lastImageFile = file;
     rhead.style.display = "flex";
     $("rq").textContent = "image: " + file.name;
     $("rn").textContent = "searching...";
@@ -2102,6 +2170,8 @@
   // or an uploaded image, reusing the same grouped rendering.
   async function findSimilar(res) {
     highlightsActive = false;
+    lastSceneView = "similar";
+    lastSimilarRes = res;
     rhead.style.display = "flex";
     $("rq").textContent = "similar to " + res.filename;
     $("rn").textContent = "searching...";
@@ -2132,6 +2202,7 @@
   async function runHighlights() {
     $("q").value = "";
     highlightsActive = true;
+    lastSceneView = "highlights";
     rhead.style.display = "flex";
     $("rq").innerHTML = '<span class="highlights-label">Highlights</span>';
     $("rn").textContent = "finding standout clips...";
@@ -4111,8 +4182,7 @@
         else rerunActiveFaceSearch();
         return;
       }
-      if ($("q").value.trim()) run();
-      else if (highlightsActive) runHighlights();
+      rerunActiveSceneView();
     });
   });
 

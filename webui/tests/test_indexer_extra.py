@@ -1164,3 +1164,58 @@ class TestPauseEvent:
         ev.set()
         assert done.wait(timeout=10)
         assert sidecar.has_file(str((root / sample_clip.name).resolve()))
+
+    def test_set_event_does_not_block_faces_pass(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        """A SET pause_event must let run_faces() finish exactly as with no
+        event at all. The analyzer/detection seam is faked (via
+        _install_fake_faces) so no real InsightFace models load."""
+        import threading
+
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        (root / sample_clip.name).write_bytes(sample_clip.read_bytes())
+        _install_fake_faces(monkeypatch, indexer_extra)
+
+        ev = threading.Event()
+        ev.set()
+        result = indexer_extra.run_faces(str(root), pause_event=ev)
+
+        assert result == {"done": 1, "total": 1, "failed": 0}
+        assert sidecar.is_faces_done(str((root / sample_clip.name).resolve()))
+
+    def test_cleared_event_pauses_faces_walk_until_set(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        """A CLEARED pause_event must block run_faces() before the first clip;
+        setting it lets the pass run to completion and mark the clip done. This
+        pins the pause gate for the faces pass, not just the metadata pass."""
+        import threading
+
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        (root / sample_clip.name).write_bytes(sample_clip.read_bytes())
+        _install_fake_faces(monkeypatch, indexer_extra)
+
+        ev = threading.Event()  # cleared = paused
+        done = threading.Event()
+
+        def _worker():
+            indexer_extra.run_faces(str(root), pause_event=ev)
+            done.set()
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+
+        # Paused: run_faces blocks on the very first clip, so it neither
+        # finishes nor marks the clip faces_done within a short grace period.
+        assert not done.wait(timeout=0.5)
+        assert not sidecar.is_faces_done(str((root / sample_clip.name).resolve()))
+
+        # Resume: the pass proceeds and finishes, marking the clip done.
+        ev.set()
+        assert done.wait(timeout=10)
+        assert sidecar.is_faces_done(str((root / sample_clip.name).resolve()))

@@ -102,6 +102,23 @@ class FakeStore:
         }
 
 
+class _FakeSceneProc:
+    """Minimal stand-in for the `sentrysearch index` Popen handle the
+    pause/resume endpoints signal: a fixed pid and a poll() that reports the
+    child as still running (returncode None) or already exited (an int)."""
+
+    def __init__(self, pid: int = 4321, returncode: int | None = None):
+        self.pid = pid
+        self._returncode = returncode
+        self.terminated = False
+
+    def poll(self):
+        return self._returncode
+
+    def terminate(self):
+        self.terminated = True
+
+
 def _hit(source_file: str, start: float, end: float, score: float) -> dict:
     return {
         "source_file": source_file,
@@ -502,6 +519,83 @@ class TestApiFoldersStatus:
         assert entry["path"] == str(missing)
         assert entry["exists"] is False
         assert entry["stray_count"] == 0
+
+    def test_deliberately_skipped_long_clips_are_not_counted_as_strays(
+        self, app_module, footage_root, isolated_data_dir, client, monkeypatch
+    ):
+        """A clip the indexer skipped for exceeding the length limit never
+        enters the scene store, so it must NOT be counted as a stray forever.
+        After a completed index, a folder of normal + a few over-length clips
+        reports zero strays."""
+        root = footage_root
+        (root / "short1.mp4").write_bytes(b"x")
+        (root / "short2.mp4").write_bytes(b"x")
+        (root / "long1.mp4").write_bytes(b"x")
+        (root / "long2.mp4").write_bytes(b"x")
+        # Two short clips indexed; two long clips recorded skipped by the
+        # metadata stage (in the resolved-path form that stage records).
+        indexed = [
+            str((root / "short1.mp4").resolve()),
+            str((root / "short2.mp4").resolve()),
+        ]
+        isolated_data_dir.record_skipped(str((root / "long1.mp4").resolve()), ".", 600.0)
+        isolated_data_dir.record_skipped(str((root / "long2.mp4").resolve()), ".", 900.0)
+
+        monkeypatch.setattr(app_module.state, "embedder", FakeEmbedder())
+        monkeypatch.setattr(app_module.state, "store", FakeStore([], source_files=indexed))
+
+        entry = client.get("/api/folders_status").json()["folders"][0]
+        assert entry["indexed_count"] == 2
+        assert entry["stray_count"] == 0
+
+    def test_force_added_skipped_clip_still_counts_as_stray_until_indexed(
+        self, app_module, footage_root, isolated_data_dir, client, monkeypatch
+    ):
+        """A clip the user chose to 'add anyway' (force-index) is pending
+        indexing, so while it is still recorded skipped but not yet in the
+        store it must remain a stray -- unlike an ordinarily-skipped clip."""
+        root = footage_root
+        (root / "long.mp4").write_bytes(b"x")
+        isolated_data_dir.record_skipped(str((root / "long.mp4").resolve()), ".", 600.0)
+        isolated_data_dir.add_force_index(str((root / "long.mp4").resolve()))
+
+        monkeypatch.setattr(app_module.state, "embedder", FakeEmbedder())
+        monkeypatch.setattr(app_module.state, "store", FakeStore([], source_files=[]))
+
+        entry = client.get("/api/folders_status").json()["folders"][0]
+        assert entry["stray_count"] == 1
+
+    def test_status_is_cached_within_ttl_and_rewalks_after_expiry(
+        self, app_module, footage_root, isolated_data_dir, client, monkeypatch
+    ):
+        """Two back-to-back /api/folders_status calls within the TTL walk the
+        disk only once (cache hit); once the cached entry expires, the next
+        call walks again. The cache key is roots+reachability only (no mtime),
+        so ordinary FS churn does not bust it inside the window."""
+        root = footage_root
+        (root / "a.mp4").write_bytes(b"x")
+
+        calls = {"n": 0}
+        real_iter = app_module.indexer_extra._iter_video_files
+
+        def _counting_iter(r):
+            calls["n"] += 1
+            return real_iter(r)
+
+        monkeypatch.setattr(app_module.indexer_extra, "_iter_video_files", _counting_iter)
+        monkeypatch.setattr(app_module.state, "embedder", FakeEmbedder())
+        monkeypatch.setattr(app_module.state, "store", FakeStore([], source_files=[]))
+        # Start from an empty cache so the first call is a guaranteed miss.
+        app_module.state.folders_status_cache = None
+
+        client.get("/api/folders_status")
+        client.get("/api/folders_status")
+        assert calls["n"] == 1  # second call served from cache, no re-walk
+
+        # Age the cached entry past the TTL; the next call must re-walk.
+        app_module.state.folders_status_cache["at"] -= app_module.FOLDERS_STATUS_TTL + 1
+        client.get("/api/folders_status")
+        assert calls["n"] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1002,6 +1096,71 @@ class TestApiReindexPauseResume:
         assert resp.status_code == 200
         assert resp.json() == {"ok": True, "paused": False}
         assert app_module.state.pause_event.is_set()
+
+    def _reset_reindex_state(self, app_module):
+        app_module._register_scene_proc(None)
+        app_module.state.reindex_status["running"] = False
+        app_module.state.reindex_status["paused"] = False
+        app_module.state.pause_event.set()
+
+    def test_pause_sigstops_and_resume_sigconts_the_scene_proc(
+        self, app_module, client, monkeypatch
+    ):
+        """When a scene subprocess is live, pause must SIGSTOP its pid and
+        resume must SIGCONT it -- the suspend path the earlier tests never hit
+        because state.scene_proc was None."""
+        import signal as signal_mod
+
+        killed: list[tuple[int, int]] = []
+        monkeypatch.setattr(app_module.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+
+        proc = _FakeSceneProc(pid=4321, returncode=None)  # poll() -> None (alive)
+        app_module._register_scene_proc(proc)
+        app_module.state.reindex_status["running"] = True
+        app_module.state.pause_event.set()
+        try:
+            assert client.post("/api/reindex/pause").json() == {"ok": True, "paused": True}
+            assert (4321, signal_mod.SIGSTOP) in killed
+
+            assert client.post("/api/reindex/resume").json() == {"ok": True, "paused": False}
+            assert (4321, signal_mod.SIGCONT) in killed
+        finally:
+            self._reset_reindex_state(app_module)
+
+    def test_exited_scene_proc_is_not_signaled(self, app_module, client, monkeypatch):
+        """A scene proc that has already exited (poll() returns a return code)
+        must not be signaled: its pid may have been recycled by the OS."""
+        killed: list[tuple[int, int]] = []
+        monkeypatch.setattr(app_module.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+
+        proc = _FakeSceneProc(pid=999, returncode=0)  # already exited
+        app_module._register_scene_proc(proc)
+        app_module.state.reindex_status["running"] = True
+        try:
+            resp = client.post("/api/reindex/pause")
+            assert resp.status_code == 200
+            assert killed == []  # poll() != None, so os.kill was never called
+        finally:
+            self._reset_reindex_state(app_module)
+
+    def test_process_lookup_error_from_kill_is_swallowed(
+        self, app_module, client, monkeypatch
+    ):
+        """If the child dies between the poll() check and os.kill, the
+        ProcessLookupError must be swallowed -- pause returns 200, not 500."""
+        def _raise(pid, sig):
+            raise ProcessLookupError("gone")
+
+        monkeypatch.setattr(app_module.os, "kill", _raise)
+        proc = _FakeSceneProc(pid=1234, returncode=None)
+        app_module._register_scene_proc(proc)
+        app_module.state.reindex_status["running"] = True
+        try:
+            resp = client.post("/api/reindex/pause")
+            assert resp.status_code == 200
+            assert resp.json() == {"ok": True, "paused": True}
+        finally:
+            self._reset_reindex_state(app_module)
 
 
 # ---------------------------------------------------------------------------
@@ -5884,6 +6043,127 @@ def test_run_reindex_reopens_store_so_new_vectors_are_visible(monkeypatch, tmp_p
     webui_app._run_reindex()
 
     assert webui_app.state.store is new_store
+
+
+def test_maybe_reopen_is_noop_when_not_reindexing(monkeypatch):
+    """_maybe_reopen_store_during_index does nothing when no index is running:
+    it exists only to surface a running subprocess's freshly written vectors,
+    so outside a run it must neither clear the cache nor swap the store."""
+    from webui import app as webui_app
+
+    sentinel = object()
+    built: list = []
+    clears: list = []
+    monkeypatch.setattr(webui_app.state, "store", sentinel)
+    monkeypatch.setattr(webui_app, "SentryStore", lambda *a, **k: built.append(1) or object())
+    monkeypatch.setattr(webui_app, "clear_client_cache", lambda: clears.append(1))
+    monkeypatch.setitem(webui_app.state.reindex_status, "running", False)
+
+    webui_app._maybe_reopen_store_during_index()
+
+    assert webui_app.state.store is sentinel
+    assert built == [] and clears == []
+
+
+def test_maybe_reopen_swaps_then_throttles_then_swaps_again(monkeypatch):
+    """While reindexing: the first call clears the cache and swaps in a fresh
+    store; a second call inside STORE_REOPEN_MIN_INTERVAL is throttled (no
+    rebuild); once the window passes it rebuilds and swaps again."""
+    from webui import app as webui_app
+
+    clock = {"t": 1000.0}
+    built: list = []
+    clears: list = []
+    monkeypatch.setattr(webui_app, "_now", lambda: clock["t"])
+    monkeypatch.setattr(webui_app, "clear_client_cache", lambda: clears.append(1))
+
+    def _fake_store(*a, **k):
+        s = object()
+        built.append(s)
+        return s
+
+    monkeypatch.setattr(webui_app, "SentryStore", _fake_store)
+    monkeypatch.setitem(webui_app.state.reindex_status, "running", True)
+    monkeypatch.setattr(webui_app.state, "last_store_reopen", 0.0)
+    monkeypatch.setattr(webui_app.state, "store", object())
+
+    # First call: clears + builds + swaps in.
+    webui_app._maybe_reopen_store_during_index()
+    assert len(built) == 1 and len(clears) == 1
+    first = webui_app.state.store
+    assert first is built[-1]
+
+    # Second call within the throttle window: nothing rebuilt, store unchanged.
+    clock["t"] += webui_app.STORE_REOPEN_MIN_INTERVAL / 2
+    webui_app._maybe_reopen_store_during_index()
+    assert len(built) == 1
+    assert webui_app.state.store is first
+
+    # Past the throttle window: rebuilds and swaps again.
+    clock["t"] += webui_app.STORE_REOPEN_MIN_INTERVAL + 0.1
+    webui_app._maybe_reopen_store_during_index()
+    assert len(built) == 2 and len(clears) == 2
+    assert webui_app.state.store is built[-1]
+
+
+def test_reopen_surfaces_vectors_written_by_a_separate_process(monkeypatch, tmp_path):
+    """Proof of the cached-System fix (FIX 1). chromadb caches its System -- and
+    with it the in-memory HNSW vector reader -- by persist-path, so after a
+    SEPARATE process writes a new clip's vector to the same on-disk DB, a warmed
+    search reader keeps missing it even though count()/get() see it. The reopen
+    must clear that cache. This test FAILS without clear_client_cache in the
+    reopen path and PASSES with it. Vectors are written directly through the
+    store's low-level add, so no embedding model is needed and it stays fast."""
+    import subprocess
+    import sys as _sys
+    from webui import app as webui_app
+    from sentrysearch.store import SentryStore, clear_client_cache
+    import sentrysearch.store as store_mod
+
+    dbdir = tmp_path / "chroma"
+    monkeypatch.setattr(store_mod, "DEFAULT_DB_PATH", dbdir)
+    model = webui_app.MODEL
+    DIM = 8
+
+    def emb(seed):
+        return [float((seed + i) % 7) + 0.1 for i in range(DIM)]
+
+    try:
+        # A real store with one clip; warm the query reader the way the running
+        # server has -- warming is precisely what leaves the cached reader stale
+        # after the external write below.
+        store = SentryStore(backend="local", model=model)
+        store.add_chunk("id1", emb(1), {"source_file": "clip1.mp4", "start_time": 0.0, "end_time": 1.0})
+        assert [h["source_file"] for h in store.search(emb(2), n_results=5)] == ["clip1.mp4"]
+        monkeypatch.setattr(webui_app.state, "store", store)
+
+        # Simulate the `sentrysearch index` subprocess: a genuinely separate
+        # process writes clip2's vector to the SAME path.
+        code = (
+            "from sentrysearch.store import SentryStore\n"
+            f"s = SentryStore(db_path={str(dbdir)!r}, backend='local', model={model!r})\n"
+            "def emb(seed):\n"
+            f"    return [float((seed + i) % 7) + 0.1 for i in range({DIM})]\n"
+            "s.add_chunk('id2', emb(2), {'source_file': 'clip2.mp4', 'start_time': 0.0, 'end_time': 1.0})\n"
+        )
+        subprocess.run([_sys.executable, "-c", code], check=True)
+
+        # The warmed reader is stale: search still cannot see clip2 pre-reopen.
+        pre = [h["source_file"] for h in webui_app.state.store.search(emb(2), n_results=5)]
+        assert "clip2.mp4" not in pre
+
+        # Reopen through the app's mid-index path; the new clip becomes
+        # searchable only because the reopen clears the cached reader.
+        monkeypatch.setitem(webui_app.state.reindex_status, "running", True)
+        monkeypatch.setattr(webui_app.state, "last_store_reopen", 0.0)
+        webui_app._maybe_reopen_store_during_index()
+
+        post = [h["source_file"] for h in webui_app.state.store.search(emb(2), n_results=5)]
+        assert "clip2.mp4" in post
+    finally:
+        # Drop any cached client pointing at the (about-to-vanish) temp DB so it
+        # can't leak into a later test.
+        clear_client_cache()
 
 
 def test_run_reindex_runs_enrichment_when_one_folder_fails(monkeypatch, tmp_path):
