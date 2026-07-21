@@ -2265,37 +2265,62 @@
   // a visible editor with the Accessibility permission, the pickup card
   // otherwise. filesFor runs at press time so the tray grip hands off
   // whatever is staged at that moment.
-  function startAim(e, filesFor) {
+  // opts.threshold (px): when set, the press is treated as a possible CLICK
+  // and only becomes a drag once the pointer moves past it, so the SAME
+  // element can still click-to-open and hover-scrub (the thumbnail). A
+  // dedicated handle (the corner grip, the tray "Drag all") passes no
+  // threshold and arms on the first pointerdown, as before.
+  function startAim(e, filesFor, opts) {
     if (e.button !== 0) return;
     const files = filesFor();
     if (!files.length) return;
-    // preventDefault on pointerdown also stops the draggable thumb above
-    // this grip from starting its own HTML5 drag out of the same press.
-    e.preventDefault();
-    e.stopPropagation();
-    deactivateScrub();
-    suppressClick = true;
+    const threshold = (opts && opts.threshold) || 0;
     const handle = e.currentTarget;
-    try { handle.setPointerCapture(e.pointerId); } catch (err) { /* capture is an enhancement, aiming still works */ }
-    const ghost = document.createElement("div");
-    ghost.className = "aim-ghost";
-    ghost.textContent = files.length === 1 ? files[0].split("/").pop() : files.length + " clips";
-    document.body.appendChild(ghost);
+    const pointerId = e.pointerId;
+    const startX = e.clientX, startY = e.clientY;
+    let aiming = false;
+    let ghost = null;
     const place = (ev) => {
+      if (!ghost) return;
       ghost.style.left = Math.max(0, Math.min(window.innerWidth - 46, ev.clientX)) + "px";
       ghost.style.top = Math.max(0, Math.min(window.innerHeight - 34, ev.clientY)) + "px";
     };
-    place(e);
+    // Commit to the drag: stop any live scrub, suppress the click the drag
+    // would otherwise fire on release, and capture the pointer so it keeps
+    // reporting after it leaves the window and ACROSS MONITORS (the whole
+    // point — a release over CapCut on another display still lands).
+    const begin = (ev) => {
+      aiming = true;
+      deactivateScrub();
+      suppressClick = true;
+      try { handle.setPointerCapture(pointerId); } catch (err) { /* capture is an enhancement, aiming still works */ }
+      ghost = document.createElement("div");
+      ghost.className = "aim-ghost";
+      ghost.textContent = files.length === 1 ? files[0].split("/").pop() : files.length + " clips";
+      document.body.appendChild(ghost);
+      place(ev);
+    };
     const teardown = () => {
-      handle.removeEventListener("pointermove", place);
+      handle.removeEventListener("pointermove", move);
       handle.removeEventListener("pointerup", up);
       handle.removeEventListener("pointercancel", cancel);
       document.removeEventListener("keydown", esc, true);
-      try { handle.releasePointerCapture(e.pointerId); } catch (err) { /* already released */ }
-      setTimeout(() => { suppressClick = false; }, 0);
+      try { handle.releasePointerCapture(pointerId); } catch (err) { /* already released */ }
+      if (aiming) setTimeout(() => { suppressClick = false; }, 0);
+    };
+    const move = (ev) => {
+      if (!aiming) {
+        if (Math.abs(ev.clientX - startX) < threshold && Math.abs(ev.clientY - startY) < threshold) return;
+        begin(ev);
+      }
+      place(ev);
     };
     const up = (ev) => {
       teardown();
+      // A press that never crossed the threshold is a plain click: leave it
+      // entirely alone so the element's own click handler (open the viewer,
+      // toggle a selection) runs untouched.
+      if (!aiming) return;
       // A release back inside the page is a change of mind, exactly like
       // dropping a card drag back where it started.
       const inside = ev.clientX >= 0 && ev.clientY >= 0 &&
@@ -2321,87 +2346,29 @@
         })
         .catch(() => { ghost.remove(); toast("Couldn't start the hand-off"); });
     };
-    const cancel = () => { teardown(); ghost.remove(); };
-    const esc = (ev) => { if (ev.key === "Escape") { ev.stopPropagation(); teardown(); ghost.remove(); } };
-    handle.addEventListener("pointermove", place);
+    const cancel = () => { teardown(); if (ghost) ghost.remove(); };
+    const esc = (ev) => { if (ev.key === "Escape") { ev.stopPropagation(); teardown(); if (ghost) ghost.remove(); } };
+    // A dedicated handle (no threshold) arms immediately; preventDefault +
+    // stopPropagation keep the press from also reaching a drag source behind
+    // it (the corner grip sits inside the thumbnail, which is now itself a
+    // drag source, so the press must not trigger both).
+    if (threshold === 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      begin(e);
+    }
+    handle.addEventListener("pointermove", move);
     handle.addEventListener("pointerup", up);
     handle.addEventListener("pointercancel", cancel);
     document.addEventListener("keydown", esc, true);
   }
 
-  function wireDragOut(el, res) {
-    el.draggable = true;
-    el.addEventListener("dragstart", (e) => {
-      // A drag must own the pointer: stop any live scrub so seeks don't
-      // compete with the drag, and so the ghost is the clean still image.
-      deactivateScrub();
-      suppressClick = true;
-      dragEscaped = false;
-      dragDepth = 0; // dragenter for the source element fires right after this
-      const url = location.origin + "/api/file?file=" + encodeURIComponent(res.file);
-      const mime = res.filename.toLowerCase().endsWith(".mov") ? "video/quicktime" : "video/mp4";
-      // Chrome splits DownloadURL on ':', so a colon in the name would
-      // corrupt the descriptor.
-      const safeName = res.filename.replace(/:/g, "-");
-      e.dataTransfer.setData("DownloadURL", mime + ":" + safeName + ":" + url);
-      // Local file URL: apps on this same machine can import the original
-      // directly with zero copying.
-      e.dataTransfer.setData("text/uri-list",
-        "file://" + res.file.split("/").map(encodeURIComponent).join("/"));
-      e.dataTransfer.setData("text/plain", res.file);
-      e.dataTransfer.effectAllowed = "copy";
-      const ghost = el.querySelector("img");
-      if (ghost) e.dataTransfer.setDragImage(ghost, 40, 22);
-      const card = el.closest(".card");
-      if (card) card.classList.add("dragging");
-    });
-    el.addEventListener("dragend", (e) => {
-      const card = el.closest(".card");
-      if (card) card.classList.remove("dragging");
-      // The browser cannot actually deliver the file: Chrome blocks
-      // file:// URLs on the drag pasteboard and never fulfils its
-      // DownloadURL promise on current Chrome/macOS, so the drop above
-      // landed nothing, into CapCut, Finder, anywhere. When the drag ends
-      // off this page (and wasn't Esc-cancelled), hand it to the server: a
-      // tiny native card finishes the drop with a real file URL,
-      // automatically when Brolly has event-posting permission, otherwise
-      // with one short manual drag.
-      //
-      // "Off the page" is primarily dragDepth === 0 (the pointer left the
-      // page, reliable across displays, Spaces, and overlapping windows);
-      // the window-frame geometry stays only as a backup for a missed
-      // dragleave, since it's trustworthy solely on the browser's own
-      // display. False positives are safe: the server checks with the OS
-      // what's really under the cursor and quietly ignores a release that
-      // landed on a browser window (tab strip, another tab, this page).
-      const outside =
-        e.screenX < window.screenX ||
-        e.screenY < window.screenY ||
-        e.screenX > window.screenX + window.outerWidth ||
-        e.screenY > window.screenY + window.outerHeight;
-      if ((dragDepth === 0 || outside) && !dragEscaped) {
-        fetch("/api/shelf", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ file: res.file, x: e.screenX, y: e.screenY }),
-        })
-          .then((r) => {
-            // Every other action toasts on failure; this one must too, or a
-            // drag onto CapCut with the footage drive asleep (404) does
-            // nothing, silently, forever.
-            if (!r.ok) {
-              toast(r.status === 404 || r.status === 403
-                ? "Couldn't send the clip. Is the footage drive connected?"
-                : "Couldn't start the hand-off");
-            }
-          })
-          .catch(() => toast("Couldn't start the hand-off"));
-      }
-      // Deferred so a click event already queued by a cancelled drag is
-      // still swallowed, but the NEXT real click works.
-      setTimeout(() => { suppressClick = false; }, 0);
-    });
-  }
+  // (The old wireDragOut used the browser's built-in HTML5 drag. Chrome can't
+  // actually hand a file to another app that way — it shows a "no-drop"
+  // cursor and misreports coordinates across displays of different densities,
+  // so the drag felt broken and always fell back to the manual card. Every
+  // drag source now uses startAim (pointer capture) instead, which tracks the
+  // real cursor across monitors and finishes at the true release point.)
 
   // Warm the previews for the results on screen so the FIRST hover scrubs
   // instantly. A clip whose 480p preview isn't transcoded yet costs 1-3
@@ -2631,8 +2598,8 @@
       card.querySelectorAll(".take-row").forEach((row) => {
         row.addEventListener("click", (e) => {
           e.stopPropagation();
-          // Take rows are drag sources too (wireDragOut below), so they need
-          // the same swallow-the-phantom-click-after-a-cancelled-drag guard
+          // Take rows are one-motion drag sources too (startAim below), so
+          // they need the same swallow-the-phantom-click-after-a-drag guard
           // as the .thumb click handler.
           if (suppressClick) { suppressClick = false; return; }
           const take = res.takes[parseInt(row.dataset.takeIndex, 10)];
@@ -2647,7 +2614,21 @@
         card.querySelector(".thumb").draggable = false;
       } else {
         if (CAN_SCRUB) wireScrub(card, res);
-        wireDragOut(card.querySelector(".thumb"), res);
+        // The WHOLE thumbnail is a one-motion drag source now: press it and
+        // drag straight onto CapCut (even on another monitor) in one gesture,
+        // release, done. A 6px threshold keeps a plain click opening the
+        // viewer and leaves hover-scrub untouched. draggable=false (on the
+        // thumb and its image) plus a dragstart guard kill the browser's own
+        // file/image drag, whose "no-drop" cursor and cross-display
+        // coordinate bugs made the old drag feel broken.
+        const thumb = card.querySelector(".thumb");
+        thumb.draggable = false;
+        thumb.querySelectorAll("img").forEach((im) => { im.draggable = false; });
+        thumb.addEventListener("dragstart", (e) => e.preventDefault());
+        thumb.addEventListener("pointerdown", (e) => startAim(e, () => [res.file], { threshold: 6 }));
+        // The corner grip stays as an explicit always-arms handle for anyone
+        // who learned it; it sits inside the thumb and stops propagation so a
+        // grip press never also triggers the thumb's threshold drag.
         card.querySelector(".grab").addEventListener("pointerdown",
           (e) => startAim(e, () => [res.file]));
       }
@@ -2657,7 +2638,12 @@
       // opening it via the shared openViewer guard.
       card.querySelectorAll(".take-row").forEach((row) => {
         const take = res.takes && res.takes[parseInt(row.dataset.takeIndex, 10)];
-        if (take && take.available !== false) wireDragOut(row, take);
+        if (take && take.available !== false) {
+          row.draggable = false;
+          row.querySelectorAll("img").forEach((im) => { im.draggable = false; });
+          row.addEventListener("dragstart", (e) => e.preventDefault());
+          row.addEventListener("pointerdown", (e) => startAim(e, () => [take.file], { threshold: 6 }));
+        }
       });
       grid.appendChild(card);
     });
@@ -2957,11 +2943,10 @@
 
   // ---------------------------------------------------------------------
   // Drag all: one handle on the tray that drags the WHOLE staged selection
-  // out at once, the same native drag a single card uses. Chrome cannot
-  // deliver a file:// drop, so (exactly like wireDragOut) the real work
-  // happens on dragend, when the release lands off the page: POST every staged
-  // path to /api/shelf and a native chip finishes the drop. Feedback matches
-  // the single-card path, silent on success, a toast only on failure.
+  // out at once, the same one-motion aim a single card uses. On release off
+  // the page it POSTs every staged path to /api/shelf and a native chip
+  // finishes the drop. Feedback matches the single-card path, silent on
+  // success, a toast only on failure.
   // ---------------------------------------------------------------------
 
   function stagedFiles() {
