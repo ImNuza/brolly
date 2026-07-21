@@ -1261,7 +1261,10 @@ class TestMain:
         monkeypatch.setattr(indexer_extra, "run_speech", _fake_run_speech)
         monkeypatch.setattr(indexer_extra, "run_faces", _fake_run_faces)
 
-        indexer_extra.main(["/some/footage/root"])
+        # OCR and speech are optional and off by default, so this ordering
+        # test asks for both explicitly (the default-off behavior has its own
+        # tests in TestMainOptionalPasses below).
+        indexer_extra.main(["/some/footage/root", "--ocr", "--speech"])
 
         assert calls == ["metadata", "ocr", "speech", "faces"]
 
@@ -1280,7 +1283,7 @@ class TestMain:
         monkeypatch.setattr(indexer_extra, "run_speech", _record)
         monkeypatch.setattr(indexer_extra, "run_faces", _record)
 
-        indexer_extra.main(["/my/footage"])
+        indexer_extra.main(["/my/footage", "--ocr", "--speech"])
 
         assert roots_seen == ["/my/footage"] * 4
 
@@ -1288,26 +1291,27 @@ class TestMain:
         self, isolated_data_dir, monkeypatch
     ):
         sidecar, indexer_extra = isolated_data_dir
-        stages_reported: list[str] = []
+        received: list[str] = []
 
         def _fake_pass(root, progress_cb=None):
-            assert progress_cb is not None
+            # main() builds its own progress printer and passes it in, so the
+            # check that matters is that every pass receives a callable one.
+            assert callable(progress_cb)
+            received.append(root)
             progress_cb(stage="whatever", done=1, total=1)
             return {"done": 1, "total": 1, "failed": 0}
-
-        def _capture(**kw):
-            stages_reported.append(kw["stage"])
 
         monkeypatch.setattr(indexer_extra, "run", _fake_pass)
         monkeypatch.setattr(indexer_extra, "run_ocr", _fake_pass)
         monkeypatch.setattr(indexer_extra, "run_speech", _fake_pass)
         monkeypatch.setattr(indexer_extra, "run_faces", _fake_pass)
 
-        # main() builds its own progress printer; this test only needs to
-        # confirm every pass actually receives a callable progress_cb, which
-        # the assert inside _fake_pass already does. Running it end to end
-        # (capturing stdout) is covered by the summary-output test below.
-        indexer_extra.main(["/some/root"])
+        # Both optional passes are requested, otherwise they never run and
+        # the assert inside _fake_pass would never fire for them.
+        indexer_extra.main(["/some/root", "--ocr", "--speech"])
+
+        # All four passes ran, which is what makes the assert above meaningful.
+        assert len(received) == 4
 
     def test_main_prints_a_one_line_done_total_failed_summary_per_pass(
         self, isolated_data_dir, monkeypatch, capsys
@@ -1327,7 +1331,7 @@ class TestMain:
             indexer_extra, "run_faces", lambda root, progress_cb=None: {"done": 6, "total": 6, "failed": 3}
         )
 
-        indexer_extra.main(["/some/root"])
+        indexer_extra.main(["/some/root", "--ocr", "--speech"])
 
         out = capsys.readouterr().out
         lines = out.splitlines()
@@ -1369,13 +1373,14 @@ class TestMain:
             indexer_extra, "run_faces", lambda root, progress_cb=None: {"done": 2, "total": 2, "failed": 0}
         )
 
-        indexer_extra.main(["/some/root"])
+        # Both optional passes requested, so all four summary lines are due.
+        # Without the flags the "skipping: ocr, speech" banner would make the
+        # substring assertions below pass without any summary line existing.
+        indexer_extra.main(["/some/root", "--ocr", "--speech"])
 
         out = capsys.readouterr().out
-        assert "metadata" in out
-        assert "ocr" in out
-        assert "speech" in out
-        assert "faces" in out
+        for stage in ("metadata", "ocr", "speech", "faces"):
+            assert "[" + stage + "] done=2 total=2 failed=0" in out
 
     def test_main_requires_exactly_one_argument(self, isolated_data_dir):
         sidecar, indexer_extra = isolated_data_dir
@@ -2020,3 +2025,202 @@ class TestRunFingerprint:
         assert sidecar.has_file(str(broken.resolve())) is False
         assert sidecar.get_fingerprint(str(broken.resolve())) is None
         assert result["failed"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Optional index passes: OCR and speech are opt-in and off by default, so a
+# command-line index runs metadata and faces only unless the stored preference
+# or an explicit flag says otherwise.
+# ---------------------------------------------------------------------------
+
+
+def _pass_recorder(calls: list[str], name: str):
+    """A stand-in pass that records that it ran and returns a valid summary."""
+    def _fake(root, progress_cb=None):
+        calls.append(name)
+        return {"done": 0, "total": 0, "failed": 0}
+    return _fake
+
+
+def _stub_all_passes(indexer_extra, monkeypatch) -> list[str]:
+    calls: list[str] = []
+    for attr, name in (
+        ("run", "metadata"), ("run_ocr", "ocr"),
+        ("run_speech", "speech"), ("run_faces", "faces"),
+    ):
+        monkeypatch.setattr(indexer_extra, attr, _pass_recorder(calls, name))
+    return calls
+
+
+class TestMainOptionalPasses:
+    def test_default_runs_metadata_and_faces_only(self, isolated_data_dir, monkeypatch):
+        """The whole point of the change: a plain index skips the two slow
+        passes, so scene plus faces is what a default run costs."""
+        _sidecar, indexer_extra = isolated_data_dir
+        calls = _stub_all_passes(indexer_extra, monkeypatch)
+
+        indexer_extra.main(["/some/root"])
+
+        assert calls == ["metadata", "faces"]
+
+    def test_ocr_flag_enables_only_ocr(self, isolated_data_dir, monkeypatch):
+        _sidecar, indexer_extra = isolated_data_dir
+        calls = _stub_all_passes(indexer_extra, monkeypatch)
+
+        indexer_extra.main(["/some/root", "--ocr"])
+
+        assert calls == ["metadata", "ocr", "faces"]
+
+    def test_speech_flag_enables_only_speech(self, isolated_data_dir, monkeypatch):
+        _sidecar, indexer_extra = isolated_data_dir
+        calls = _stub_all_passes(indexer_extra, monkeypatch)
+
+        indexer_extra.main(["/some/root", "--speech"])
+
+        assert calls == ["metadata", "speech", "faces"]
+
+    def test_stored_preference_is_honored_without_flags(
+        self, isolated_data_dir, monkeypatch
+    ):
+        """The Settings panel and the command line share one stored choice, so
+        the two entry points cannot drift."""
+        _sidecar, indexer_extra = isolated_data_dir
+        from webui import index_settings
+
+        index_settings.save({**index_settings.DEFAULTS, "ocr": True, "speech": True})
+        calls = _stub_all_passes(indexer_extra, monkeypatch)
+
+        indexer_extra.main(["/some/root"])
+
+        assert calls == ["metadata", "ocr", "speech", "faces"]
+
+    def test_explicit_flag_overrides_the_stored_preference(
+        self, isolated_data_dir, monkeypatch
+    ):
+        _sidecar, indexer_extra = isolated_data_dir
+        from webui import index_settings
+
+        index_settings.save({**index_settings.DEFAULTS, "ocr": True, "speech": True})
+        calls = _stub_all_passes(indexer_extra, monkeypatch)
+
+        indexer_extra.main(["/some/root", "--no-ocr"])
+
+        assert calls == ["metadata", "speech", "faces"]
+
+    def test_flag_override_does_not_write_back_to_the_stored_preference(
+        self, isolated_data_dir, monkeypatch
+    ):
+        """A one-off run must not silently reconfigure the app."""
+        _sidecar, indexer_extra = isolated_data_dir
+        from webui import index_settings
+
+        index_settings.save({**index_settings.DEFAULTS, "ocr": True})
+        _stub_all_passes(indexer_extra, monkeypatch)
+
+        indexer_extra.main(["/some/root", "--no-ocr"])
+
+        assert index_settings.load()["ocr"] is True
+
+    def test_planned_passes_are_announced(self, isolated_data_dir, monkeypatch, capsys):
+        """A run that skips the slow stages should say so, rather than leaving
+        the user wondering why it finished early."""
+        _sidecar, indexer_extra = isolated_data_dir
+        _stub_all_passes(indexer_extra, monkeypatch)
+
+        indexer_extra.main(["/some/root"])
+
+        out = capsys.readouterr().out
+        assert "passes: metadata, faces" in out
+        assert "skipping: ocr, speech" in out
+
+    def test_unknown_option_is_rejected(self, isolated_data_dir, monkeypatch):
+        """A typo must not be mistaken for a footage folder name."""
+        _sidecar, indexer_extra = isolated_data_dir
+        _stub_all_passes(indexer_extra, monkeypatch)
+
+        with pytest.raises(SystemExit):
+            indexer_extra.main(["/some/root", "--ocrr"])
+
+    def test_missing_root_is_rejected(self, isolated_data_dir, monkeypatch):
+        _sidecar, indexer_extra = isolated_data_dir
+        _stub_all_passes(indexer_extra, monkeypatch)
+
+        with pytest.raises(SystemExit):
+            indexer_extra.main(["--ocr"])
+
+
+class TestOptionalPassDependencyMissing:
+    """A missing ocrmac/pywhispercpp is one broken dependency, not hundreds of
+    broken clips, and must not cost the passes that still work."""
+
+    def test_ocr_import_error_is_reported_once_and_faces_still_runs(
+        self, isolated_data_dir, monkeypatch, capsys
+    ):
+        _sidecar, indexer_extra = isolated_data_dir
+        calls = _stub_all_passes(indexer_extra, monkeypatch)
+
+        def _boom(root, progress_cb=None):
+            calls.append("ocr")
+            raise ImportError("No module named 'ocrmac'")
+
+        monkeypatch.setattr(indexer_extra, "run_ocr", _boom)
+
+        indexer_extra.main(["/some/root", "--ocr", "--speech"])
+
+        assert calls == ["metadata", "ocr", "speech", "faces"]
+        err = capsys.readouterr().err
+        assert err.count("ocr unavailable") == 1
+
+    def test_speech_import_error_does_not_abort_the_run(
+        self, isolated_data_dir, monkeypatch, capsys
+    ):
+        _sidecar, indexer_extra = isolated_data_dir
+        calls = _stub_all_passes(indexer_extra, monkeypatch)
+
+        def _boom(root, progress_cb=None):
+            raise ImportError("No module named 'pywhispercpp'")
+
+        monkeypatch.setattr(indexer_extra, "run_speech", _boom)
+
+        indexer_extra.main(["/some/root", "--speech"])
+
+        assert calls == ["metadata", "faces"]
+        assert "speech unavailable" in capsys.readouterr().err
+
+    def test_run_ocr_does_not_swallow_an_import_error_per_file(
+        self, isolated_data_dir, tmp_path, monkeypatch
+    ):
+        """The per-file handler catches bad clips, never a missing recognizer:
+        otherwise one absent dependency reads as every clip being broken."""
+        _sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        for name in ("a.mp4", "b.mp4", "c.mp4"):
+            (root / name).write_text("not a real video")
+
+        attempts = []
+
+        def _boom(frame_path):
+            attempts.append(frame_path)
+            raise ImportError("No module named 'ocrmac'")
+
+        monkeypatch.setattr(indexer_extra, "_extract_duration", lambda *a, **k: 1.0)
+        monkeypatch.setattr(indexer_extra, "_ffprobe_json", lambda *a, **k: {})
+        monkeypatch.setattr(indexer_extra, "_extract_frame_at", lambda *a, **k: True)
+        monkeypatch.setattr(indexer_extra, "_recognize_frame_text", _boom)
+
+        with pytest.raises(ImportError):
+            indexer_extra.run_ocr(str(root))
+
+        # Stopped at the first clip rather than marching through all three.
+        assert len(attempts) == 1
+
+    def test_heavy_dependencies_are_not_imported_at_module_import(
+        self, isolated_data_dir
+    ):
+        """Both optional passes are off by default, so importing this module
+        must not pay for the Vision bindings or the whisper binding."""
+        _sidecar, indexer_extra = isolated_data_dir
+
+        assert indexer_extra.ocrmac is None
+        assert indexer_extra.Model is None

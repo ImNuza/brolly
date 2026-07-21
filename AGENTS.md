@@ -16,7 +16,8 @@ Users drive everything through `./brolly.sh`, never by calling Python directly:
 - `./brolly.sh setup`: one-time install of uv, Python 3.12, ffmpeg, and deps.
 - `./brolly.sh index [FOLDER]`: indexes footage. Incremental and safe to re-run
   (skips clips already done). Uses `brolly.conf` for the footage folder when
-  FOLDER is omitted.
+  FOLDER is omitted. Add `--ocr` / `--speech` (or `--no-ocr` / `--no-speech`)
+  to override the stored optional-pass preference for that one run.
 - `./brolly.sh start`: launches the web UI at http://localhost:8756 and opens
   the browser.
 
@@ -44,8 +45,8 @@ job; it is incremental, so adding footage later just re-runs the index command.
 ## Layout
 
 - `webui/`: FastAPI backend (`app.py`), single-page UI (`static/index.html`),
-  index passes (`indexer_extra.py`: metadata, OCR, speech, faces), SQLite
-  storage (`sidecar.py`).
+  index passes (`indexer_extra.py`: metadata, OCR, speech, faces), indexing
+  preferences (`index_settings.py`), SQLite storage (`sidecar.py`).
 - `sentrysearch/`: the underlying CLI and local Qwen3-VL embedder plus ChromaDB
   store.
 - `openspec/`: capability specs (`specs/`) and the OpenSpec change workflow. New
@@ -76,6 +77,11 @@ commercial product.
 - Index passes must stay incremental and per-file resilient (one bad clip never
   aborts the batch) and must never load the Qwen model: OCR, speech, and faces
   each run as their own stage to respect the on-device memory budget.
+- Scene, metadata and faces always run. OCR and speech are optional and default
+  to OFF (both dominate a run's wall clock), gated in the orchestrators
+  (`_run_reindex`, `indexer_extra.main`) and never inside `run_ocr`/`run_speech`.
+  That is what keeps the `ocr_done`/`speech_done` marks meaning "processed", so
+  enabling a pass later backfills the whole library on the next run.
 - Any live probe of the app (TestClient, uvicorn, or direct sidecar calls) hits
   the real `~/.sentrysearch/` index unless `BROLL_DATA` is pointed at a temp dir
   first.

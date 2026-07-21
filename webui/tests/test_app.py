@@ -2756,7 +2756,18 @@ class TestApiSearchTextEmptyAndValidation:
         resp = client.get("/api/search_text", params={"q": ""})
 
         assert resp.status_code == 200
-        assert resp.json() == {"query": "", "results": []}
+        # `passes` rides along on every return (including this early one) so
+        # the UI never has to guard for the key when deciding between "no
+        # match" and "that pass has never run".
+        assert resp.json() == {
+            "query": "",
+            "source": None,
+            "results": [],
+            "passes": {
+                "ocr": {"enabled": False, "indexed": False},
+                "speech": {"enabled": False, "indexed": False},
+            },
+        }
         assert calls == []
 
     def test_blank_q_returns_empty_results(self, app_module, isolated_data_dir, client):
@@ -6431,6 +6442,13 @@ def test_run_reindex_runs_enrichment_when_one_folder_fails(monkeypatch, tmp_path
     # Heal has its own tests below; stub it so this one only exercises the
     # enrichment-gating behavior it is about.
     monkeypatch.setattr(webui_app.heal, "heal_moves", _stub_heal_moves)
+    # OCR and speech are optional and default to off; this test is about the
+    # partial-failure gate, not the pass gate, so turn both on to exercise
+    # the full four-pass sequence.
+    monkeypatch.setattr(
+        webui_app, "INDEX_SETTINGS",
+        {"skip_long": False, "max_minutes": 3.0, "ocr": True, "speech": True},
+    )
 
     # First folder succeeds, second fails.
     returncodes = iter([0, 1])
@@ -6569,6 +6587,12 @@ def test_run_reindex_survives_a_heal_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(webui_app.state, "embedder", MagicMock())
     monkeypatch.setattr(webui_app.state, "store", MagicMock())
     monkeypatch.setattr(webui_app, "SentryStore", lambda *a, **k: MagicMock())
+    # Both optional passes on, so this test still exercises the full four-pass
+    # sequence surviving a heal failure (see the pass-gating tests below).
+    monkeypatch.setattr(
+        webui_app, "INDEX_SETTINGS",
+        {"skip_long": False, "max_minutes": 3.0, "ocr": True, "speech": True},
+    )
     ran = []
     for stage in ("_run_metadata_stage", "_run_ocr_stage", "_run_speech_stage", "_run_faces_stage"):
         monkeypatch.setattr(webui_app, stage, lambda s=stage: ran.append(s))
@@ -6701,7 +6725,12 @@ class TestApiIndexSettings:
         resp = client.get("/api/index_settings")
 
         assert resp.status_code == 200
-        assert resp.json() == {"skip_long": True, "max_minutes": 3.0}
+        # Both optional passes default to off: a fresh install indexes scene,
+        # metadata and faces only, and never pays for OCR or transcription
+        # until the user asks for it.
+        assert resp.json() == {
+            "skip_long": True, "max_minutes": 3.0, "ocr": False, "speech": False,
+        }
 
     def test_post_then_get_round_trips_a_value(self, app_module, isolated_data_dir, client):
         post_resp = client.post(
@@ -6717,7 +6746,60 @@ class TestApiIndexSettings:
         get_resp = client.get("/api/index_settings")
 
         assert get_resp.status_code == 200
-        assert get_resp.json() == {"skip_long": False, "max_minutes": 10.0}
+        assert get_resp.json() == {
+            "skip_long": False, "max_minutes": 10.0, "ocr": False, "speech": False,
+        }
+
+    def test_post_round_trips_the_optional_passes(
+        self, app_module, isolated_data_dir, client
+    ):
+        post_resp = client.post(
+            "/api/index_settings",
+            json={"skip_long": True, "max_minutes": 3, "ocr": True, "speech": True},
+        )
+
+        assert post_resp.status_code == 200
+        assert post_resp.json()["ocr"] is True
+        assert post_resp.json()["speech"] is True
+
+        get_resp = client.get("/api/index_settings")
+
+        assert get_resp.json()["ocr"] is True
+        assert get_resp.json()["speech"] is True
+
+    def test_post_omitting_a_pass_leaves_it_unchanged(
+        self, app_module, isolated_data_dir, client
+    ):
+        """A partial update must never switch an expensive pass off by
+        accident: a caller changing only the length limit does not have to
+        restate the passes it does not care about."""
+        client.post(
+            "/api/index_settings",
+            json={"skip_long": True, "max_minutes": 3, "ocr": True, "speech": True},
+        )
+
+        resp = client.post(
+            "/api/index_settings", json={"skip_long": False, "max_minutes": 9}
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["ocr"] is True
+        assert resp.json()["speech"] is True
+        assert resp.json()["skip_long"] is False
+
+    def test_post_can_turn_a_pass_back_off(self, app_module, isolated_data_dir, client):
+        client.post(
+            "/api/index_settings",
+            json={"skip_long": True, "max_minutes": 3, "ocr": True, "speech": True},
+        )
+
+        resp = client.post(
+            "/api/index_settings",
+            json={"skip_long": True, "max_minutes": 3, "ocr": False, "speech": False},
+        )
+
+        assert resp.json()["ocr"] is False
+        assert resp.json()["speech"] is False
 
     def test_post_clamps_max_minutes_below_floor_to_half_a_minute(
         self, app_module, isolated_data_dir, client
@@ -7032,3 +7114,249 @@ class TestPruneHoldsProbableRenames:
 
         assert app_module._prune_missing_files(hold_probable_renames=True) == 1
         assert not isolated_data_dir.has_file(str(gone))
+
+
+# ---------------------------------------------------------------------------
+# Optional index passes: OCR and speech are opt-in and off by default, so a
+# re-index runs metadata and faces only unless the preference says otherwise.
+# ---------------------------------------------------------------------------
+
+
+def _pass_gate_harness(monkeypatch, webui_app, tmp_path, *, ocr, speech):
+    """Stub a re-index down to just its stage sequence and return the recorder.
+
+    Everything the run touches outside the stages (footage roots, the resident
+    model, the store reopen, heal, and the indexer subprocess) is stubbed, so
+    what remains under test is only which stages the preference lets run.
+    """
+    from unittest.mock import MagicMock
+
+    monkeypatch.setenv("BROLL_DATA", str(tmp_path / "data"))
+    root = tmp_path / "footage"
+    root.mkdir()
+    monkeypatch.setattr(webui_app, "FOOTAGE_ROOTS", [root])
+    monkeypatch.setattr(webui_app.state, "embedder", MagicMock())
+    monkeypatch.setattr(webui_app.state, "store", MagicMock())
+    monkeypatch.setattr(webui_app, "SentryStore", lambda *a, **k: MagicMock())
+    monkeypatch.setattr(webui_app.heal, "heal_moves", _stub_heal_moves)
+    monkeypatch.setattr(
+        webui_app, "INDEX_SETTINGS",
+        {"skip_long": False, "max_minutes": 3.0, "ocr": ocr, "speech": speech},
+    )
+
+    fake_proc = MagicMock()
+    fake_proc.stdout = iter([])
+    fake_proc.returncode = 0
+    monkeypatch.setattr(webui_app.subprocess, "Popen", lambda *a, **k: fake_proc)
+
+    ran = []
+    for stage in (
+        "_run_metadata_stage", "_run_ocr_stage", "_run_speech_stage", "_run_faces_stage",
+    ):
+        monkeypatch.setattr(webui_app, stage, lambda s=stage: ran.append(s))
+    return ran
+
+
+def test_run_reindex_skips_both_optional_passes_by_default(monkeypatch, tmp_path):
+    """The whole point of the change: the default re-index does not pay for
+    OCR or transcription. Metadata and faces are mandatory and still run."""
+    from webui import app as webui_app
+
+    ran = _pass_gate_harness(monkeypatch, webui_app, tmp_path, ocr=False, speech=False)
+
+    webui_app._run_reindex()
+
+    assert ran == ["_run_metadata_stage", "_run_faces_stage"]
+    assert webui_app.state.reindex_status["message"] == "done"
+
+
+def test_run_reindex_runs_only_ocr_when_only_ocr_is_enabled(monkeypatch, tmp_path):
+    from webui import app as webui_app
+
+    ran = _pass_gate_harness(monkeypatch, webui_app, tmp_path, ocr=True, speech=False)
+
+    webui_app._run_reindex()
+
+    assert ran == ["_run_metadata_stage", "_run_ocr_stage", "_run_faces_stage"]
+
+
+def test_run_reindex_runs_only_speech_when_only_speech_is_enabled(monkeypatch, tmp_path):
+    from webui import app as webui_app
+
+    ran = _pass_gate_harness(monkeypatch, webui_app, tmp_path, ocr=False, speech=True)
+
+    webui_app._run_reindex()
+
+    assert ran == ["_run_metadata_stage", "_run_speech_stage", "_run_faces_stage"]
+
+
+def test_run_reindex_runs_every_pass_when_both_are_enabled(monkeypatch, tmp_path):
+    from webui import app as webui_app
+
+    ran = _pass_gate_harness(monkeypatch, webui_app, tmp_path, ocr=True, speech=True)
+
+    webui_app._run_reindex()
+
+    assert ran == [
+        "_run_metadata_stage", "_run_ocr_stage", "_run_speech_stage", "_run_faces_stage",
+    ]
+
+
+def test_run_reindex_fixes_its_passes_at_start_so_a_mid_run_toggle_is_ignored(
+    monkeypatch, tmp_path
+):
+    """A preference flipped while an index is running must not change that
+    run's stage list, since the progress stepper was already sized from it.
+    The change applies to the next run instead."""
+    from webui import app as webui_app
+
+    ran = _pass_gate_harness(monkeypatch, webui_app, tmp_path, ocr=False, speech=False)
+
+    # The metadata stage stands in for "the run is now in flight": it flips
+    # both passes on partway through, after the run read the preference.
+    def _flip_then_record():
+        ran.append("_run_metadata_stage")
+        webui_app.INDEX_SETTINGS = {
+            "skip_long": False, "max_minutes": 3.0, "ocr": True, "speech": True,
+        }
+
+    monkeypatch.setattr(webui_app, "_run_metadata_stage", _flip_then_record)
+
+    webui_app._run_reindex()
+
+    assert ran == ["_run_metadata_stage", "_run_faces_stage"]
+
+
+def test_ocr_stage_survives_a_missing_recognizer(monkeypatch, tmp_path):
+    """A missing ocrmac is one broken dependency, not a failed re-index: the
+    stage reports it and the run carries on."""
+    from unittest.mock import MagicMock
+    from webui import app as webui_app
+
+    monkeypatch.setenv("BROLL_DATA", str(tmp_path / "data"))
+    root = tmp_path / "footage"
+    root.mkdir()
+    monkeypatch.setattr(webui_app, "FOOTAGE_ROOTS", [root])
+    monkeypatch.setattr(webui_app.state, "store", MagicMock())
+
+    def _boom(*a, **k):
+        raise ImportError("No module named 'ocrmac'")
+
+    monkeypatch.setattr(webui_app.indexer_extra, "run_ocr", _boom)
+
+    # Must not raise: the caller runs the remaining stages after this.
+    webui_app._run_ocr_stage()
+
+
+def test_speech_stage_survives_a_missing_whisper_binding(monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+    from webui import app as webui_app
+
+    monkeypatch.setenv("BROLL_DATA", str(tmp_path / "data"))
+    root = tmp_path / "footage"
+    root.mkdir()
+    monkeypatch.setattr(webui_app, "FOOTAGE_ROOTS", [root])
+    monkeypatch.setattr(webui_app.state, "store", MagicMock())
+
+    def _boom(*a, **k):
+        raise ImportError("No module named 'pywhispercpp'")
+
+    monkeypatch.setattr(webui_app.indexer_extra, "run_speech", _boom)
+
+    webui_app._run_speech_stage()
+
+
+class TestStatusReportsEnabledPasses:
+    """/api/status carries the enabled passes so the progress stepper can size
+    itself to the stages a run will actually execute."""
+
+    def test_defaults_report_both_passes_off(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        _install_fakes(app_module, monkeypatch, [])
+
+        resp = client.get("/api/status")
+
+        assert resp.status_code == 200
+        assert resp.json()["index_passes"] == {"ocr": False, "speech": False}
+
+    def test_enabling_a_pass_shows_up_in_status(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        _install_fakes(app_module, monkeypatch, [])
+        client.post(
+            "/api/index_settings",
+            json={"skip_long": True, "max_minutes": 3, "ocr": True, "speech": False},
+        )
+
+        resp = client.get("/api/status")
+
+        assert resp.json()["index_passes"] == {"ocr": True, "speech": False}
+
+
+class TestSearchTextReportsPassState:
+    """An empty text-search result is ambiguous on its own now that the passes
+    are optional: no match, or the pass never ran? /api/search_text answers it."""
+
+    def test_pass_off_and_nothing_indexed(
+        self, app_module, isolated_data_dir, client
+    ):
+        resp = client.get("/api/search_text", params={"q": "booth", "source": "ocr"})
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["results"] == []
+        assert data["passes"]["ocr"] == {"enabled": False, "indexed": False}
+
+    def test_pass_off_but_segments_exist_from_an_earlier_run(
+        self, app_module, isolated_data_dir, client
+    ):
+        """Turning a pass off keeps what it already indexed searchable, so the
+        UI must not claim the feature is unindexed."""
+        isolated_data_dir.add_segment(
+            "/videos/booth.mp4", start=1.0, end=2.0, source="ocr", text="Booth 12"
+        )
+
+        resp = client.get("/api/search_text", params={"q": "zzznomatch", "source": "ocr"})
+
+        data = resp.json()
+        assert data["results"] == []
+        assert data["passes"]["ocr"] == {"enabled": False, "indexed": True}
+
+    def test_pass_on_is_reported(self, app_module, isolated_data_dir, client):
+        client.post(
+            "/api/index_settings",
+            json={"skip_long": True, "max_minutes": 3, "ocr": True, "speech": True},
+        )
+
+        resp = client.get("/api/search_text", params={"q": "booth", "source": "speech"})
+
+        assert resp.json()["passes"]["speech"] == {"enabled": True, "indexed": False}
+
+    def test_only_the_queried_source_is_reported(
+        self, app_module, isolated_data_dir, client
+    ):
+        resp = client.get("/api/search_text", params={"q": "booth", "source": "ocr"})
+
+        assert set(resp.json()["passes"]) == {"ocr"}
+
+    def test_both_sources_reported_when_the_caller_does_not_narrow(
+        self, app_module, isolated_data_dir, client
+    ):
+        resp = client.get("/api/search_text", params={"q": "booth"})
+
+        assert set(resp.json()["passes"]) == {"ocr", "speech"}
+
+    def test_indexed_is_per_source_not_shared(
+        self, app_module, isolated_data_dir, client
+    ):
+        """OCR data must not make spoken search look indexed."""
+        isolated_data_dir.add_segment(
+            "/videos/sign.mp4", start=1.0, end=2.0, source="ocr", text="Booth 7"
+        )
+
+        resp = client.get("/api/search_text", params={"q": "booth"})
+
+        passes = resp.json()["passes"]
+        assert passes["ocr"]["indexed"] is True
+        assert passes["speech"]["indexed"] is False
