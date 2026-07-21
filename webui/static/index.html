@@ -453,6 +453,13 @@
 
   /* Settings: footage-folder picker (reuses .enroll-overlay backdrop) */
   .set-card { width: min(560px, calc(100vw - 40px)); max-height: calc(100vh - 80px); overflow-y: auto; }
+  /* The card is a flex column (from .enroll-card) that scrolls once its
+     content passes max-height. Without this, flex-shrink lets the two
+     scrollable boxes (.set-folders, .set-list) absorb the whole overflow and
+     collapse to a few pixels: the drives are still in the DOM but invisible,
+     so there is nothing to click and "Add this folder" stays disabled. Pin
+     every child to its natural height and let the card do the scrolling. */
+  .set-card > * { flex-shrink: 0; }
   .set-current { font-family: var(--mono); font-size: 12px; color: var(--muted); word-break: break-all; }
   .set-current b { color: var(--text); font-weight: 500; }
   .set-crumb {
@@ -1402,6 +1409,17 @@
       </label>
       <p class="set-hint">Long clips like interviews or full recordings are skipped so your library stays fast and full of short, usable B-roll. Your video files are never changed. Turning this on and re-indexing will also remove any long clips already in your library.</p>
 
+      <p class="set-section-label">Extra indexing</p>
+      <label class="set-skip-toggle">
+        <input id="passOcrToggle" type="checkbox" />
+        <span>Read on-screen text</span>
+      </label>
+      <label class="set-skip-toggle">
+        <input id="passSpeechToggle" type="checkbox" />
+        <span>Transcribe speech</span>
+      </label>
+      <p class="set-hint">Off by default, because both make indexing a lot slower. Scene search and people search always run. Turn one on and the next re-index catches up on clips already in your library, so that run takes longer than usual. Turning one back off keeps everything it already found searchable, it just stops adding more.</p>
+
       <p class="set-section-label">Not added yet (too long)</p>
       <div class="set-folders" id="skippedList"></div>
 
@@ -1604,18 +1622,45 @@
     return `${p2(hr)}:${p2(min)}:${p2(sec)}.${p3(ms)}`;
   }
 
-  // Re-index runs five stages back to back, each reporting done/total.
-  // Give each a plain-language name and a step number so the bar reads as
-  // "Step 2 of 5 · Reading clip details" rather than a bare code word.
+  // Re-index runs its stages back to back, each reporting done/total. Give
+  // each a plain-language name so the bar reads as "Step 2 of 3 · Reading
+  // clip details" rather than a bare code word.
   const RX_STAGES = {
-    vectors:  { n: 1, label: "Scene indexing", short: "Scene" },
-    metadata: { n: 2, label: "Reading clip details", short: "Details" },
-    ocr:      { n: 3, label: "Reading on-screen text", short: "Text" },
-    speech:   { n: 4, label: "Transcribing speech", short: "Speech" },
-    faces:    { n: 5, label: "Finding faces", short: "Faces" },
+    vectors:  { label: "Scene indexing", short: "Scene" },
+    metadata: { label: "Reading clip details", short: "Details" },
+    ocr:      { label: "Reading on-screen text", short: "Text" },
+    speech:   { label: "Transcribing speech", short: "Speech" },
+    faces:    { label: "Finding faces", short: "Faces" },
   };
-  const RX_ORDER = ["vectors", "metadata", "ocr", "speech", "faces"];
-  const RX_TOTAL_STAGES = RX_ORDER.length;
+  // The full sequence in run order. Two of them are optional and off by
+  // default, so the step numbers cannot be hard-coded: a default run is three
+  // steps, not five. rxOrder holds the stages this run will actually execute.
+  const RX_ALL_STAGES = ["vectors", "metadata", "ocr", "speech", "faces"];
+  // Stage id -> the preference key that governs it. A stage absent from this
+  // map is mandatory and always runs.
+  const RX_OPTIONAL_STAGES = { ocr: "ocr", speech: "speech" };
+  let rxOrder = RX_ALL_STAGES.slice();
+
+  // Recompute the visible stage list from the enabled passes. Prefers the set
+  // the running index locked in at its start (status.reindex.passes) over the
+  // live preference (status.index_passes), so flipping a toggle mid-run never
+  // resizes the stepper out from under a run already in flight.
+  function syncRxOrder(status) {
+    const passes = (status && status.reindex && status.reindex.passes)
+      || (status && status.index_passes);
+    if (!passes) return;
+    rxOrder = RX_ALL_STAGES.filter((key) => {
+      const passKey = RX_OPTIONAL_STAGES[key];
+      return !passKey || !!passes[passKey];
+    });
+  }
+
+  // 1-based position of *stage* in the current run. Falls back to 1 for an
+  // unknown stage, matching the old behavior for a stage name we don't map.
+  function rxStepNumber(stage) {
+    const i = rxOrder.indexOf(stage);
+    return i < 0 ? 1 : i + 1;
+  }
 
   // Throughput tracker for the time-remaining estimate. Reset whenever the
   // stage changes (each stage runs at a very different speed, so an estimate
@@ -1632,18 +1677,21 @@
   // status never re-announces itself.
   let wasReindexing = false;
 
-  // Paint the five-stage stepper: stages before the current one are done, the
-  // current one is active (or failed), later ones are pending.
+  // Paint the stepper for this run's stages: stages before the current one
+  // are done, the current one is active (or failed), later ones are pending.
+  // Skipped optional passes are absent entirely, never shown as a step that
+  // will never light up.
   function renderSteps(currentStage, failed, allDone) {
     // allDone pushes the cursor past the last stage so every step reads as
     // finished (used by the partial-success notice, where all passes ran).
-    const cur = allDone ? RX_TOTAL_STAGES + 1 : ((RX_STAGES[currentStage] || {}).n || 1);
+    const cur = allDone ? rxOrder.length + 1 : rxStepNumber(currentStage);
     const host = $("rbSteps");
     host.innerHTML = "";
-    RX_ORDER.forEach((key) => {
+    rxOrder.forEach((key, i) => {
       const st = RX_STAGES[key];
-      const cls = st.n < cur ? "done" : (st.n === cur ? (failed ? "failed" : "current") : "");
-      const mark = st.n < cur ? "✓" : (failed && st.n === cur ? "!" : String(st.n));
+      const n = i + 1;
+      const cls = n < cur ? "done" : (n === cur ? (failed ? "failed" : "current") : "");
+      const mark = n < cur ? "✓" : (failed && n === cur ? "!" : String(n));
       const step = document.createElement("div");
       step.className = "rb-step" + (cls ? " " + cls : "");
       step.innerHTML = '<span class="rb-dot">' + mark + '</span>' +
@@ -1705,6 +1753,9 @@
       const r = await fetch("/api/status"); const s = await r.json();
       noticeRenamedRoots(s.renamed_roots);
       const rx = s.reindex || {};
+      // Size the stepper to this run's stages before anything paints, so a
+      // default (three-stage) run never briefly renders five dots.
+      syncRxOrder(s);
       const bar = $("reindexBar");
       const isError = !rx.running && typeof rx.message === "string"
         && rx.message.indexOf("error") === 0;
@@ -1721,7 +1772,7 @@
         bar.classList.remove("rb-error");
         bar.classList.remove("rb-warn");
 
-        const info = RX_STAGES[rx.stage] || { n: 1, label: "Getting ready" };
+        const info = RX_STAGES[rx.stage] || { label: "Getting ready" };
         renderSteps(rx.stage, false);
         const total = rx.total || 0, done = rx.done || 0;
         const fill = $("rbFill");
@@ -1757,7 +1808,7 @@
           $("rbSub").textContent = phrase;
           $("rbEta").textContent = "";
         }
-        $("rbHeading").innerHTML = "Step <b>" + info.n + "</b> of " + RX_TOTAL_STAGES + " · " + info.label;
+        $("rbHeading").innerHTML = "Step <b>" + rxStepNumber(rx.stage) + "</b> of " + rxOrder.length + " · " + info.label;
       } else if (isError && !rxDismissed) {
         // A failed run stays on screen instead of silently collapsing to
         // "0 clips indexed", so the user knows it stopped and can retry.
@@ -1935,7 +1986,12 @@
         throw new Error(err.detail || "Search failed");
       }
       const data = await r.json();
-      render(data.results || [], hasActiveFilters(filterParams));
+      // Only text searches carry pass state; scene search leaves it null and
+      // keeps the generic empty copy.
+      const passState = source
+        ? Object.assign({ source: source }, data.passes || {})
+        : null;
+      render(data.results || [], hasActiveFilters(filterParams), null, passState);
     } catch (e) {
       stage.innerHTML = '<div class="state"><div class="big">Something broke</div><p>' + escapeHtml(e.message || String(e)) + "</p></div>";
       $("rn").textContent = "";
@@ -2057,7 +2113,7 @@
   let lastRender = null;
 
   function reRenderCurrentResults() {
-    if (lastRender) render(lastRender.results, lastRender.scopedOrFiltered, lastRender.collectionContext);
+    if (lastRender) render(lastRender.results, lastRender.scopedOrFiltered, lastRender.collectionContext, lastRender.textPassState);
   }
 
   // ---------------------------------------------------------------------
@@ -2446,16 +2502,52 @@
   // only signal render() needs to show the remove-from-collection action
   // instead of threading a separate "are we in a collection" flag through
   // every call site.
-  function render(results, scopedOrFiltered, collectionContext) {
+  // Copy for an empty on-screen-text or spoken search. Those two passes are
+  // optional and off by default, so "no results" is ambiguous on its own:
+  // the library may hold no match, or the pass may simply never have run.
+  // /api/search_text answers that per source; this turns it into copy.
+  // Returns null when the generic empty state is the right one.
+  const TEXT_PASS_LABELS = {
+    ocr: { noun: "On-screen text", setting: "Read on-screen text" },
+    speech: { noun: "Speech", setting: "Transcribe speech" },
+  };
+
+  function textPassEmptyState(passState) {
+    if (!passState || !passState.source) return null;
+    const info = passState[passState.source];
+    const label = TEXT_PASS_LABELS[passState.source];
+    if (!info || !label) return null;
+    if (!info.indexed && !info.enabled) {
+      return '<div class="state"><div class="big">' + label.noun + ' is not indexed</div>' +
+             '<p>Brolly has not read this from your footage yet. Turn on “' + label.setting +
+             '” in Settings, then re-index. That run will take longer than usual while it catches up.</p></div>';
+    }
+    if (!info.enabled) {
+      // Switched off, but earlier runs left data behind: that data is still
+      // searchable, so this is a real "no match", with the caveat attached.
+      return '<div class="state"><div class="big">No matches</div>' +
+             '<p>“' + label.setting + '” is off, so only clips indexed before you turned it off are covered. ' +
+             'Turn it back on in Settings and re-index to search the rest.</p></div>';
+    }
+    return null;
+  }
+
+  function render(results, scopedOrFiltered, collectionContext, textPassState) {
     deactivateScrub();
     collectionContext = collectionContext || null;
+    textPassState = textPassState || null;
     facesViewOpen = false; // any standard grid replaces the faces view
-    lastRender = { results, scopedOrFiltered, collectionContext };
+    lastRender = { results, scopedOrFiltered, collectionContext, textPassState };
     $("rn").textContent = results.length + (results.length === 1 ? " clip" : " clips");
     if (!results.length) {
-      stage.innerHTML = scopedOrFiltered
-        ? '<div class="state"><div class="big">No matches in scope</div><p>Nothing matched inside the selected folder and filters. Try widening the folder or clearing a filter.</p></div>'
-        : '<div class="state"><div class="big">No matches</div><p>Try describing the scene differently.</p></div>';
+      // The pass-state message wins over the generic copy: "we never indexed
+      // this" is a more useful answer than "try different words".
+      const passEmpty = textPassEmptyState(textPassState);
+      stage.innerHTML = passEmpty
+        ? passEmpty
+        : (scopedOrFiltered
+          ? '<div class="state"><div class="big">No matches in scope</div><p>Nothing matched inside the selected folder and filters. Try widening the folder or clearing a filter.</p></div>'
+          : '<div class="state"><div class="big">No matches</div><p>Try describing the scene differently.</p></div>');
       return;
     }
     const grid = document.createElement("div");
@@ -4184,6 +4276,11 @@
       const data = await r.json();
       $("skipLongToggle").checked = !!data.skip_long;
       if (data.max_minutes) $("skipLongMinutes").value = data.max_minutes;
+      // The optional passes (on-screen text, speech). Both default to off,
+      // which is also what the markup ships unchecked, so a failed fetch
+      // leaves the panel honest rather than claiming a pass is on.
+      $("passOcrToggle").checked = !!data.ocr;
+      $("passSpeechToggle").checked = !!data.speech;
     } catch (e) { /* leave the defaults already in the markup */ }
     syncSkipLongMinutesState();
   }
@@ -4202,14 +4299,28 @@
     if (!minutes || minutes < 0.5) minutes = 0.5;
     $("skipLongMinutes").value = minutes;
     const skipLong = $("skipLongToggle").checked;
+    const ocr = $("passOcrToggle").checked;
+    const speech = $("passSpeechToggle").checked;
     try {
       const r = await fetch("/api/index_settings", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ skip_long: skipLong, max_minutes: minutes }),
+        body: JSON.stringify({
+          skip_long: skipLong, max_minutes: minutes, ocr: ocr, speech: speech,
+        }),
       });
       const res = await r.json().catch(() => ({}));
-      if (!r.ok || !res.ok) throw new Error(res.detail || "Could not save that setting");
-      toast("Saved. Re-index to apply.");
+      // The endpoint answers with the saved settings plus `persisted`, never
+      // an `ok` flag, so success is "the request worked and the file was
+      // written". Checking res.ok here would fail on every successful save.
+      if (!r.ok) throw new Error(res.detail || "Could not save that setting");
+      if (res.persisted === false) throw new Error("Applied for now, but could not be saved to disk");
+      // Turning a pass on means the next run has to catch up on the whole
+      // library, so say that rather than a bare "Saved".
+      toast(
+        (ocr || speech)
+          ? "Saved. Re-index to apply (extra indexing makes that run slower)."
+          : "Saved. Re-index to apply."
+      );
     } catch (e) { toast(e.message || "Could not save that setting"); }
   }
 
@@ -4430,6 +4541,8 @@
   // keystroke, so a save fires once the user is done editing.
   $("skipLongToggle").addEventListener("change", () => { syncSkipLongMinutesState(); saveIndexSettings(); });
   $("skipLongMinutes").addEventListener("change", saveIndexSettings);
+  $("passOcrToggle").addEventListener("change", saveIndexSettings);
+  $("passSpeechToggle").addEventListener("change", saveIndexSettings);
 
   $("selectModeBtn").onclick = toggleSelectMode;
   $("etFolder").onclick = () => triggerExport();

@@ -3,8 +3,8 @@
 Brolly finds your B-roll footage four ways, all from one search box on your Mac:
 
 - **Describe a scene** ("someone handing over a box", "boats on the river at night").
-- **Search on-screen text** (a booth name, a slide title, a product box).
-- **Search spoken words** (a phrase someone said on camera).
+- **Search on-screen text** (a booth name, a slide title, a product box). Optional, off by default.
+- **Search spoken words** (a phrase someone said on camera). Optional, off by default.
 - **Find a person** (enroll someone once from a few photos, then see every clip they appear in).
 
 You can also drop in a reference photo to find similar-looking clips. Everything runs on your Mac. Nothing is uploaded, there are no accounts, and there is no monthly cost.
@@ -15,9 +15,9 @@ You can also drop in a reference photo to find similar-looking clips. Everything
   machine with 32GB or more you can switch to the higher-quality `qwen8b`
   scene model (see "Good to know" below).
 - Free disk for the models (about **5GB** total: a few GB for scene search,
-  ~150MB for speech, ~330MB for faces) plus the search index. The index is
-  small next to the footage but grows with the size of your library, so leave
-  headroom for a large one.
+  ~330MB for faces, plus ~150MB for speech if you switch that pass on) and the
+  search index. The index is small next to the footage but grows with the size
+  of your library, so leave headroom for a large one.
 - macOS, and a few minutes for the one-time setup.
 
 ## One-time setup
@@ -46,13 +46,30 @@ You can also drop in a reference photo to find similar-looking clips. Everything
 ./brolly.sh index
 ```
 
-Indexing now does five things per clip: it learns the scene (for scene search),
-records basic details (length, date, resolution), reads any on-screen text,
-transcribes any speech, and detects faces (for People search). The first run
-downloads the models (a few GB for scene search, about 150MB for speech, about
-330MB for faces). This is the slow part, so a large library is an overnight
-job. It runs once; when you add new footage later, run it again (it skips
-clips it has already done) or press **Re-index** in the app.
+Indexing does three things per clip by default: it learns the scene (for scene
+search), records basic details (length, date, resolution), and detects faces
+(for People search). The first run downloads the models (a few GB for scene
+search, about 330MB for faces). This is the slow part, so a large library is an
+overnight job. It runs once; when you add new footage later, run it again (it
+skips clips it has already done) or press **Re-index** in the app.
+
+Two more passes are available but **off by default**, because both make
+indexing a lot slower: reading on-screen text, and transcribing speech. Turn
+either on under **Folder → Extra indexing** when you want to search for words
+that appear on screen or words that are spoken. From the command line, add
+`--ocr` or `--speech` to `./brolly.sh index` for a single run without changing
+the setting.
+
+Turning one on and re-indexing catches up on clips already in your library, so
+that run takes noticeably longer than usual. Turning one back off keeps
+everything it already found searchable, it just stops adding more.
+
+### Upgrading an existing library
+
+If you indexed with an older version, on-screen text and transcripts you
+already have stay searchable, and nothing is deleted. New clips simply stop
+gaining them until you switch the pass on under **Folder → Extra indexing**.
+If you want the old behavior back, turn both on and re-index once.
 
 ### Indexing more than one folder
 
@@ -273,9 +290,11 @@ Exports go to `~/broll-exports` by default (change it with `BROLL_EXPORT_DIR`).
 - **"command not found: brew"** during setup: install Homebrew (step 1 above).
 - **Setup fails on PyTorch or Python**: it pins Python 3.12 on purpose, because
   newer Python breaks PyTorch. Let setup finish each step.
-- **On-screen-text or spoken search finds nothing**: those come from the indexing
-  passes. Run `./brolly.sh index` (or press Re-index) so on-screen text and
-  transcripts are recorded, then search again.
+- **On-screen-text or spoken search finds nothing**: both passes are off by
+  default because they are slow. Turn the one you want on under **Folder →
+  Extra indexing**, then run `./brolly.sh index` (or press Re-index) and search
+  again. The app tells you which case you are in: it says the pass is not
+  indexed when it has never run, and plain "no matches" when it has.
 - **A person search finds nothing or misses clips**: make sure indexing has run
   since the People feature was added (faces are recorded at index time). Then
   try Loose match, or enroll the same name again with a few more, clearer

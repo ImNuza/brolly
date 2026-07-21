@@ -37,7 +37,7 @@ from sentrysearch.highlights import SCORING_METHODS, rank_highlights
 from sentrysearch.local_embedder import LocalEmbedder
 from sentrysearch.store import SentryStore
 
-from webui import capcut, heal, indexer_extra, relink, sidecar
+from webui import capcut, heal, index_settings, indexer_extra, relink, sidecar
 from webui.faces import CLUSTER_THRESHOLDS, FACE_CLUSTER_THRESHOLD, cluster_faces
 
 
@@ -102,59 +102,29 @@ FOOTAGE_ROOTS = _load_footage_roots()
 # always mirrors the first tracked folder and is kept in sync on every change.
 FOOTAGE_ROOT = FOOTAGE_ROOTS[0]
 
-# --- Indexing length limit ("skip long videos") --------------------------
-# The user can tell Brolly not to index anything longer than N minutes (long
-# interviews, full recordings, ...) so the library stays full of short, usable
-# B-roll. Persisted as JSON next to the sidecar DB, the same place the folder
-# list lives, so the choice survives a restart. Defaults to ON at 3 minutes.
-# A clip the user later chooses to "add anyway" is force-indexed regardless of
-# this limit (tracked in the sidecar's force_index table).
-INDEX_SETTINGS_FILE = ROOTS_FILE.parent / "index_settings.json"
-_DEFAULT_INDEX_SETTINGS = {"skip_long": True, "max_minutes": 3.0}
-
-
-def _load_index_settings() -> dict:
-    """Read the skip-long-videos settings, tolerant of a missing/corrupt file.
-
-    Any parse failure or out-of-range value falls back to the default (ON,
-    3 minutes) rather than wedging startup, matching _load_footage_roots.
-    """
-    settings = dict(_DEFAULT_INDEX_SETTINGS)
-    try:
-        raw = json.loads(INDEX_SETTINGS_FILE.read_text())
-        if isinstance(raw, dict):
-            if isinstance(raw.get("skip_long"), bool):
-                settings["skip_long"] = raw["skip_long"]
-            mm = raw.get("max_minutes")
-            if isinstance(mm, (int, float)) and not isinstance(mm, bool) and mm > 0:
-                settings["max_minutes"] = float(mm)
-    except (OSError, ValueError, TypeError):
-        pass
-    return settings
-
-
-def _save_index_settings(settings: dict) -> bool:
-    try:
-        INDEX_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        INDEX_SETTINGS_FILE.write_text(json.dumps(settings, indent=2))
-        return True
-    except OSError:
-        return False
-
-
-INDEX_SETTINGS = _load_index_settings()
+# --- Indexing preferences ------------------------------------------------
+# Two things live here: the "skip long videos" length limit, and which of the
+# optional index passes (on-screen text, speech) run at all. Both are stored
+# in one JSON file next to the sidecar DB, the same place the folder list
+# lives, so the choices survive a restart.
+#
+# The load/save/interpret logic is in webui.index_settings, not here, because
+# the command-line pass has to honor the same stored choice and must be able
+# to read it without importing this module. See that module for the defaults
+# and for why the two passes default to off.
+#
+# INDEX_SETTINGS caches the file at import time (the server re-reads it on
+# every POST to /api/index_settings, so the cache is never stale in a running
+# process). A clip the user later chooses to "add anyway" is force-indexed
+# regardless of the length limit (tracked in the sidecar's force_index table).
+INDEX_SETTINGS = index_settings.load()
 
 
 def _max_index_seconds() -> float:
-    """The active length limit in seconds, or 0.0 when the feature is off.
+    """The active length limit in seconds, or 0.0 when the feature is off."""
+    return index_settings.max_index_seconds(INDEX_SETTINGS)
 
-    0.0 is the "no limit" sentinel every indexer stage (and the sentrysearch
-    CLI's --max-duration) already understands, so callers can pass it straight
-    through without a separate on/off flag.
-    """
-    if not INDEX_SETTINGS.get("skip_long"):
-        return 0.0
-    return float(INDEX_SETTINGS.get("max_minutes", 0) or 0) * 60.0
+
 CACHE_DIR = Path(
     os.environ.get("BROLL_CACHE", str(Path.home() / ".sentrysearch" / "webui_cache"))
 )
@@ -1387,34 +1357,50 @@ def remove_footage(body: FootageBody) -> dict:
     }
 
 
-# --- Skip-long-videos: settings, skipped list, add-anyway ----------------
+# --- Indexing preferences: length limit, optional passes, add-anyway -----
 
 
 class IndexSettingsBody(BaseModel):
     skip_long: bool
     max_minutes: float
+    # The optional index passes. Omitted rather than required so a caller
+    # that only wants to change the length limit does not have to restate
+    # them, and, more importantly, cannot silently turn a pass off by leaving
+    # it out of the payload. None means "leave this one as it is".
+    ocr: bool | None = None
+    speech: bool | None = None
 
 
 @app.get("/api/index_settings")
 def get_index_settings() -> dict:
-    """Current skip-long-videos settings: {skip_long, max_minutes}."""
+    """Current indexing preferences: {skip_long, max_minutes, ocr, speech}."""
     return dict(INDEX_SETTINGS)
 
 
 @app.post("/api/index_settings")
 def set_index_settings(body: IndexSettingsBody) -> dict:
-    """Save the skip-long-videos settings. Takes effect on the next re-index.
+    """Save the indexing preferences. Takes effect on the next re-index.
 
     max_minutes is clamped to a sane floor (0.5 min) so a stray 0 or negative
     value can never mean "skip everything"; there is no hard ceiling since a
     very large value simply behaves like the feature being off.
+
+    An omitted pass flag keeps its current value (see IndexSettingsBody), so
+    a partial update never switches an expensive pass off by accident.
     """
     global INDEX_SETTINGS
     minutes = body.max_minutes
     if not isinstance(minutes, (int, float)) or minutes < 0.5:
         minutes = 0.5
-    INDEX_SETTINGS = {"skip_long": bool(body.skip_long), "max_minutes": float(minutes)}
-    persisted = _save_index_settings(INDEX_SETTINGS)
+    updated = {
+        "skip_long": bool(body.skip_long),
+        "max_minutes": float(minutes),
+    }
+    for name in index_settings.OPTIONAL_PASSES:
+        given = getattr(body, name)
+        updated[name] = bool(INDEX_SETTINGS.get(name)) if given is None else bool(given)
+    INDEX_SETTINGS = updated
+    persisted = index_settings.save(INDEX_SETTINGS)
     return {**INDEX_SETTINGS, "persisted": persisted}
 
 
@@ -1798,9 +1784,23 @@ def search_text(
             detail=f"source must be one of {_TEXT_SEARCH_SOURCES}",
         )
 
+    # OCR and speech are optional passes, so an empty result set is ambiguous
+    # on its own: the library may hold no match, or that pass may simply never
+    # have run. Report both facts per queried source so the UI can tell the
+    # user which it is instead of showing a bare "no results". Computed for
+    # the queried source only (or both, when the caller did not narrow it),
+    # and carried on every return so callers never have to guard for the key.
+    passes = {
+        name: {
+            "enabled": bool(INDEX_SETTINGS.get(name)),
+            "indexed": sidecar.has_segments(name),
+        }
+        for name in ((source,) if source else _TEXT_SEARCH_SOURCES)
+    }
+
     q = (q or "").strip()
     if not q:
-        return {"query": q, "results": []}
+        return {"query": q, "source": source, "results": [], "passes": passes}
 
     folder = (folder or "").strip() or None
     filters_active = bool(
@@ -1818,7 +1818,7 @@ def search_text(
     ]
 
     results = _group_segments_by_file(passing_segments)[:n]
-    return {"query": q, "source": source, "results": results}
+    return {"query": q, "source": source, "results": results, "passes": passes}
 
 
 def _merge_face_spans(detections: list[tuple[float, float]]) -> list[dict]:
@@ -3341,6 +3341,10 @@ def status() -> dict:
         "sidecar": sidecar.counts(),
         "faces": sidecar.face_counts(),
         "reindex": state.reindex_status,
+        # Which optional passes are currently on, so the progress stepper can
+        # size itself to the stages a run will actually execute instead of a
+        # hard-coded five.
+        "index_passes": index_settings.enabled_passes(INDEX_SETTINGS),
         "idle_unload": _idle_block(),
         # Folder renames this server followed automatically, so the page can
         # mention it once -- the user's one chance to notice a wrong guess.
@@ -3385,11 +3389,17 @@ def _run_ocr_stage(max_seconds: float = 0.0, force_paths: set[str] | None = None
     def _on_progress(stage: str, done: int, total: int) -> None:
         state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
 
-    for root in _connected_roots():
-        indexer_extra.run_ocr(
-            root, progress_cb=_on_progress,
-            max_seconds=max_seconds, force_paths=force_paths,
-        )
+    try:
+        for root in _connected_roots():
+            indexer_extra.run_ocr(
+                root, progress_cb=_on_progress,
+                max_seconds=max_seconds, force_paths=force_paths,
+            )
+    except ImportError as exc:
+        # The recognizer itself is missing, so every clip would fail the same
+        # way. Report it once and let the remaining stages run rather than
+        # failing the whole re-index over one optional pass.
+        print(f"[webui] OCR pass unavailable: {exc}")
 
 
 def _run_speech_stage(max_seconds: float = 0.0, force_paths: set[str] | None = None) -> None:
@@ -3406,11 +3416,16 @@ def _run_speech_stage(max_seconds: float = 0.0, force_paths: set[str] | None = N
     def _on_progress(stage: str, done: int, total: int) -> None:
         state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
 
-    for root in _connected_roots():
-        indexer_extra.run_speech(
-            root, progress_cb=_on_progress,
-            max_seconds=max_seconds, force_paths=force_paths,
-        )
+    try:
+        for root in _connected_roots():
+            indexer_extra.run_speech(
+                root, progress_cb=_on_progress,
+                max_seconds=max_seconds, force_paths=force_paths,
+            )
+    except ImportError as exc:
+        # Missing whisper binding. Same policy as the OCR stage: report once,
+        # keep the rest of the re-index going.
+        print(f"[webui] speech pass unavailable: {exc}")
 
 
 def _run_faces_stage(max_seconds: float = 0.0, force_paths: set[str] | None = None) -> None:
@@ -3506,6 +3521,16 @@ def _run_reindex() -> None:
             # their own gate, and a force-added clip is indexed regardless.
             max_seconds = _max_index_seconds()
             force_paths = set(sidecar.list_force_index())
+            # Which optional passes this run will execute, also read once, for
+            # the same reason: a toggle flipped mid-run must not change the
+            # stages of a run already in flight (the progress stepper is sized
+            # from this at the moment the run starts). Changing a preference
+            # takes effect on the next run.
+            passes = index_settings.enabled_passes(INDEX_SETTINGS)
+            # Publish what THIS run locked in, so the progress stepper sizes
+            # itself to the stages actually queued rather than to the live
+            # preference (which the user may flip while the run is going).
+            state.reindex_status["passes"] = dict(passes)
 
             # Reconnect before cleaning: a renamed root is followed whole, then
             # renamed/moved clips are matched back to their records, and only
@@ -3668,9 +3693,22 @@ def _run_reindex() -> None:
                 # folder simply contributes nothing. Order matters: metadata
                 # before the others, so each later pass's clip already has its
                 # files row instead of needing to insert one of its own.
+                #
+                # OCR and speech are optional and off by default: both scale
+                # with total footage duration and dominate a run's wall clock.
+                # The gate is here, in the orchestrator, and deliberately NOT
+                # inside run_ocr/run_speech. Those passes are incremental
+                # against the sidecar's ocr_done/speech_done marks, which they
+                # set only after actually processing a file, so a pass that is
+                # never called leaves every clip unmarked and backfills the
+                # whole library the first time it is switched on. Gating inside
+                # the pass would risk some later edit marking a file done on
+                # the skip path and silently breaking that backfill.
                 _run_metadata_stage()
-                _run_ocr_stage()
-                _run_speech_stage()
+                if passes["ocr"]:
+                    _run_ocr_stage()
+                if passes["speech"]:
+                    _run_speech_stage()
                 _run_faces_stage()
                 if ok_count == n:
                     state.reindex_status.update(message="done")

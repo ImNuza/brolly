@@ -3,6 +3,8 @@
 # Usage:
 #   ./brolly.sh setup            Install deps (uv, Python 3.12, ffmpeg, PyTorch) once
 #   ./brolly.sh index [FOLDER]   Index footage (uses brolly.conf if FOLDER is omitted)
+#                                Add --ocr / --speech to also run those optional
+#                                passes for this run (both default to off)
 #   ./brolly.sh start            Launch the web UI and open the browser
 set -euo pipefail
 
@@ -66,7 +68,32 @@ case "${1:-help}" in
   index)
     ensure_uv
     export_model_cache
-    FOOTAGE="${2:-${BROLL_FOOTAGE:-}}"
+    # The folder and the optional-pass flags can come in any order, so scan
+    # rather than assuming $2 is the folder. Flags are passed straight through
+    # to indexer_extra, which owns the stored-preference fallback.
+    shift
+    FOOTAGE=""
+    PASS_FLAGS=()
+    for arg in "$@"; do
+      case "$arg" in
+        --ocr|--no-ocr|--speech|--no-speech)
+          PASS_FLAGS+=("$arg")
+          ;;
+        -*)
+          echo "Unknown option: $arg"
+          echo "Usage: ./brolly.sh index [FOLDER] [--ocr|--no-ocr] [--speech|--no-speech]"
+          exit 1
+          ;;
+        *)
+          if [ -n "$FOOTAGE" ]; then
+            echo "Unexpected extra argument: $arg"
+            exit 1
+          fi
+          FOOTAGE="$arg"
+          ;;
+      esac
+    done
+    FOOTAGE="${FOOTAGE:-${BROLL_FOOTAGE:-}}"
     if [ -z "$FOOTAGE" ]; then
       echo "No footage folder set. Either edit brolly.conf (BROLL_FOOTAGE) or run:"
       echo "  ./brolly.sh index /path/to/your/footage"
@@ -79,8 +106,12 @@ case "${1:-help}" in
     fi
     echo "Indexing $FOOTAGE with model $MODEL (first run downloads the model)..."
     "$UV" run --extra local --extra webui sentrysearch index "$FOOTAGE" --model "$MODEL"
-    echo "Recording clip metadata, on-screen text, transcripts, and faces..."
-    "$UV" run --extra local --extra webui python -m webui.indexer_extra "$FOOTAGE"
+    # indexer_extra prints which passes it will run, so this stays generic:
+    # on-screen text and transcripts are optional and often off.
+    echo "Recording clip details and faces..."
+    # ${ARR[@]+"${ARR[@]}"} so an empty array is not an unbound-variable error
+    # under `set -u` on the bash 3.2 that ships with macOS.
+    "$UV" run --extra local --extra webui python -m webui.indexer_extra "$FOOTAGE" ${PASS_FLAGS[@]+"${PASS_FLAGS[@]}"}
     ;;
   start)
     ensure_uv
@@ -101,6 +132,8 @@ case "${1:-help}" in
     echo "Usage:"
     echo "  ./brolly.sh setup            One-time: install uv, Python 3.12, ffmpeg, and dependencies"
     echo "  ./brolly.sh index [FOLDER]   Index footage (uses brolly.conf if FOLDER is omitted)"
+    echo "                               --ocr / --speech also run those optional passes"
+    echo "                               for this run; both are off by default"
     echo "  ./brolly.sh start            Launch the web UI and open the browser"
     ;;
 esac

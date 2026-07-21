@@ -1540,6 +1540,27 @@ def counts() -> dict:
         con.close()
 
 
+def has_segments(source: str) -> bool:
+    """Whether any segment from *source* has ever been stored.
+
+    The question behind an empty text-search result: is this library simply
+    missing a match, or has that pass never run at all? OCR and speech are
+    optional passes, so "no results" alone cannot tell the user which it is.
+
+    Deliberately an EXISTS rather than a count: it stops at the first row
+    instead of walking the table, so the answer stays cheap on a large
+    library where counts() would not be.
+    """
+    con = connect()
+    try:
+        row = con.execute(
+            "SELECT EXISTS(SELECT 1 FROM segments WHERE source = ?)", (source,)
+        ).fetchone()
+        return bool(row[0])
+    finally:
+        con.close()
+
+
 # --- Collections and favorites ----------------------------------------------
 #
 # Local, durable user data: named collections the user gathers clips into,

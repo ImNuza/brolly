@@ -46,10 +46,19 @@ from pathlib import Path
 from shutil import which
 
 import numpy as np
-from ocrmac import ocrmac
-from pywhispercpp.model import Model
 
-from webui import fingerprint, sidecar
+from webui import fingerprint, index_settings, sidecar
+
+# The OCR and speech passes are optional and default to off, so a typical run
+# uses neither of these. Both are therefore imported on first use rather than
+# at module import: pywhispercpp in particular is not cheap to import, and a
+# run that never transcribes anything should not pay for it.
+#
+# They stay module-level names (set by the loaders below) rather than plain
+# local imports inside the passes, because that is the seam the tests
+# monkeypatch to swap in fakes and never touch real Vision or whisper.cpp.
+ocrmac = None
+Model = None
 
 VIDEO_EXTENSIONS = (".mp4", ".mov")
 
@@ -349,6 +358,35 @@ def _extract_frame_at(
     return out_path.exists()
 
 
+def _load_ocrmac():
+    """Import ocrmac on first use and cache it in the module global.
+
+    Called from the recognition path rather than at module import, so a run
+    with the OCR pass off (the default) never pays for the Vision bindings.
+    Cheap after the first call: one global check. An ImportError here means
+    the dependency is missing, and callers deliberately let it propagate out
+    of the whole pass instead of treating it as a per-file failure, so a
+    missing dependency is reported once rather than once per clip.
+    """
+    global ocrmac
+    if ocrmac is None:
+        from ocrmac import ocrmac as _ocrmac
+
+        ocrmac = _ocrmac
+    return ocrmac
+
+
+def _load_whisper_model_class():
+    """Import pywhispercpp's Model on first use and cache it in the module
+    global. Same rationale and same ImportError contract as _load_ocrmac."""
+    global Model
+    if Model is None:
+        from pywhispercpp.model import Model as _Model
+
+        Model = _Model
+    return Model
+
+
 def _recognize_frame_text(frame_path: Path) -> str:
     """Run Apple Vision on *frame_path* and return the joined recognized text.
 
@@ -359,7 +397,7 @@ def _recognize_frame_text(frame_path: Path) -> str:
     frame; run_ocr strips and empty-checks the result. This thin wrapper is
     also the seam tests monkeypatch to avoid depending on real Vision output.
     """
-    results = ocrmac.OCR(str(frame_path)).recognize()
+    results = _load_ocrmac().OCR(str(frame_path)).recognize()
     pieces = [text for text, _confidence, _bbox in results]
     return " ".join(pieces)
 
@@ -604,6 +642,12 @@ def run_ocr(
                     # the run() pass already recorded for this file.
                     sidecar.upsert_file(resolved)
                 sidecar.mark_ocr_done(resolved)
+            except ImportError:
+                # A missing recognizer is not a bad clip: every remaining file
+                # would fail the same way, and swallowing it here would report
+                # one broken dependency as hundreds of broken clips. Let it out
+                # of the whole pass so the caller reports it once.
+                raise
             except Exception as exc:  # noqa: BLE001
                 # Same resilience philosophy as run(): one unreadable or
                 # unrecognizable file must not abort the rest of the OCR
@@ -772,7 +816,7 @@ def run_speech(
                         progress_cb(stage="speech", done=done, total=total)
                     continue
                 if model is None:
-                    model = Model(_whisper_model_name())
+                    model = _load_whisper_model_class()(_whisper_model_name())
                 _transcribe_file(model, path, resolved)
                 if not sidecar.has_file(resolved):
                     # Bare row so mark_speech_done (an UPDATE) has something
@@ -780,6 +824,10 @@ def run_speech(
                     # metadata or OCR text run()/run_ocr() already recorded.
                     sidecar.upsert_file(resolved)
                 sidecar.mark_speech_done(resolved)
+            except ImportError:
+                # Missing whisper binding, not a bad clip. See run_ocr: let it
+                # out of the pass so it is reported once, not once per file.
+                raise
             except Exception as exc:  # noqa: BLE001
                 # Same resilience philosophy as run()/run_ocr(): one
                 # unreadable or untranscribable file must not abort the rest
@@ -978,10 +1026,51 @@ def run_faces(
     return {"done": done, "total": total, "failed": failed}
 
 
+def _parse_pass_flags(argv: list[str]) -> tuple[str, dict]:
+    """Split *argv* into the footage root and the optional-pass choices.
+
+    Accepts --ocr/--no-ocr and --speech/--no-speech in any position. A pass
+    with no flag falls back to the stored preference (webui.index_settings),
+    which is the same choice the Settings panel writes, so the command line
+    and the web app cannot drift. An explicit flag wins for this run only and
+    never writes back to the stored preference.
+
+    Raises SystemExit(1) on an unknown option or a missing/duplicated root,
+    so a typo cannot be mistaken for a footage folder name.
+    """
+    root = None
+    overrides: dict = {}
+    for arg in argv:
+        if arg.startswith("--"):
+            name = arg[2:]
+            enabled = True
+            if name.startswith("no-"):
+                name, enabled = name[3:], False
+            if name not in index_settings.OPTIONAL_PASSES:
+                print(f"Unknown option: {arg}", file=sys.stderr)
+                raise SystemExit(1)
+            overrides[name] = enabled
+        elif root is None:
+            root = arg
+        else:
+            print(f"Unexpected extra argument: {arg}", file=sys.stderr)
+            raise SystemExit(1)
+
+    if root is None:
+        print(
+            "Usage: python -m webui.indexer_extra <footage_root> "
+            "[--ocr|--no-ocr] [--speech|--no-speech]"
+        )
+        raise SystemExit(1)
+
+    passes = index_settings.enabled_passes(index_settings.load())
+    passes.update(overrides)
+    return root, passes
+
+
 def main(argv: list[str]) -> None:
-    """Run every pass this module owns against *argv[0]* (the footage root):
-    metadata, then on-screen text (OCR), then transcripts, then faces, in
-    that order.
+    """Run this module's passes against the footage root in *argv*: metadata,
+    then on-screen text (OCR), then transcripts, then faces, in that order.
 
     This is the entry point for `python -m webui.indexer_extra <root>`, so a
     command-line index is complete without a caller having to invoke each
@@ -993,11 +1082,24 @@ def main(argv: list[str]) -> None:
     not any files in that pass failed, so a caller scanning the output can
     always see each stage's outcome at a glance rather than only when
     something went wrong.
+
+    Metadata and faces always run. OCR and speech are optional and off by
+    default (see _parse_pass_flags), so the planned passes are printed up
+    front: a run that skips the two slow stages should say so, rather than
+    leaving the user wondering why it finished early.
     """
-    if len(argv) != 1:
-        print("Usage: python -m webui.indexer_extra <footage_root>")
-        raise SystemExit(1)
-    root = argv[0]
+    root, passes = _parse_pass_flags(argv)
+
+    planned = ["metadata"]
+    planned += [name for name in index_settings.OPTIONAL_PASSES if passes[name]]
+    planned.append("faces")
+    print(f"[indexer_extra] passes: {', '.join(planned)}")
+    skipped = [name for name in index_settings.OPTIONAL_PASSES if not passes[name]]
+    if skipped:
+        print(
+            f"[indexer_extra] skipping: {', '.join(skipped)} "
+            "(enable in Settings, or pass --ocr / --speech)"
+        )
 
     def _print_progress(stage: str, done: int, total: int) -> None:
         print(f"[{stage}] {done}/{total}")
@@ -1013,11 +1115,21 @@ def main(argv: list[str]) -> None:
     result = run(root, progress_cb=_print_progress)
     _print_summary("metadata", result)
 
-    ocr_result = run_ocr(root, progress_cb=_print_progress)
-    _print_summary("ocr", ocr_result)
+    # An optional pass whose dependency is missing aborts that pass only (see
+    # run_ocr/run_speech on why ImportError is not swallowed per file); the
+    # remaining passes still run, so one missing binding never costs a whole
+    # command-line index.
+    if passes["ocr"]:
+        try:
+            _print_summary("ocr", run_ocr(root, progress_cb=_print_progress))
+        except ImportError as exc:
+            print(f"[indexer_extra] ocr unavailable, skipping: {exc}", file=sys.stderr)
 
-    speech_result = run_speech(root, progress_cb=_print_progress)
-    _print_summary("speech", speech_result)
+    if passes["speech"]:
+        try:
+            _print_summary("speech", run_speech(root, progress_cb=_print_progress))
+        except ImportError as exc:
+            print(f"[indexer_extra] speech unavailable, skipping: {exc}", file=sys.stderr)
 
     faces_result = run_faces(root, progress_cb=_print_progress)
     _print_summary("faces", faces_result)
