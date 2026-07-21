@@ -8,8 +8,8 @@ lands nothing. Verified empirically with a native drop-target inspector;
 see the PR discussion for the pasteboard dumps.
 
 So the page calls ``POST /api/shelf`` when a card drag ends off the Brolly
-page, and the server spawns this script. It puts a real
-``file://`` URL on a real ``NSDraggingSession``, byte-for-byte what a drag
+page, and the server spawns this script. It puts one or more real
+``file://`` URLs on a single ``NSDraggingSession``, byte-for-byte what a drag
 from Finder looks like, which CapCut (and everything else) accepts.
 
 Two modes, decided at runtime:
@@ -17,22 +17,35 @@ Two modes, decided at runtime:
 * **auto**, if this process may post mouse events (macOS Accessibility,
   checked with ``CGPreflightPostEventAccess``) AND the window under the
   release point belongs to a known video editor, a tiny dot appears at the
-  release point and a synthetic mouse drags the clip in and drops it. The
-  gesture "drag from Brolly into CapCut" simply works, ~1s. The editor
+  release point and a synthetic mouse drags the clips in and drops them, the
+  whole set riding one session. The gesture "drag from Brolly into CapCut"
+  simply works, ~1s. The editor
   allowlist is a safety gate: the robot must never auto-drop into an
   arbitrary app (a Finder Move could relocate the original; Mail/Slack could
   attach or send it), so anything not on the list falls back to the card.
 * **card**, a small floating card appears at the release point; one short
-  manual drag from it finishes the hand-off. No permissions needed, and it
-  works into any app the user chooses.
+  manual drag from it finishes the hand-off for the whole set. No permissions
+  needed, and it works into any app the user chooses.
 
 Environment contract (set by /api/shelf):
-  SHELF_FILE   absolute path to the clip (already validated by the server)
+  SHELF_FILES  JSON array of absolute clip paths (already validated by the
+               server), e.g. ["/vol/a.mp4", "/vol/b.mp4"]. When it parses to
+               a non-empty array this is the set handed off and it WINS over
+               SHELF_FILE; one ``NSDraggingSession`` carries every path, and
+               the drag image stacks their icons. Non-string entries are
+               ignored; order is preserved.
+  SHELF_FILE   absolute path to a single clip: the backward-compatible
+               1-element form the server may still send for single-clip
+               drags. Used only when SHELF_FILES is absent, empty, malformed
+               JSON, a non-list, or has no string entries. If neither yields
+               a usable path the process logs event="error" and exits 1.
   SHELF_X/Y    screen point, top-left origin, where the user released (the
                server reads the OS cursor, so this is right even when the
                browser's own coordinates are not, e.g. across two displays
                with different pixel densities)
-  SHELF_LABEL  text shown on the card (defaults to the file name)
+  SHELF_LABEL  text shown on the card. Overrides the default, which is the
+               sole clip's file name for one file, or "N clips" (e.g.
+               "4 clips") for several.
   SHELF_AUTO   "0" to never attempt the automatic finish (default: attempt
                when the process is trusted to post events)
 
@@ -76,15 +89,53 @@ from Foundation import NSObject, NSTimer, NSURL
 from PyObjCTools import AppHelper
 import Quartz
 
-FILE = os.environ["SHELF_FILE"]
+
+def _parse_files(files_env: str | None, file_env: str | None) -> list[str]:
+    """Resolve the ordered list of absolute paths to hand off.
+
+    SHELF_FILES (a JSON array) wins whenever it parses to a list with at least
+    one string entry; that is the multi-clip contract. SHELF_FILE is the older
+    single-clip form, kept so the server can keep sending one bare path for a
+    lone clip. It is the fallback, used when SHELF_FILES is absent, malformed
+    JSON, an empty array, a non-list, or a list with no string entries. Kept a
+    pure function (no env reads, no logging) so the precedence is unit-testable
+    without AppKit; an empty return is the signal ``main`` turns into a logged
+    error and a non-zero exit."""
+    if files_env:
+        try:
+            parsed = json.loads(files_env)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, list):
+            paths = [p for p in parsed if isinstance(p, str) and p]
+            if paths:
+                return paths
+    if file_env:
+        return [file_env]
+    return []
+
+
+def _derive_label(files: list[str], explicit: str | None) -> str:
+    """Text for the card. An explicit SHELF_LABEL always wins. Otherwise a
+    single clip shows its file name and a multi-clip set shows "N clips", so
+    the card stays readable no matter how many rode along."""
+    if explicit:
+        return explicit
+    if len(files) == 1:
+        return os.path.basename(files[0])
+    return f"{len(files)} clips"
+
+
+FILES = _parse_files(os.environ.get("SHELF_FILES"), os.environ.get("SHELF_FILE"))
 DROP_X = float(os.environ["SHELF_X"])
 DROP_Y = float(os.environ["SHELF_Y"])
-LABEL = os.environ.get("SHELF_LABEL") or os.path.basename(FILE)
+LABEL = _derive_label(FILES, os.environ.get("SHELF_LABEL"))
 AUTO_OK = os.environ.get("SHELF_AUTO", "1") != "0"
 
 CHIP_W, CHIP_H = 224, 56
 DOT_R = 14  # half-size of the auto-mode dot window
 EXPIRE_SECONDS = 300  # matches the documented cross-Space "the card waits" flow
+STACK_OFFSET = 6  # per-clip drag-image shift for a multi-clip stack; see _stack_offset
 
 # Brolly's brand accent (#ff6a2b), so the native dot/card read as part of the
 # app the clip was dragged from rather than a stray OS element. Also avoids
@@ -271,10 +322,19 @@ def _is_editor(owner: str | None) -> bool:
     return owner is not None and any(k in owner for k in EDITOR_ALLOWLIST)
 
 
+def _stack_offset(index: int) -> tuple[float, float]:
+    """(dx, dy) shift for the drag image of the index-th clip in a multi-clip
+    hand-off. Each icon sits STACK_OFFSET points right and down from the one
+    before it; HandoffView is unflipped (bottom-left origin) so "down" is a
+    negative y. Index 0, and so any single-clip drag, sits right on the cursor,
+    which keeps the common one-file path looking exactly as it did before."""
+    return (index * STACK_OFFSET, -index * STACK_OFFSET)
+
+
 class HandoffView(NSView):
     """The drag surface. A mouse press-and-move on it begins a native drag
-    session carrying the real file URL. Shared by both the auto-mode dot and
-    the visible card."""
+    session carrying one or more real file URLs. Shared by both the auto-mode
+    dot and the visible card."""
 
     def initWithFrame_(self, frame):
         self = objc.super(HandoffView, self).initWithFrame_(frame)
@@ -294,19 +354,31 @@ class HandoffView(NSView):
         self._armed = False
         # The footage lives on an external drive that can unmount between the
         # POST and this drag (a 5-minute card window is plenty of time). Never
-        # drag a dead file:// URL; CapCut would import a broken reference.
-        if not os.path.exists(FILE):
-            log(event="drag-abort-file-missing", file=FILE)
+        # drag a dead file:// URL; an editor would import a broken reference.
+        # With a set, drop the clips that vanished and hand off whatever still
+        # exists; only abort when the whole set is gone.
+        live = [f for f in FILES if os.path.exists(f)]
+        if not live:
+            log(event="drag-abort-file-missing", count=len(FILES))
             return
-        url = NSURL.fileURLWithPath_(FILE)
         from AppKit import NSDraggingItem
 
-        item = NSDraggingItem.alloc().initWithPasteboardWriter_(url)
-        icon = NSWorkspace.sharedWorkspace().iconForFile_(FILE)
         pt = self.convertPoint_fromView_(event.locationInWindow(), None)
-        item.setDraggingFrame_contents_(NSMakeRect(pt.x - 24, pt.y - 24, 48, 48), icon)
-        self.beginDraggingSessionWithItems_event_source_([item], event, self)
-        log(event="session-began")
+        items = []
+        for i, path in enumerate(live):
+            # One NSDraggingItem per file, each with its own NSURL pasteboard
+            # writer, cascaded by a small per-item offset so the session's drag
+            # image reads as a stack of cards rather than a single icon.
+            url = NSURL.fileURLWithPath_(path)
+            item = NSDraggingItem.alloc().initWithPasteboardWriter_(url)
+            icon = NSWorkspace.sharedWorkspace().iconForFile_(path)
+            dx, dy = _stack_offset(i)
+            item.setDraggingFrame_contents_(
+                NSMakeRect(pt.x - 24 + dx, pt.y - 24 + dy, 48, 48), icon
+            )
+            items.append(item)
+        self.beginDraggingSessionWithItems_event_source_(items, event, self)
+        log(event="session-began", count=len(items))
         if self.on_session_began:
             self.on_session_began()
 
@@ -462,6 +534,7 @@ class Controller(NSObject):
         editor = _is_editor(owner)
         log(
             event="start",
+            count=len(FILES),
             auto_env=AUTO_OK,
             trusted=trusted,
             target=owner,
@@ -606,8 +679,11 @@ def main():
     if not (math.isfinite(DROP_X) and math.isfinite(DROP_Y)):
         log(event="error", error="non-finite drop point", x=DROP_X, y=DROP_Y)
         sys.exit(1)
-    if not os.path.exists(FILE):
-        log(event="error", error="file does not exist", file=FILE)
+    if not FILES:
+        log(event="error", error="no file to hand off", count=0)
+        sys.exit(1)
+    if not any(os.path.exists(f) for f in FILES):
+        log(event="error", error="no file exists", count=len(FILES))
         sys.exit(1)
     signal.signal(signal.SIGTERM, _release_button_and_exit)
     app = NSApplication.sharedApplication()

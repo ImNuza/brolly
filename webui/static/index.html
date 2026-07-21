@@ -480,6 +480,35 @@
   .set-hint { font-size: 12px; color: var(--muted); }
   .set-hint b { color: var(--text); font-weight: 500; }
 
+  /* Idle-unload setting inside the Settings card: a toggle switch, a duration
+     picker, and a live countdown to when the resident model is dropped. */
+  .set-idle { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+  .idle-toggle { display: flex; align-items: center; gap: 11px; cursor: pointer; user-select: none; }
+  .idle-toggle input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .idle-switch {
+    position: relative; flex: none; width: 40px; height: 23px; border-radius: 999px;
+    background: var(--bg-3); border: 1px solid var(--line-2);
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }
+  .idle-switch::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 17px; height: 17px;
+    border-radius: 50%; background: var(--muted); transition: transform 0.15s ease, background 0.15s ease;
+  }
+  .idle-toggle input:checked + .idle-switch { background: var(--accent); border-color: transparent; }
+  .idle-toggle input:checked + .idle-switch::after { transform: translateX(17px); background: #1a0d05; }
+  .idle-toggle input:focus-visible + .idle-switch { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .idle-label { font-size: 13.5px; color: var(--text); }
+  .idle-row { display: flex; align-items: center; gap: 10px; margin-top: 13px; transition: opacity 0.15s ease; }
+  .idle-row.disabled { opacity: 0.4; pointer-events: none; }
+  .idle-row label { font-size: 12.5px; color: var(--muted); }
+  .idle-timeout {
+    font-family: var(--mono); font-size: 12px; color: var(--text); background: var(--bg-3);
+    border: 1px solid var(--line-2); border-radius: 8px; padding: 5px 10px; cursor: pointer;
+  }
+  .idle-timeout:focus { border-color: var(--accent); outline: none; }
+  .idle-status { margin-top: 12px; font-size: 12.5px; color: var(--muted); min-height: 1.2em; }
+  .idle-status b { color: var(--accent-2); font-weight: 500; }
+
   /* Tracked-folder list at the top of Settings: one row per folder Brolly
      indexes, its connection status, and a per-folder remove (✕). Same visual
      grammar as .set-list/.set-row so the list and the browse picker read as
@@ -789,6 +818,38 @@
   .card.selected .select-check { background: var(--accent); border-color: transparent; color: #1a0d05; }
   .card.selected { outline: 2px solid var(--accent); outline-offset: -1px; }
 
+  /* Aim grip: press it and drag anywhere on screen in ONE motion; the native
+     chip takes over at the release point (auto-drop over CapCut with the
+     Accessibility permission, else the pickup card appears right there).
+     Exists because a page drag can't carry a real file, but a captured
+     pointer CAN keep reporting where the hand went after it leaves the
+     window. Hover-only, and hidden in select mode where this corner belongs
+     to the checkmark. */
+  .grab {
+    position: absolute; top: 10px; right: 10px; z-index: 2;
+    width: 26px; height: 26px; border-radius: 7px;
+    background: rgba(10,10,12,0.75); backdrop-filter: blur(6px);
+    border: 1.5px solid var(--line-2); color: var(--muted);
+    display: none; align-items: center; justify-content: center;
+    cursor: grab; touch-action: none;
+  }
+  .thumb:hover .grab { display: flex; }
+  .grab:hover { color: var(--accent-2); border-color: var(--accent); }
+  .grab:active { cursor: grabbing; }
+  .card.selectable .grab { display: none; }
+
+  /* The in-page ghost that chases the pointer while aiming. Pinned inside
+     the viewport: once the pointer is out of the window the OS cursor is
+     the indicator and the ghost waits at the edge. */
+  .aim-ghost {
+    position: fixed; z-index: 200; pointer-events: none;
+    background: var(--bg-2); border: 1.5px solid var(--accent); border-radius: 10px;
+    padding: 7px 12px; font-family: var(--mono); font-size: 12px; color: var(--text);
+    box-shadow: 0 18px 50px -18px rgba(0,0,0,0.85);
+    transform: translate(14px, 10px);
+    max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+
   /* Export tray: fixed bottom bar, shows the current selection, the aliases-
      vs-copies choice, and the export action. Hidden entirely outside select
      mode or when nothing is selected, mirroring the modal's .open
@@ -796,7 +857,7 @@
   .export-tray {
     position: fixed; left: 50%; bottom: 24px; z-index: 45;
     transform: translateX(-50%) translateY(120%);
-    display: flex; align-items: center; gap: 14px;
+    display: flex; align-items: center; flex-wrap: wrap; justify-content: center; gap: 14px;
     background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 14px;
     padding: 14px 18px; box-shadow: 0 30px 80px -30px rgba(0,0,0,0.9);
     transition: transform 0.28s cubic-bezier(0.2,0.7,0.2,1);
@@ -827,6 +888,39 @@
     cursor: pointer; transition: all 0.16s ease; flex: none;
   }
   .export-tray .et-clear:hover { color: var(--text); border-color: var(--accent); }
+
+  /* Drag-all handle: grab the whole staged selection and drag it out the same
+     native way a single card does (wireDragAll's dragend posts every staged
+     path to /api/shelf). Sits at the tray's left as a grab grip. */
+  .export-tray .et-drag-all {
+    flex: none; width: 34px; height: 34px; border-radius: 9px;
+    display: grid; place-items: center;
+    background: var(--bg-3); border: 1px solid var(--line-2); color: var(--muted);
+    cursor: grab; transition: all 0.16s ease;
+  }
+  .export-tray .et-drag-all:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+  .export-tray .et-drag-all:active { cursor: grabbing; }
+
+  /* Send-to-CapCut picker: reuses the enroll-overlay backdrop/card. Project
+     rows follow the collection-row grammar (rounded, accent hover); an open
+     draft is dimmed and inert with a close-it-first hint, since CapCut holds
+     the file and it can't be written safely underneath it. */
+  .capcut-list { display: flex; flex-direction: column; gap: 6px; max-height: 320px; overflow-y: auto; }
+  .capcut-empty { padding: 16px 12px; font-size: 12.5px; color: var(--muted); text-align: center; }
+  .capcut-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    width: 100%; text-align: left; font-family: var(--sans);
+    background: var(--bg-3); border: 1px solid var(--line); border-radius: 10px;
+    padding: 11px 14px; cursor: pointer; transition: all 0.16s ease;
+  }
+  .capcut-row:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .capcut-row .cc-info { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+  .capcut-row .cc-name { font-size: 14px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .capcut-row .cc-sub { font-family: var(--mono); font-size: 11px; color: var(--faint); }
+  .capcut-row .cc-state { font-family: var(--mono); font-size: 11px; color: var(--faint); flex: none; white-space: nowrap; }
+  .capcut-row.cc-open { cursor: default; opacity: 0.55; }
+  .capcut-row.cc-open:hover { border-color: var(--line); background: var(--bg-3); }
+  .capcut-row.cc-open .cc-state { color: var(--accent-2); }
 
   /* Collections sidebar: a slide-in panel listing Favorites + user collections */
   .sidebar-overlay {
@@ -1026,6 +1120,18 @@
     z-index: 60; opacity: 0; transition: all 0.28s ease; pointer-events: none;
   }
   .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  /* One inline action on a toast (the undo after a CapCut send). The toast is
+     pointer-events:none so it never blocks the page; the button re-enables
+     clicks on itself only (a none parent still lets an auto child be the
+     target). */
+  .toast-action {
+    pointer-events: auto; vertical-align: middle; margin-left: 14px;
+    font-family: var(--mono); font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase;
+    color: var(--accent-2); background: transparent;
+    border: 1px solid var(--line-2); border-radius: 7px; padding: 4px 10px;
+    cursor: pointer; transition: all 0.16s ease;
+  }
+  .toast-action:hover { color: var(--text); border-color: var(--accent); }
 
   ::selection { background: var(--accent); color: #1a0d05; }
   ::-webkit-scrollbar { width: 12px; }
@@ -1227,13 +1333,17 @@
   </div>
 
   <div class="export-tray" id="exportTray">
+    <div class="et-drag-all" id="etDragAll" title="Press and drag anywhere in one motion; all staged clips drop where you release">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="5" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="9" cy="19" r="1.6"/><circle cx="15" cy="5" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="15" cy="19" r="1.6"/></svg>
+    </div>
     <div class="et-count" id="etCount"><b>0</b> selected</div>
     <input id="etName" type="text" placeholder="export name..." autocomplete="off" title="Name of the destination folder" />
-    <label class="et-copy-toggle" title="Copy files so the folder is portable, instead of linking to them in place">
+    <label class="et-copy-toggle" title="Copy files instead of linking to them in place. CapCut cannot import the link-only version, so switch this on when the folder is headed for CapCut.">
       <input id="etCopy" type="checkbox" />
-      <span>Copy files (portable)</span>
+      <span>Copy files (CapCut needs this)</span>
     </label>
     <div class="et-acts">
+      <button class="btn" id="etCapcut" type="button" title="Add the staged clips to a CapCut project's media panel">Send to CapCut</button>
       <button class="btn primary" id="etFolder" type="button" title="Gather the selected clips into a folder to import into CapCut">Export folder</button>
       <button class="et-clear" id="etReveal" type="button" title="Reveal the last export in Finder" style="display:none;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></button>
     </div>
@@ -1271,7 +1381,7 @@
 
   <div class="enroll-overlay" id="settingsOverlay">
     <div class="enroll-card set-card">
-      <h3>Footage folders</h3>
+      <h3>Settings</h3>
       <p class="set-current">Folders Brolly indexes:</p>
       <div class="set-folders" id="setFolders"></div>
       <p class="set-section-label">Add a folder</p>
@@ -1285,7 +1395,6 @@
         <button class="btn" id="setCancel" type="button">Cancel</button>
         <button class="btn primary" id="setUse" type="button" disabled>Add this folder</button>
       </div>
-
       <p class="set-section-label">Skip long videos</p>
       <label class="set-skip-toggle" id="skipLongRow">
         <input id="skipLongToggle" type="checkbox" />
@@ -1295,6 +1404,36 @@
 
       <p class="set-section-label">Not added yet (too long)</p>
       <div class="set-folders" id="skippedList"></div>
+
+      <div class="set-idle">
+        <p class="set-section-label">Model memory</p>
+        <label class="idle-toggle">
+          <input type="checkbox" id="idleEnabled">
+          <span class="idle-switch"></span>
+          <span class="idle-label">Unload the model when idle</span>
+        </label>
+        <div class="idle-row" id="idleRow">
+          <label for="idleTimeout">Sleep after</label>
+          <select class="idle-timeout" id="idleTimeout">
+            <option value="300">5 min</option>
+            <option value="600">10 min</option>
+            <option value="900">15 min</option>
+            <option value="1800">30 min</option>
+          </select>
+        </div>
+        <p class="idle-status" id="idleStatus">&nbsp;</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="enroll-overlay" id="capcutOverlay">
+    <div class="enroll-card capcut-card">
+      <h3>Send to CapCut</h3>
+      <p>Pick a project to add the staged clips to its media panel. This only adds media, your timeline and existing clips are left alone, and you can undo it right after.</p>
+      <div class="capcut-list" id="capcutList"></div>
+      <div class="enroll-acts">
+        <button class="btn" id="capcutCancel" type="button">Cancel</button>
+      </div>
     </div>
   </div>
 
@@ -1389,6 +1528,28 @@
     clearTimeout(t._t); t._t = setTimeout(() => t.classList.remove("show"), 1900);
   }
 
+  // A toast that carries a single inline action (the undo after a CapCut
+  // send). Stays up longer than a plain toast so the action is reachable;
+  // clicking it dismisses the toast and runs the callback. A later plain
+  // toast() overwrites textContent, which drops the button, so nothing lingers.
+  function toastAction(msg, actionLabel, onAction) {
+    const t = $("toast");
+    t.textContent = msg;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "toast-action";
+    btn.textContent = actionLabel;
+    btn.addEventListener("click", () => {
+      clearTimeout(t._t);
+      t.classList.remove("show");
+      onAction();
+    });
+    t.appendChild(btn);
+    t.classList.add("show");
+    clearTimeout(t._t);
+    t._t = setTimeout(() => t.classList.remove("show"), 6000);
+  }
+
   // Recognized on-screen text and transcript segments are unconstrained
   // free-form text (unlike filenames elsewhere on this page), so they are
   // escaped before going into an innerHTML template. Covers both text-node
@@ -1401,6 +1562,15 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  // A score is normally a finite 0..1 similarity, but a degenerate chunk
+  // embedding can make the backend hand back a null/NaN score. Render that as
+  // an empty string instead of letting score.toFixed() throw and take the whole
+  // results grid down ("Something broke"). The backend also drops such hits now,
+  // so this is the belt to that suspenders for any path that still slips one in.
+  function fmtScore(s) {
+    return (typeof s === "number" && isFinite(s)) ? s.toFixed(2) : "";
   }
 
   function fmtDur(s) {
@@ -1456,6 +1626,11 @@
   // this flag suppresses the error panel after an explicit dismiss so it does
   // not reappear on the next status poll.
   let rxDismissed = false;
+  // True while THIS page is watching a run go from running to finished, so the
+  // finish transition can report the heal summary once. A plain status poll or
+  // a page load leaves it false, so an old heal count still sitting in the
+  // status never re-announces itself.
+  let wasReindexing = false;
 
   // Paint the five-stage stepper: stages before the current one are done, the
   // current one is active (or failed), later ones are pending.
@@ -1496,6 +1671,16 @@
     return m + ":" + (r < 10 ? "0" : "") + r.toFixed(1);
   }
 
+  // After a reindex, its status block carries a heal summary of clips that
+  // moved on disk and were re-linked to their index rows. Only the healed
+  // count surfaces, and only when at least one was re-linked: absent key or
+  // zero returns "" so nothing is shown.
+  function healNotice(rx) {
+    const n = rx && rx.heal && typeof rx.heal.healed === "number" ? rx.heal.healed : 0;
+    if (n <= 0) return "";
+    return n === 1 ? "1 moved clip re-linked" : n + " moved clips re-linked";
+  }
+
   // One toast per followed folder rename, per tab: the server remembers the
   // renames it followed for its whole lifetime (so a reload still learns of
   // them), and sessionStorage keeps the repeat polls from re-toasting.
@@ -1529,6 +1714,7 @@
         && rx.message.indexOf("partial") === 0;
       if (rx.running) {
         rxDismissed = false;                  // a fresh run clears any prior dismissal
+        wasReindexing = true;                 // so the finish transition can report heals
         $("reindex").disabled = true;
         $("count").innerHTML = "indexing…";
         bar.hidden = false;
@@ -1593,6 +1779,7 @@
           ? ("Stopped during " + where + ": " + detail)
           : "It stopped before finishing. Your footage is untouched, so you can try again.";
         rxTrack = { stage: null, startT: 0, startDone: 0 };
+        wasReindexing = false;                // consumed: an error, no heal report
       } else if (isPartial && !rxDismissed) {
         // Some folders finished, some did not (a drive was unplugged, or a clip
         // could not be read). The library is up to date for the folders that
@@ -1611,11 +1798,16 @@
         renderSteps(null, false, true);       // every pass ran: show all done
         const detail = rx.message.slice("partial".length).replace(/^[:\s]+/, "").trim();
         $("rbHeading").textContent = "Finished, with some folders skipped";
-        $("rbSub").textContent = detail
+        const partialSub = detail
           ? (detail.charAt(0).toUpperCase() + detail.slice(1) +
              ". Reconnect any unplugged drive (or fix the clip) and Try again to finish them; the folders that updated are ready to search now.")
           : "Some folders could not be fully indexed. Try again to finish them.";
+        // A moved-clip re-link count rides along on the same notice when the
+        // heal pass matched any; nothing is added when it matched none.
+        const partialHeal = healNotice(rx);
+        $("rbSub").textContent = partialHeal ? (partialSub + " " + partialHeal + ".") : partialSub;
         rxTrack = { stage: null, startT: 0, startDone: 0 };
+        wasReindexing = false;                // consumed: reported in-bar above
       } else {
         $("reindex").disabled = false;
         $("count").innerHTML = "<b>" + s.indexed_clips + "</b> clips indexed";
@@ -1623,6 +1815,15 @@
         bar.classList.remove("rb-error");
         bar.classList.remove("rb-warn");
         rxTrack = { stage: null, startT: 0, startDone: 0 };
+        // A clean run just finished under this page's watch: if the heal pass
+        // re-linked any moved clips, say so once, on the running->done edge.
+        // A plain poll or page load has wasReindexing false, so the count
+        // sitting in the status afterward never re-toasts.
+        if (wasReindexing) {
+          const doneHeal = healNotice(rx);
+          if (doneHeal) toast(doneHeal);
+          wasReindexing = false;
+        }
       }
       return rx.running;
     } catch (e) { $("count").textContent = ""; return false; }
@@ -2056,6 +2257,78 @@
   // so depth stays >= 1 and correctly suppresses the hand-off; zeroing on
   // drop would turn exactly that case into a spurious server call.)
 
+  // One-motion hand-off: pointer capture keeps a pressed mouse reporting
+  // even after it leaves the window, so a single press-drag-release can
+  // carry the release point to /api/shelf without an HTML5 drag ever
+  // starting (a page drag can't deliver a file anyway; this skips its
+  // wasted gesture). The chip finishes at that exact spot: auto-drop over
+  // a visible editor with the Accessibility permission, the pickup card
+  // otherwise. filesFor runs at press time so the tray grip hands off
+  // whatever is staged at that moment.
+  function startAim(e, filesFor) {
+    if (e.button !== 0) return;
+    const files = filesFor();
+    if (!files.length) return;
+    // preventDefault on pointerdown also stops the draggable thumb above
+    // this grip from starting its own HTML5 drag out of the same press.
+    e.preventDefault();
+    e.stopPropagation();
+    deactivateScrub();
+    suppressClick = true;
+    const handle = e.currentTarget;
+    try { handle.setPointerCapture(e.pointerId); } catch (err) { /* capture is an enhancement, aiming still works */ }
+    const ghost = document.createElement("div");
+    ghost.className = "aim-ghost";
+    ghost.textContent = files.length === 1 ? files[0].split("/").pop() : files.length + " clips";
+    document.body.appendChild(ghost);
+    const place = (ev) => {
+      ghost.style.left = Math.max(0, Math.min(window.innerWidth - 46, ev.clientX)) + "px";
+      ghost.style.top = Math.max(0, Math.min(window.innerHeight - 34, ev.clientY)) + "px";
+    };
+    place(e);
+    const teardown = () => {
+      handle.removeEventListener("pointermove", place);
+      handle.removeEventListener("pointerup", up);
+      handle.removeEventListener("pointercancel", cancel);
+      document.removeEventListener("keydown", esc, true);
+      try { handle.releasePointerCapture(e.pointerId); } catch (err) { /* already released */ }
+      setTimeout(() => { suppressClick = false; }, 0);
+    };
+    const up = (ev) => {
+      teardown();
+      // A release back inside the page is a change of mind, exactly like
+      // dropping a card drag back where it started.
+      const inside = ev.clientX >= 0 && ev.clientY >= 0 &&
+        ev.clientX <= window.innerWidth && ev.clientY <= window.innerHeight;
+      if (inside) { ghost.remove(); return; }
+      // The chip needs a moment to appear at the release point; the ghost
+      // waits at the viewport edge as the bridge so the hand-off never
+      // looks dead between release and chip.
+      ghost.textContent = "handing off...";
+      setTimeout(() => ghost.remove(), 1400);
+      fetch("/api/shelf", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ files, x: ev.screenX, y: ev.screenY }),
+      })
+        .then((r) => {
+          if (!r.ok) {
+            ghost.remove();
+            toast(r.status === 404 || r.status === 403
+              ? "Couldn't send the clips. Is the footage drive connected?"
+              : "Couldn't start the hand-off");
+          }
+        })
+        .catch(() => { ghost.remove(); toast("Couldn't start the hand-off"); });
+    };
+    const cancel = () => { teardown(); ghost.remove(); };
+    const esc = (ev) => { if (ev.key === "Escape") { ev.stopPropagation(); teardown(); ghost.remove(); } };
+    handle.addEventListener("pointermove", place);
+    handle.addEventListener("pointerup", up);
+    handle.addEventListener("pointercancel", cancel);
+    document.addEventListener("keydown", esc, true);
+  }
+
   function wireDragOut(el, res) {
     el.draggable = true;
     el.addEventListener("dragstart", (e) => {
@@ -2227,11 +2500,15 @@
           '<div class="select-check" data-act="select">' +
             '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>' +
           '</div>' +
+          (unavailable ? '' :
+            '<div class="grab" title="Press and drag anywhere in one motion; the drop finishes where you release">' +
+              '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="5" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="9" cy="19" r="1.6"/><circle cx="15" cy="5" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="15" cy="19" r="1.6"/></svg>' +
+            '</div>') +
           // Score sits top-left; the offline badge takes that spot instead
           // when the clip is unavailable, so the two never overlap.
           (unavailable
             ? '<div class="offline-badge">' + badgeText + '</div>'
-            : '<div class="score ' + scoreClass + '">' + res.score.toFixed(2) + '</div>') +
+            : '<div class="score ' + scoreClass + '">' + fmtScore(res.score) + '</div>') +
           (takeCount > 1
             ? '<div class="takes-badge" data-act="toggle-takes">' + takeCount + ' takes</div>'
             : '') +
@@ -2371,6 +2648,8 @@
       } else {
         if (CAN_SCRUB) wireScrub(card, res);
         wireDragOut(card.querySelector(".thumb"), res);
+        card.querySelector(".grab").addEventListener("pointerdown",
+          (e) => startAim(e, () => [res.file]));
       }
       // Alternate takes can be dragged out too (they carry file/filename);
       // they're too small to scrub. Skip a take whose own drive is unplugged:
@@ -2389,7 +2668,7 @@
     if (CAN_SCRUB && !localStorage.getItem("brollyDragTipSeenV2")) {
       const tip = document.createElement("div");
       tip.className = "drag-tip";
-      tip.innerHTML = '<span>Tip: drag any clip straight into CapCut (or Finder), Brolly finishes the drop</span>' +
+      tip.innerHTML = '<span>Tip: press a clip\'s corner grip and drag anywhere in one motion, the drop finishes where you release</span>' +
         '<button title="Dismiss">✕</button>';
       tip.querySelector("button").addEventListener("click", () => {
         localStorage.setItem("brollyDragTipSeenV2", "1");
@@ -2407,7 +2686,7 @@
     let h = '<div class="ranges-row">';
     secondaryRanges.forEach((r) => {
       h += '<span class="range-chip" data-start="' + r.start + '" title="score ' +
-        r.score.toFixed(2) + '">' + fmtTimecode(r.start) + '</span>';
+        fmtScore(r.score) + '">' + fmtTimecode(r.start) + '</span>';
     });
     return h + '</div>';
   }
@@ -2438,7 +2717,7 @@
       h += '<div class="take-row" draggable="true" data-take-index="' + i + '" title="Drag into CapCut or Finder; a small chip finishes the drop">' +
         '<img loading="lazy" alt="' + t.filename + '" src="' + t.thumb + '" />' +
         '<span class="take-name">' + t.filename + '</span>' +
-        '<span class="take-score">' + t.score.toFixed(2) + '</span>' +
+        '<span class="take-score">' + fmtScore(t.score) + '</span>' +
         '</div>';
     });
     return h + '</div>';
@@ -2462,7 +2741,7 @@
     current = res;
     const start = seekStart !== undefined ? seekStart : res.start;
     $("vname").textContent = res.filename;
-    $("vsub").textContent = "score " + res.score.toFixed(2) + "  ·  " + fmtDur(res.duration) +
+    $("vsub").textContent = "score " + fmtScore(res.score) + "  ·  " + fmtDur(res.duration) +
       "  ·  " + fmtTimecode(start) + "  ·  " + res.file;
     const player = $("vplayer");
     player.src = res.preview;
@@ -2577,7 +2856,12 @@
   function updateExportTray() {
     const count = selectedItems.size;
     $("etCount").innerHTML = "<b>" + count + "</b> selected";
-    const open = selectMode && count > 0;
+    // The staging tray shows whenever clips are staged, in or out of select
+    // mode: a selection restored on reload (select mode off) must still show
+    // its tray so the hand-off, CapCut, and export actions are reachable.
+    // In-session this matches the old behavior, exiting select mode still
+    // clears the selection, so count hits 0 and the tray hides anyway.
+    const open = count > 0;
     $("exportTray").classList.toggle("open", open);
     // A stale reveal button (pointing at a previous export unrelated to the
     // now-current selection) is confusing once the tray closes or the
@@ -2587,6 +2871,10 @@
       $("etReveal").style.display = "none";
       lastExportPath = null;
     }
+    // Single persistence choke point: every selection change funnels through
+    // here (toggle, clear, select-mode exit, reload-restore), so one save
+    // keeps localStorage in step without scattering writes across each caller.
+    saveTray();
   }
 
   // Path of the most recent successful export, so the tray's reveal action
@@ -2628,6 +2916,223 @@
         body: JSON.stringify({ file: lastExportPath }),
       });
     } catch (e) { /* best-effort, same as the card/viewer reveal action */ }
+  }
+
+  // ---------------------------------------------------------------------
+  // Staging tray persistence: the picked clips survive a reload. Stored as
+  // the same {file, start} entries selectedItems holds, under one localStorage
+  // key, re-written from updateExportTray (the single choke point every
+  // selection change passes through). Restored on load without an availability
+  // check: a clip whose drive is unplugged still belongs in the tray, and
+  // export / hand-off / CapCut each validate the path server-side on use, so
+  // nothing is silently dropped here.
+  // ---------------------------------------------------------------------
+
+  const TRAY_KEY = "brolly.tray";
+
+  function saveTray() {
+    try {
+      localStorage.setItem(TRAY_KEY, JSON.stringify(Array.from(selectedItems.values())));
+    } catch (e) { /* private mode or quota: persistence is a nice-to-have */ }
+  }
+
+  function restoreTray() {
+    let raw;
+    try { raw = localStorage.getItem(TRAY_KEY); } catch (e) { return; }
+    if (!raw) return;
+    try {
+      const items = JSON.parse(raw);
+      if (!Array.isArray(items)) return;
+      items.forEach((it) => {
+        if (it && typeof it.file === "string" && it.file) {
+          selectedItems.set(it.file, {
+            file: it.file,
+            start: typeof it.start === "number" ? it.start : 0,
+          });
+        }
+      });
+    } catch (e) { /* a corrupt value just starts the tray empty */ }
+    updateExportTray();
+  }
+
+  // ---------------------------------------------------------------------
+  // Drag all: one handle on the tray that drags the WHOLE staged selection
+  // out at once, the same native drag a single card uses. Chrome cannot
+  // deliver a file:// drop, so (exactly like wireDragOut) the real work
+  // happens on dragend, when the release lands off the page: POST every staged
+  // path to /api/shelf and a native chip finishes the drop. Feedback matches
+  // the single-card path, silent on success, a toast only on failure.
+  // ---------------------------------------------------------------------
+
+  function stagedFiles() {
+    return Array.from(selectedItems.keys());
+  }
+
+  function wireDragAll() {
+    // The tray grip aims the whole staged batch with the same one-motion
+    // gesture as the per-card grip: press, drag anywhere, release, and the
+    // chip carries every staged clip from the release point. It replaced an
+    // HTML5 drag here; the page drag could never deliver the files anyway,
+    // and the captured pointer removes its extra drop-then-drag-again step.
+    $("etDragAll").addEventListener("pointerdown", (e) => startAim(e, stagedFiles));
+  }
+
+  // ---------------------------------------------------------------------
+  // Send to CapCut: pick a project, add the staged clips to its media panel.
+  // Additive only (the server backs the draft up first and never touches the
+  // timeline), so the success toast offers a one-click Undo that restores the
+  // backup. An open draft cannot be written safely, it renders disabled with a
+  // "close it in CapCut first" hint. GET /api/capcut/projects, POST
+  // /api/capcut/send, POST /api/capcut/undo.
+  // ---------------------------------------------------------------------
+
+  // Compact relative time for the project list ("3 days ago"); modified is
+  // epoch seconds from the projects endpoint. No such helper existed yet and
+  // the fmt* ones above are all absolute, so this small one lives here.
+  function relTime(epochSec) {
+    if (!epochSec || !isFinite(epochSec)) return "";
+    const diff = Date.now() / 1000 - epochSec;
+    if (diff < 45) return "just now";
+    const mins = Math.round(diff / 60);
+    if (mins < 60) return mins + (mins === 1 ? " min ago" : " mins ago");
+    const hrs = Math.round(mins / 60);
+    if (hrs < 24) return hrs + (hrs === 1 ? " hour ago" : " hours ago");
+    const days = Math.round(hrs / 24);
+    if (days < 30) return days + (days === 1 ? " day ago" : " days ago");
+    const months = Math.round(days / 30);
+    if (months < 12) return months + (months === 1 ? " month ago" : " months ago");
+    const years = Math.round(months / 12);
+    return years + (years === 1 ? " year ago" : " years ago");
+  }
+
+  function openCapcutModal() {
+    // The tray only shows with clips staged, but guard anyway rather than
+    // opening a picker that could only send nothing.
+    if (!selectedItems.size) { toast("Stage some clips first."); return; }
+    $("capcutList").innerHTML = '<div class="capcut-empty">loading projects...</div>';
+    $("capcutOverlay").classList.add("open");
+    $("capcutCancel").focus();
+    loadCapcutProjects();
+  }
+
+  function closeCapcutModal() {
+    $("capcutOverlay").classList.remove("open");
+  }
+
+  async function loadCapcutProjects() {
+    const list = $("capcutList");
+    try {
+      const r = await fetch("/api/capcut/projects");
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        // CapCut missing, or its projects folder unreadable: a readable line
+        // in the modal, not a bare failure.
+        list.innerHTML = '<div class="capcut-empty">' +
+          escapeHtml(typeof data.detail === "string" ? data.detail
+            : "Couldn't reach CapCut on this Mac.") + "</div>";
+        return;
+      }
+      // Accept either a bare list or a {projects:[...]} envelope, so this stays
+      // correct whichever shape the endpoint settles on.
+      renderCapcutProjects(Array.isArray(data) ? data : (data.projects || []));
+    } catch (e) {
+      list.innerHTML = '<div class="capcut-empty">Couldn\'t reach CapCut. Is it installed on this Mac?</div>';
+    }
+  }
+
+  function renderCapcutProjects(projects) {
+    const list = $("capcutList");
+    list.innerHTML = "";
+    if (!projects.length) {
+      list.innerHTML = '<div class="capcut-empty">No CapCut projects yet. Create one in CapCut first.</div>';
+      return;
+    }
+    let firstEnabled = null;
+    projects.forEach((p) => {
+      const isOpen = Boolean(p.open);
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "capcut-row" + (isOpen ? " cc-open" : "");
+      const when = relTime(p.modified);
+      row.innerHTML =
+        '<span class="cc-info">' +
+          '<span class="cc-name">' + escapeHtml(p.name || "Untitled") + "</span>" +
+          (when ? '<span class="cc-sub">edited ' + escapeHtml(when) + "</span>" : "") +
+        "</span>" +
+        '<span class="cc-state">' + (isOpen ? "close it in CapCut first" : "add clips") + "</span>";
+      if (isOpen) {
+        row.disabled = true;
+      } else {
+        row.addEventListener("click", () => sendToCapcut(p.path, p.name || "CapCut", row));
+        if (!firstEnabled) firstEnabled = row;
+      }
+      list.appendChild(row);
+    });
+    // Consistent with the other overlays landing focus on a usable control.
+    (firstEnabled || $("capcutCancel")).focus();
+  }
+
+  // A send writes into a real CapCut project file and can take seconds
+  // (pgrep, per-clip ffprobe, backup, atomic write). Without a guard a second
+  // row click mid-request would write to a SECOND project, and because the
+  // toast is a singleton its Undo would replace the first project's only
+  // Undo. Same double-submit convention as the enroll flow.
+  let capcutSending = false;
+
+  async function sendToCapcut(draftPath, name, row) {
+    if (capcutSending) return;
+    const files = stagedFiles();
+    if (!files.length) { toast("Stage some clips first."); return; }
+    capcutSending = true;
+    // Freeze the picker and say what is happening on the clicked row; the
+    // silent seconds-long wait is exactly what invites the second click.
+    const rows = $("capcutList").querySelectorAll(".capcut-row");
+    rows.forEach((b) => { b.disabled = true; });
+    const stateEl = row ? row.querySelector(".cc-state") : null;
+    if (stateEl) stateEl.textContent = "sending...";
+    try {
+      const r = await fetch("/api/capcut/send", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ draft: draftPath, files }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        // 409 means the draft was opened in CapCut between listing and sending;
+        // every failure carries a FastAPI {detail}, so show it as-is.
+        toast(typeof data.detail === "string" ? data.detail : "Couldn't send to CapCut");
+        return;
+      }
+      const added = (data.added || []).length;
+      const skipped = (data.skipped || []).length;
+      let msg = "Added " + added + " to " + name;
+      if (skipped) msg += ", " + skipped + " already there";
+      closeCapcutModal();
+      toastAction(msg, "Undo", () => undoCapcut(draftPath));
+    } catch (e) {
+      toast("Couldn't send to CapCut");
+    } finally {
+      capcutSending = false;
+      // On failure the modal is still open: put the rows back so the user can
+      // retry or pick another project (open drafts stay disabled). After a
+      // success this touches a list the next open re-renders; harmless.
+      rows.forEach((b) => { if (!b.classList.contains("cc-open")) b.disabled = false; });
+      if (stateEl) stateEl.textContent = "add clips";
+    }
+  }
+
+  async function undoCapcut(draftPath) {
+    try {
+      const r = await fetch("/api/capcut/undo", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ draft: draftPath }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        toast(typeof data.detail === "string" ? data.detail : "Couldn't undo");
+        return;
+      }
+      toast(data.restored ? "Undone" : "Nothing to undo");
+    } catch (e) { toast("Couldn't undo"); }
   }
 
   // ---------------------------------------------------------------------
@@ -3612,8 +4117,61 @@
     await browseTo(null);
     await loadIndexSettings();
     await loadSkippedList();
+    refreshIdle();
+    if (!idlePoll) idlePoll = setInterval(refreshIdle, 1000);
   }
-  function closeSettings() { $("settingsOverlay").classList.remove("open"); }
+  function closeSettings() {
+    $("settingsOverlay").classList.remove("open");
+    if (idlePoll) { clearInterval(idlePoll); idlePoll = null; }
+  }
+
+  // --- Settings: idle-unload (model memory) ----------------------------
+  // While the Settings panel is open, poll /api/status once a second so the
+  // countdown to model-sleep ticks live off the server's own timer (the server
+  // is the source of truth: it holds last-activity and does the actual unload).
+  let idlePoll = null;
+
+  function fmtCountdown(s) {
+    s = Math.max(0, Math.round(s || 0));
+    return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+  }
+
+  function renderIdle(idle) {
+    if (!idle) return;
+    $("idleEnabled").checked = !!idle.enabled;
+    $("idleTimeout").value = String(idle.timeout_s);
+    $("idleRow").classList.toggle("disabled", !idle.enabled);
+    const st = $("idleStatus");
+    if (!idle.enabled) {
+      st.textContent = "Model stays loaded, every search is instant.";
+    } else if (!idle.model_loaded) {
+      st.textContent = "Asleep now. Your next search wakes it (about 30s).";
+    } else if (typeof idle.seconds_until_sleep === "number") {
+      st.innerHTML = "Model sleeps in <b>" + fmtCountdown(idle.seconds_until_sleep) + "</b>";
+    } else {
+      st.textContent = "";
+    }
+  }
+
+  async function refreshIdle() {
+    try {
+      const r = await fetch("/api/status");
+      const s = await r.json();
+      renderIdle(s.idle_unload);
+    } catch (e) { /* transient; the next tick retries */ }
+  }
+
+  async function applyIdle() {
+    const body = { enabled: $("idleEnabled").checked, timeout_s: Number($("idleTimeout").value) };
+    try {
+      const r = await fetch("/api/settings/idle_unload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (r.ok) renderIdle(await r.json());
+    } catch (e) { /* leave the controls as-is; a poll re-syncs shortly */ }
+  }
 
   // --- Settings: skip long videos + the "too long, not added yet" list ---
   // Loads the current skip-long setting from GET /api/index_settings and
@@ -3829,6 +4387,8 @@
 
   $("settingsBtn").onclick = openSettings;
   $("setCancel").onclick = closeSettings;
+  $("idleEnabled").onchange = applyIdle;
+  $("idleTimeout").onchange = applyIdle;
   $("setUp").onclick = () => browseTo($("setUp").dataset.parent || null);
   // Add (never replace) the browsed folder. Adding stacks onto the tracked
   // set, so there is no destructive confirm. A folder already covered by one
@@ -3879,6 +4439,10 @@
     updateExportTray();
     reRenderCurrentResults();
   };
+  wireDragAll();
+  $("etCapcut").onclick = openCapcutModal;
+  $("capcutCancel").onclick = closeCapcutModal;
+  $("capcutOverlay").addEventListener("click", (e) => { if (e.target === $("capcutOverlay")) closeCapcutModal(); });
 
   $("collectionsBtn").onclick = openSidebar;
   $("sidebarClose").onclick = closeSidebar;
@@ -3916,7 +4480,7 @@
     if (popover.contains(e.target) || e.target.closest('[data-act="add-to-collection"]')) return;
     closeAddPopover();
   });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeAddPopover(); closeSidebar(); closeEnrollModal(); closeNameFaceDialog(); closeSettings(); } });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeAddPopover(); closeSidebar(); closeEnrollModal(); closeNameFaceDialog(); closeSettings(); closeCapcutModal(); } });
   $("settingsOverlay").addEventListener("click", (e) => { if (e.target === $("settingsOverlay")) closeSettings(); });
 
   // If an index is already running when the page loads (e.g. it was kicked
@@ -3924,6 +4488,7 @@
   refreshStatus().then((running) => { if (running) startReindexPoll(); });
   loadFolders();
   loadFavorites();
+  restoreTray();
   $("q").focus();
 </script>
 </body>

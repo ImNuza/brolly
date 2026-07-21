@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -36,7 +37,7 @@ from sentrysearch.highlights import SCORING_METHODS, rank_highlights
 from sentrysearch.local_embedder import LocalEmbedder
 from sentrysearch.store import SentryStore
 
-from webui import indexer_extra, relink, sidecar
+from webui import capcut, heal, indexer_extra, relink, sidecar
 from webui.faces import CLUSTER_THRESHOLDS, FACE_CLUSTER_THRESHOLD, cluster_faces
 
 
@@ -178,7 +179,12 @@ DEFAULT_EXPORT_NAME = "export"
 # brolly.conf lives at the repo root (webui/ -> repo root). The Settings panel
 # writes the chosen footage folder back into it so the choice survives a
 # restart (brolly.sh sources this file and exports BROLL_FOOTAGE from it).
-CONFIG_FILE = Path(__file__).resolve().parent.parent / "brolly.conf"
+# BROLL_CONF can redirect it: the test suite points it at a tmp file so a
+# footage-root save under test never rewrites the developer's real brolly.conf
+# (which would silently repoint their whole library at a pytest fixture dir).
+CONFIG_FILE = Path(
+    os.environ.get("BROLL_CONF", str(Path(__file__).resolve().parent.parent / "brolly.conf"))
+)
 
 
 def _persist_footage_root(path: Path) -> None:
@@ -221,6 +227,111 @@ def _save_footage_roots(roots: list[Path]) -> bool:
         except OSError:
             pass
     return ok
+
+
+# ---------------------------------------------------------------------------
+# Idle-unload settings: drop the resident model after a quiet spell so an 8B
+# model does not squat on ~18GB (swapping a 48GB Mac) while Brolly just sits
+# open. Persisted next to the footage-roots file so the toggle survives a
+# restart; the next search reloads the model lazily.
+# ---------------------------------------------------------------------------
+
+SETTINGS_FILE = Path(
+    os.environ.get("BROLL_DATA", str(Path.home() / ".sentrysearch" / "broll_data"))
+) / "settings.json"
+
+# The durations the Settings picker offers (seconds): 5 / 10 / 15 / 30 minutes.
+IDLE_TIMEOUT_CHOICES = (300, 600, 900, 1800)
+IDLE_SETTINGS_DEFAULT = {"enabled": True, "timeout_s": 600}
+
+
+def _now() -> float:
+    """Monotonic clock for idle timing, wrapped so tests can pin it."""
+    return time.monotonic()
+
+
+def _load_idle_settings() -> dict:
+    """Read the idle-unload setting from SETTINGS_FILE, falling back to the
+    default (on, 10 min) when the file is absent, unreadable, or malformed. Kept
+    tolerant like the footage-roots loader: a hand-edited file never wedges
+    startup, and an unknown timeout snaps back to the default."""
+    s = dict(IDLE_SETTINGS_DEFAULT)
+    try:
+        raw = json.loads(SETTINGS_FILE.read_text())
+        if isinstance(raw.get("enabled"), bool):
+            s["enabled"] = raw["enabled"]
+        if raw.get("timeout_s") in IDLE_TIMEOUT_CHOICES:
+            s["timeout_s"] = raw["timeout_s"]
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return s
+
+
+def _save_idle_settings(settings: dict) -> bool:
+    """Persist the idle-unload setting to SETTINGS_FILE. Returns True on write."""
+    try:
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SETTINGS_FILE.write_text(json.dumps(settings, indent=2))
+        return True
+    except OSError:
+        return False
+
+
+def _idle_unload_armed(settings: dict, model_loaded: bool, reindexing: bool) -> bool:
+    """Whether the idle timer is meaningfully running: the setting is on, the
+    model is actually loaded (nothing to drop otherwise), and no re-index is in
+    flight (a re-index manages the model itself)."""
+    return bool(settings.get("enabled")) and model_loaded and not reindexing
+
+
+def _seconds_until_idle_unload(
+    now: float, last_activity: float, settings: dict, model_loaded: bool, reindexing: bool
+) -> int | None:
+    """Seconds until the model is dropped for being idle, or None when the timer
+    is not armed (feature off, already unloaded, or re-indexing). Floors at 0."""
+    if not _idle_unload_armed(settings, model_loaded, reindexing):
+        return None
+    return max(0, int(round(settings["timeout_s"] - (now - last_activity))))
+
+
+def _should_idle_unload(
+    now: float, last_activity: float, settings: dict, model_loaded: bool, reindexing: bool
+) -> bool:
+    """Whether the idle monitor should drop the model right now."""
+    if not _idle_unload_armed(settings, model_loaded, reindexing):
+        return False
+    return (now - last_activity) >= settings["timeout_s"]
+
+
+def _model_loaded() -> bool:
+    """Whether the resident embedding model is in memory right now."""
+    return state.embedder is not None and state.embedder.is_loaded()
+
+
+def _idle_unload_loop(interval_s: float = 5.0) -> None:
+    """Background monitor: every interval, drop the resident model if it has sat
+    idle past the timeout (feature on, model loaded, no re-index running). The
+    next search reloads it lazily. Daemon loop; runs for the life of the process
+    and must never die, so every iteration is wrapped."""
+    while True:
+        time.sleep(interval_s)
+        try:
+            reindexing = bool(state.reindex_status.get("running"))
+            if not _should_idle_unload(
+                _now(), state.last_activity, state.idle_settings, _model_loaded(), reindexing
+            ):
+                continue
+            with state.embedder_lock:
+                # Re-check under the lock: a search may have refreshed activity
+                # (or reloaded the model) while we waited to acquire it.
+                reindexing = bool(state.reindex_status.get("running"))
+                if state.embedder is not None and _should_idle_unload(
+                    _now(), state.last_activity, state.idle_settings, _model_loaded(), reindexing
+                ):
+                    state.embedder.unload()
+                    print("[webui] model unloaded after idle timeout")
+        except Exception as exc:  # noqa: BLE001 - the monitor must outlive any error
+            print(f"[webui] idle-unload monitor error: {exc}")
 
 
 def _is_within(child: Path, parent: Path) -> bool:
@@ -635,6 +746,16 @@ FFMPEG = _ffmpeg_bin()
 class _State:
     embedder: LocalEmbedder | None = None
     store: SentryStore | None = None
+    # Serializes model use (embed) against the idle monitor's unload, so the
+    # timer can never drop the model out from under an in-flight search. Embeds
+    # on one MPS device are already effectively serial, so this adds no real
+    # latency.
+    embedder_lock = threading.Lock()
+    # Monotonic timestamp of the last model use, and the persisted idle-unload
+    # setting. Both are set for real right after the instance is built; these
+    # are safe defaults for the (never-lifespan) test path.
+    last_activity: float = 0.0
+    idle_settings: dict = dict(IDLE_SETTINGS_DEFAULT)
     # Held for the *entire* duration of an indexing run, so it must never be
     # acquired on a request path (that would block the request until indexing
     # finishes). Serializes the worker itself.
@@ -666,6 +787,8 @@ class _State:
 
 
 state = _State()
+state.idle_settings = _load_idle_settings()
+state.last_activity = _now()
 
 
 @asynccontextmanager
@@ -703,6 +826,10 @@ async def lifespan(app: FastAPI):
         print(f"[webui] model {MODEL} loaded and ready")
     except Exception as exc:  # noqa: BLE001
         print(f"[webui] model warmup failed: {exc}")
+    # Start the idle countdown fresh now that the model is ready, then run the
+    # monitor that drops it after a quiet spell (see _idle_unload_loop).
+    state.last_activity = _now()
+    threading.Thread(target=_idle_unload_loop, daemon=True).start()
     yield
     # Shutdown: don't leave a hand-off chip orphaned on screen when the server
     # stops (Stop Brolly, Ctrl-C, reload). Its parent is gone; terminate it.
@@ -935,9 +1062,17 @@ def _group_hits_by_file(hits: list[dict]) -> list[dict]:
     """
     by_file: dict[str, list[dict]] = {}
     for h in hits:
+        # A degenerate/corrupt chunk embedding yields a non-finite cosine
+        # distance, so score (1.0 - distance) comes back NaN. Such a hit has no
+        # meaningful similarity: drop it rather than let it ride into a result's
+        # ranges, where it serializes to a JSON null and crashes the grid (the
+        # UI calls score.toFixed on it). A file whose every hit is NaN falls out.
+        score = h["score"]
+        if score is None or not math.isfinite(score):
+            continue
         f = h["source_file"]
         by_file.setdefault(f, []).append(
-            _range_dict(float(h["start_time"]), float(h["end_time"]), h["score"])
+            _range_dict(float(h["start_time"]), float(h["end_time"]), score)
         )
 
     results = []
@@ -1427,7 +1562,9 @@ def search(
     if not q:
         return {"query": q, "results": []}
 
-    embedding = state.embedder.embed_query(q)
+    with state.embedder_lock:
+        state.last_activity = _now()
+        embedding = state.embedder.embed_query(q)
     results = _grouped_search(
         embedding, n=n, folder=folder, min_dur=min_dur, max_dur=max_dur,
         after=after, before=before, min_res=min_res, min_score=min_score,
@@ -1487,7 +1624,9 @@ async def search_image(
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(await file.read())
-        embedding = state.embedder.embed_image(str(temp_path))
+        with state.embedder_lock:
+            state.last_activity = _now()
+            embedding = state.embedder.embed_image(str(temp_path))
     finally:
         temp_path.unlink(missing_ok=True)
 
@@ -1979,7 +2118,14 @@ def reveal(body: RevealBody) -> dict:
 
 
 class ShelfBody(BaseModel):
-    file: str
+    # `files` is the batch form (drag several selected cards at once); `file`
+    # is the backward-compatible single-clip form the page still sends for a
+    # lone card. `files` wins when it carries at least one usable path (see the
+    # handler), matching shelf.py's SHELF_FILES-over-SHELF_FILE precedence.
+    # Both are optional so either shape validates; the handler rejects a body
+    # that carries no usable path in either field.
+    file: str | None = None
+    files: list[str] | None = None
     x: float
     y: float
 
@@ -2044,9 +2190,9 @@ def _pointer_location() -> tuple[float, float] | None:
 def _owner_under_point(x: float, y: float) -> str | None:
     """Name of the app owning the frontmost normal window under (x, y), or
     None (empty desktop, or lookup unavailable). Duplicates the helper's
-    CGWindowList walk on purpose: the browser filter must run BEFORE a helper
-    process spawns, because spawning replaces (kills) a live chip from a
-    previous real hand-off."""
+    CGWindowList walk on purpose: the browser check must run BEFORE the
+    helper spawns, since it decides the SHELF_AUTO env the helper is born
+    with (a browser-owned release downgrades to the manual card)."""
     try:
         import Quartz  # noqa: PLC0415
 
@@ -2107,7 +2253,24 @@ def shelf(body: ShelfBody, request: Request) -> dict:
     _reject_cross_origin(request)
     if not (math.isfinite(body.x) and math.isfinite(body.y)):
         raise HTTPException(status_code=400, detail="Coordinates must be finite")
-    p = _safe_media_path(body.file)
+    # Pick the hand-off set: the batch `files` list wins whenever it carries at
+    # least one non-empty path (matching shelf.py's SHELF_FILES-over-SHELF_FILE
+    # precedence), otherwise the legacy single `file`. A body with neither is a
+    # bad request. EVERY chosen path is then validated through the same
+    # _safe_media_path guard the single-file path always used, so one bad path
+    # (outside the footage folder, missing, or null-byte) fails the whole
+    # request with the same 403/404/400 the single-clip drag returned, before
+    # any process spawns.
+    batch = bool(body.files) and any(
+        isinstance(f, str) and f.strip() for f in body.files
+    )
+    if batch:
+        requested = [f for f in body.files if isinstance(f, str) and f.strip()]
+    elif body.file and body.file.strip():
+        requested = [body.file]
+    else:
+        raise HTTPException(status_code=400, detail="No clip to hand off")
+    validated = [_safe_media_path(f) for f in requested]
     # The helper is useless without PyObjC; surface a clear error the browser
     # can show instead of spawning a process that dies on `import AppKit` and
     # leaves the user's drag doing nothing with only a traceback in the log.
@@ -2126,19 +2289,44 @@ def shelf(body: ShelfBody, request: Request) -> dict:
     point = _pointer_location()
     x, y = point if point is not None else (body.x, body.y)
     owner = _owner_under_point(x, y)
-    if owner is not None and _is_browser(owner):
-        # Leave a trace: a wrong ignore here would otherwise look exactly
-        # like the original "drag does nothing, zero evidence" bug.
-        print(f"[webui] shelf release on browser window ({owner}) at ({x:.0f}, {y:.0f}): ignored")
-        return {"ok": True, "ignored": "browser"}
+    # A release on a browser window still spawns the chip, card-only. This
+    # used to be a silent ignore ("a drag back onto a web page asked for
+    # nothing"), but with a maximized browser window nearly EVERY reachable
+    # release point is browser-owned (CapCut full-screen on its own Space,
+    # or stacked behind the browser), so real hand-offs died with zero
+    # evidence: no chip, no toast, no log line. Spawning card-only keeps
+    # both original safety properties, the synthetic mouse never acts on a
+    # web page, and the user's own hand finishes the drop wherever they
+    # take the card, even across a Space swipe to a full-screen editor.
+    card_only = owner is not None and _is_browser(owner)
+    if card_only:
+        print(f"[webui] shelf release on browser window ({owner}) at ({x:.0f}, {y:.0f}): card-only hand-off")
     log_path = sidecar.data_dir() / "shelf.log"
     env = dict(
         os.environ,
-        SHELF_FILE=str(p),
         SHELF_X=str(_clamp_screen_coord(x)),
         SHELF_Y=str(_clamp_screen_coord(y)),
-        SHELF_LABEL=p.name,
     )
+    # Scrub any SHELF_* riders inherited from the server's own environment:
+    # the child must see exactly the contract this handler sets. A stale
+    # SHELF_FILE alongside SHELF_FILES is shadowed by shelf.py's precedence,
+    # but a stale SHELF_LABEL would silently override the derived
+    # "N clips" label on every batch drag, and a stale SHELF_AUTO=0 would
+    # silently downgrade every drop to the manual card.
+    for stale in ("SHELF_FILE", "SHELF_FILES", "SHELF_LABEL", "SHELF_AUTO"):
+        env.pop(stale, None)
+    if card_only:
+        env["SHELF_AUTO"] = "0"
+    if batch:
+        # One NSDraggingSession carries the whole set; shelf.py derives the
+        # card label itself (the sole basename for one clip, "N clips" for
+        # several), so no SHELF_LABEL is forced here.
+        env["SHELF_FILES"] = json.dumps([str(p) for p in validated])
+    else:
+        # Legacy single-clip path, byte-for-byte the env the page relied on
+        # before batches existed: the bare path plus its basename as the label.
+        env["SHELF_FILE"] = str(validated[0])
+        env["SHELF_LABEL"] = validated[0].name
     # Serialize the read-terminate-reap-spawn-store sequence: this sync
     # endpoint runs on Starlette's threadpool, so two overlapping drags could
     # otherwise both see the old proc, both spawn, and leak the one that loses
@@ -2158,6 +2346,117 @@ def shelf(body: ShelfBody, request: Request) -> dict:
                 stderr=subprocess.STDOUT,
             )
     return {"ok": True}
+
+
+# --- CapCut hand-off --------------------------------------------------------
+#
+# Push an explicit selection of clips into a CLOSED CapCut project's media
+# panel (webui/capcut.py), the additive-only successor to the removed sync
+# bin. Every path is validated through _safe_media_path exactly like /api/shelf
+# and /api/export, and every draft the send/undo endpoints touch must be one
+# CapCut itself lists, matched by its exact stored path (a made-up path can
+# never steer a write). All three sit behind the same _reject_cross_origin
+# guard as /api/shelf, since send/undo write files on the user's disk.
+
+
+class CapcutSendBody(BaseModel):
+    draft: str
+    files: list[str]
+
+
+class CapcutDraftBody(BaseModel):
+    draft: str
+
+
+def _resolve_capcut_draft(draft: str) -> str:
+    """Confirm *draft* is exactly the path of one of CapCut's own projects,
+    returning it unchanged, or raise 404.
+
+    The send/undo endpoints only ever act on a draft the user could have
+    picked from GET /api/capcut/projects. Matching by the exact stored path
+    both gives a clean 404 for a stale or unknown project and blocks a client
+    from steering a write at an arbitrary folder by passing a hand-crafted path
+    (capcut.send_clips would otherwise treat any folder holding a
+    draft_meta_info.json as a project). list_projects() reads CapCut's own
+    library and may raise CapCutError (e.g. CapCut not installed); that surfaces
+    as a 500 with its message, the same way GET /api/capcut/projects does.
+    """
+    try:
+        projects = capcut.list_projects()
+    except capcut.CapCutError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+    if not any(p["path"] == draft for p in projects):
+        raise HTTPException(status_code=404, detail="That CapCut project is not there")
+    return draft
+
+
+@app.get("/api/capcut/projects")
+def capcut_projects(request: Request) -> dict:
+    """List CapCut projects for the target picker (name, path, open, modified).
+
+    Read-only, but guarded like the write endpoints so a foreign page can't
+    even enumerate the user's projects. A missing or unreadable CapCut library
+    is a CapCutError, surfaced as a 500 whose detail the UI shows verbatim
+    (for example, telling the user CapCut is not installed).
+    """
+    _reject_cross_origin(request)
+    try:
+        return {"projects": capcut.list_projects()}
+    except capcut.CapCutError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/capcut/send")
+def capcut_send(body: CapcutSendBody, request: Request) -> dict:
+    """Append the selected clips to a closed CapCut project's media panel.
+
+    Validates the whole request before writing anything: at least one clip,
+    every clip path through _safe_media_path (same guard as export), and a
+    draft CapCut actually lists. capcut.send_clips is additive and atomic, so
+    its result dict (added / skipped / backup / panel_count) is returned
+    verbatim. Error mapping: an open draft is a 409 the user can act on (close
+    it, then resend); a clip that does not exist or a non-project path is the
+    ValueError -> 400; any other schema/write surprise is a 500 with the
+    engine's own message.
+    """
+    _reject_cross_origin(request)
+    if not body.files:
+        raise HTTPException(status_code=400, detail="Select clips first, then send.")
+    # Validate every path up front: a mixed selection (one good clip, one
+    # outside the footage folder or missing) fails the whole request rather
+    # than half-populate the panel, mirroring /api/export.
+    safe_paths = [_safe_media_path(f) for f in body.files]
+    draft = _resolve_capcut_draft(body.draft)
+    try:
+        return capcut.send_clips(draft, [str(p) for p in safe_paths])
+    except capcut.DraftOpenError:
+        raise HTTPException(
+            status_code=409,
+            detail="That project is open in CapCut. Close it there first, then send again.",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except capcut.CapCutError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/capcut/undo")
+def capcut_undo(body: CapcutDraftBody, request: Request) -> dict:
+    """Undo the last send to a CapCut project by restoring its newest backup.
+
+    Same draft validation as send. capcut.restore_last_backup is returned
+    verbatim (restored / backup / restored_files); an open draft is the only
+    error it raises, mapped to a 409 the user can act on the same way send does.
+    """
+    _reject_cross_origin(request)
+    draft = _resolve_capcut_draft(body.draft)
+    try:
+        return capcut.restore_last_backup(draft)
+    except capcut.DraftOpenError:
+        raise HTTPException(
+            status_code=409,
+            detail="That project is open in CapCut. Close it there first, then undo.",
+        )
 
 
 # --- Collections and favorites ---------------------------------------------
@@ -2991,6 +3290,45 @@ def export(body: ExportBody) -> dict:
     return {"ok": True, "path": str(dest_dir), "count": len(safe_paths), "copied": body.copy}
 
 
+def _idle_block() -> dict:
+    """The idle-unload state for /api/status and the settings endpoint: the
+    setting, whether the model is loaded, and the live countdown to sleep."""
+    reindexing = bool(state.reindex_status.get("running"))
+    loaded = _model_loaded()
+    return {
+        "enabled": bool(state.idle_settings["enabled"]),
+        "timeout_s": int(state.idle_settings["timeout_s"]),
+        "model_loaded": loaded,
+        "seconds_until_sleep": _seconds_until_idle_unload(
+            _now(), state.last_activity, state.idle_settings, loaded, reindexing
+        ),
+    }
+
+
+class IdleUnloadBody(BaseModel):
+    enabled: bool
+    timeout_s: int | None = None
+
+
+@app.post("/api/settings/idle_unload")
+def set_idle_unload(body: IdleUnloadBody) -> dict:
+    """Toggle idle-unload and optionally set the sleep timeout, taking effect
+    immediately and persisting across restarts. An unknown timeout is rejected
+    so the Settings picker and the server stay in step."""
+    if body.timeout_s is not None and body.timeout_s not in IDLE_TIMEOUT_CHOICES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"timeout_s must be one of {list(IDLE_TIMEOUT_CHOICES)} seconds.",
+        )
+    state.idle_settings = {
+        "enabled": bool(body.enabled),
+        "timeout_s": body.timeout_s if body.timeout_s is not None
+        else state.idle_settings["timeout_s"],
+    }
+    _save_idle_settings(state.idle_settings)
+    return _idle_block()
+
+
 @app.get("/api/status")
 def status() -> dict:
     stats = state.store.get_stats()
@@ -3003,6 +3341,7 @@ def status() -> dict:
         "sidecar": sidecar.counts(),
         "faces": sidecar.face_counts(),
         "reindex": state.reindex_status,
+        "idle_unload": _idle_block(),
         # Folder renames this server followed automatically, so the page can
         # mention it once -- the user's one chance to notice a wrong guess.
         "renamed_roots": RENAMED_ROOTS,
@@ -3095,11 +3434,58 @@ def _run_faces_stage(max_seconds: float = 0.0, force_paths: set[str] | None = No
         )
 
 
+def _run_heal_stage() -> None:
+    """Re-link clips that moved on disk, BEFORE the vector pass runs.
+
+    Ordering is the whole point (see the call site): a clip that was renamed or
+    dragged to another folder keeps valid vectors/segments/faces, only its path
+    changed. heal_moves re-keys the existing index onto the new path so the
+    `sentrysearch index` pass that follows sees it as already-indexed and does
+    not re-probe and re-embed multi-GB footage as if it were new.
+
+    Skipped silently when the store is not open (state.store is None): there is
+    nothing to re-key against. Isolated in its own try/except: heal is
+    best-effort housekeeping, and heal_moves already tolerates offline drives
+    itself, so any failure here is recorded to the log and the reindex carries
+    on rather than aborting. The agreed summary counts land in
+    reindex_status["heal"] so /api/status carries them to the frontend; on a
+    failure the key is left cleared (it was reset at reindex start) rather than
+    reporting a half-computed count.
+    """
+    if state.store is None:
+        return
+    state.reindex_status.update(
+        stage="heal", done=0, total=0, message="re-linking moved clips"
+    )
+
+    def _on_progress(stage: str, done: int, total: int) -> None:
+        state.reindex_status.update(
+            stage=stage, done=done, total=total, message="re-linking moved clips"
+        )
+
+    try:
+        result = heal.heal_moves(
+            state.store, sidecar, _connected_roots(), progress_cb=_on_progress
+        )
+        state.reindex_status["heal"] = {
+            "healed": len(result["healed"]),
+            "ambiguous": len(result["ambiguous"]),
+            "vanished_unmatched": len(result["vanished_unmatched"]),
+            "errors": len(result["errors"]),
+        }
+    except Exception as exc:  # noqa: BLE001 - heal must never abort the reindex
+        print(f"[webui] heal stage error: {exc}")
+
+
 def _run_reindex() -> None:
     with state.reindex_lock:
         state.reindex_status.update(
             running=True, stage="vectors", done=0, total=0, message="starting"
         )
+        # Drop any heal summary left over from a previous run so /api/status
+        # never shows a stale count before this run's heal stage recomputes it.
+        # The key is (re)added only when the heal stage actually runs below.
+        state.reindex_status.pop("heal", None)
         # The index runs in a separate `sentrysearch` process with its own model
         # copy. The web server's resident search model is idle during indexing,
         # so drop it first: otherwise an 8B model is held twice (~16GB wasted),
@@ -3156,11 +3542,22 @@ def _run_reindex() -> None:
             except Exception:  # noqa: BLE001 - reconnects are best-effort
                 pass
 
+            # Content-exact fallback, after the rename-shaped relink above and
+            # before the prune below: heal re-keys any clip relink left
+            # unclaimed onto its new path by content fingerprint, so the vector
+            # pass sees it as already-indexed instead of re-probing and
+            # re-embedding multi-GB footage as new. Ordering is the whole point
+            # -- a clip rescued by either relink or heal must survive the prune
+            # that follows. Self-isolated (see _run_heal_stage), so a heal
+            # failure never reaches the outer except and aborts the
+            # vector/metadata/OCR/speech/faces passes that follow.
+            _run_heal_stage()
+
             # Prune ghosts: clips whose file was moved/renamed/deleted while
-            # their drive stayed connected and that the reconnect above could
-            # not (safely) match. They can never resolve at the old path, so
-            # drop them before re-indexing pulls the file in at its new
-            # location. Offline-drive clips are untouched.
+            # their drive stayed connected and that neither the relink nor the
+            # heal pass above could (safely) match. They can never resolve at
+            # the old path, so drop them before re-indexing pulls the file in at
+            # its new location. Offline-drive clips are untouched.
             state.reindex_status.update(
                 stage="vectors", done=0, total=0, message="clearing moved clips"
             )
@@ -3173,7 +3570,7 @@ def _run_reindex() -> None:
             # library that now exceed it (limit just turned on, or lowered), so
             # the limit is honored everywhere and not just for new clips. A clip
             # the user force-added is exempt. The video files on disk are never
-            # touched — only the search index and the sidecar rows.
+            # touched, only the search index and the sidecar rows.
             if max_seconds:
                 state.reindex_status.update(
                     stage="vectors", done=0, total=0, message="tidying long clips"

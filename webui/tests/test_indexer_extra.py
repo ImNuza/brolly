@@ -1891,3 +1891,132 @@ class TestDetectFaces:
         analyzer = _StubAnalyzer([_StubFace(bbox=(0.0, 0.0, 10.0, 10.0))])
 
         assert indexer_extra._detect_faces(analyzer, not_an_image) == []
+
+
+# ---------------------------------------------------------------------------
+# Fingerprinting during the metadata pass (run)
+# ---------------------------------------------------------------------------
+#
+# run() records a content fingerprint (webui.fingerprint) for any file that
+# lacks one: a newly seen file gets fingerprinted right after its metadata is
+# recorded, and an already-indexed row whose fingerprint is still NULL (from
+# before fingerprints existed) is backfilled without a re-probe. A row that
+# already has a fingerprint is never touched again, so repeat runs stay cheap.
+# fingerprint.py is pure hashlib/os, so no model is loaded here.
+
+
+class TestRunFingerprint:
+    def test_run_fingerprints_a_newly_indexed_file(self, isolated_data_dir, sample_clip, tmp_path):
+        sidecar, indexer_extra = isolated_data_dir
+        from webui import fingerprint
+
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        resolved = str(dest.resolve())
+
+        indexer_extra.run(str(root))
+
+        stored = sidecar.get_fingerprint(resolved)
+        assert stored is not None
+        assert stored == fingerprint.compute_fingerprint(dest)
+
+    def test_run_backfills_fingerprint_for_existing_null_row_without_reprobing(
+        self, isolated_data_dir, sample_clip, tmp_path
+    ):
+        """A row indexed before fingerprints (metadata present, fingerprint
+        NULL) must be fingerprinted on the next run, and only fingerprinted:
+        its already-recorded metadata is neither re-probed nor overwritten."""
+        sidecar, indexer_extra = isolated_data_dir
+        from webui import fingerprint
+
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        resolved = str(dest.resolve())
+
+        # Simulate a pre-fingerprint row: metadata recorded, fingerprint NULL.
+        # The sentinel phash is a value probe_metadata would never produce, so
+        # its survival proves the backfill did not re-probe the clip.
+        sidecar.upsert_file(resolved, duration=5.0, phash="SENTINEL_PHASH")
+        assert sidecar.get_fingerprint(resolved) is None
+
+        indexer_extra.run(str(root))
+
+        assert sidecar.get_fingerprint(resolved) == fingerprint.compute_fingerprint(dest)
+        row = sidecar.get_file(resolved)
+        assert row["duration"] == 5.0
+        assert row["phash"] == "SENTINEL_PHASH"
+
+    def test_run_does_not_recompute_fingerprint_on_repeat_run(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        """Once a row has a fingerprint, a later run must not recompute it: the
+        NULL guard is what keeps a re-run over an unchanged library cheap."""
+        sidecar, indexer_extra = isolated_data_dir
+        from webui import fingerprint
+
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        resolved = str(dest.resolve())
+
+        indexer_extra.run(str(root))
+        first = sidecar.get_fingerprint(resolved)
+        assert first is not None
+
+        calls: list = []
+        real = fingerprint.compute_fingerprint
+
+        def _spy(path):
+            calls.append(str(path))
+            return real(path)
+
+        monkeypatch.setattr(indexer_extra.fingerprint, "compute_fingerprint", _spy)
+
+        indexer_extra.run(str(root))
+
+        assert calls == [], "a file that already has a fingerprint must not be re-fingerprinted"
+        assert sidecar.get_fingerprint(resolved) == first
+
+    def test_run_fingerprints_multiple_new_files_and_identical_bytes_share_a_fingerprint(
+        self, isolated_data_dir, sample_clip, tmp_path
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        a = root / "a.mp4"
+        b = root / "b.mp4"
+        a.write_bytes(sample_clip.read_bytes())
+        b.write_bytes(sample_clip.read_bytes())
+
+        indexer_extra.run(str(root))
+
+        fp_a = sidecar.get_fingerprint(str(a.resolve()))
+        fp_b = sidecar.get_fingerprint(str(b.resolve()))
+        assert fp_a is not None
+        assert fp_b is not None
+        # Byte-identical copies at two paths carry the same content fingerprint.
+        assert fp_a == fp_b
+        assert sidecar.files_missing_fingerprint() == []
+
+    def test_run_leaves_no_fingerprint_on_a_file_that_fails_to_probe(
+        self, isolated_data_dir, tmp_path
+    ):
+        """A file that raises during probing is skipped and left without a row,
+        so it carries no fingerprint and is retried on a later run rather than
+        being silently recorded as fingerprinted."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        broken = root / "broken.mp4"
+        broken.write_text("this is not a video file")
+
+        result = indexer_extra.run(str(root))
+
+        assert sidecar.has_file(str(broken.resolve())) is False
+        assert sidecar.get_fingerprint(str(broken.resolve())) is None
+        assert result["failed"] == 1

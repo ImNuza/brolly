@@ -1,6 +1,7 @@
 """ChromaDB vector store."""
 
 import hashlib
+import math
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -102,6 +103,20 @@ def _make_chunk_id(source_file: str, start_time: float) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
+def _finite_embedding(embedding) -> bool:
+    """True only when every component of *embedding* is a finite number.
+
+    A NaN or Inf embedding must never reach ChromaDB. Its cosine-distance HNSW
+    index build spins forever on a non-finite vector, which wedges count() and
+    query() for the WHOLE collection, not just the bad chunk. One NaN embedding
+    (a single clip whose model output went bad) once hung the entire search
+    index and, through /api/status calling count(), the web server with it.
+    Skipping the offending chunk keeps one unembeddable clip from poisoning
+    every other clip's searchability.
+    """
+    return all(math.isfinite(x) for x in embedding)
+
+
 class SentryStore:
     """Persistent vector store backed by ChromaDB."""
 
@@ -188,6 +203,11 @@ class SentryStore:
             if key not in meta and key != "embedding":
                 meta[key] = metadata[key]
 
+        if not _finite_embedding(embedding):
+            print(f"[store] skipped non-finite embedding for "
+                  f"{meta['source_file']} @ {meta['start_time']}s")
+            return
+
         self._collection.upsert(
             ids=[chunk_id],
             embeddings=[embedding],
@@ -202,6 +222,10 @@ class SentryStore:
         metadatas = []
 
         for chunk in chunks:
+            if not _finite_embedding(chunk["embedding"]):
+                print(f"[store] skipped non-finite embedding for "
+                      f"{chunk['source_file']} @ {chunk['start_time']}s")
+                continue
             chunk_id = _make_chunk_id(chunk["source_file"], chunk["start_time"])
             ids.append(chunk_id)
             embeddings.append(chunk["embedding"])
@@ -211,6 +235,11 @@ class SentryStore:
                 "end_time": float(chunk["end_time"]),
                 "indexed_at": now,
             })
+
+        # Every chunk in the batch was non-finite: nothing safe to write, and an
+        # empty upsert would error, so bail out.
+        if not ids:
+            return
 
         self._collection.upsert(
             ids=ids,
@@ -307,40 +336,73 @@ class SentryStore:
         return len(ids)
 
     def rename_file(self, old_path: str, new_path: str) -> int:
-        """Re-point every stored chunk of *old_path* at *new_path*, keeping the
-        embeddings. Returns the number of chunks moved.
+        """Re-key every chunk of a moved clip from old_path to new_path.
 
-        Chunk IDs are derived from the path, so a renamed/moved file needs its
-        chunks re-keyed: each is re-added under the ID the indexer would
-        compute for *new_path* (with source_file updated), then the old IDs
-        are deleted. The expensive embedding vectors are copied verbatim --
-        the file's content didn't change, only its address.
+        A clip that moves on disk is byte-for-byte the same footage, so its
+        embeddings are still valid; only its identity changed. Chunk ids are
+        derived from path plus start time (_make_chunk_id), so a move means
+        re-deriving ids and rewriting the source_file metadata, never paying to
+        re-embed. Returns the number of chunks re-keyed (0 when old_path holds
+        no chunks).
+
+        Raises ValueError if new_path is already indexed: folding a move onto a
+        path that owns chunks would silently mix two clips' embeddings under one
+        source_file with no way to tell them apart afterward.
         """
-        results = self._collection.get(
+        old = self._collection.get(
             where={"source_file": old_path},
-            include=["embeddings", "metadatas"],
+            include=["embeddings", "metadatas", "documents"],
         )
-        old_ids = results["ids"]
+        old_ids = old["ids"]
         if not old_ids:
             return 0
-        new_ids = []
-        embeddings = []
-        metadatas = []
+
+        # Guard before any write so a rejected rename leaves both paths intact.
+        if self.is_indexed(new_path):
+            raise ValueError(f"{new_path} is already indexed")
+
+        metadatas = old["metadatas"]
+        embeddings = old["embeddings"]
+        documents = old.get("documents")
+
+        new_ids: list[str] = []
+        new_embeddings: list[list[float]] = []
+        new_metadatas: list[dict] = []
         for i in range(len(old_ids)):
-            meta = dict(results["metadatas"][i])
-            meta["source_file"] = new_path
-            emb = results["embeddings"][i]
-            embeddings.append(emb.tolist() if hasattr(emb, "tolist") else list(emb))
-            metadatas.append(meta)
+            meta = metadatas[i]
+            # Copy every key (start_time, end_time, indexed_at, plus any extras)
+            # and swap only the path. start_time drives the id, so keeping it
+            # exact is what makes make_chunk_id(new_path, start) reproducible.
+            new_meta = dict(meta)
+            new_meta["source_file"] = new_path
+            new_metadatas.append(new_meta)
             new_ids.append(_make_chunk_id(new_path, meta["start_time"]))
-        self._collection.upsert(ids=new_ids, embeddings=embeddings, metadatas=metadatas)
-        # Only delete old IDs the upsert didn't just (re)write: an id can
-        # coincide only if old and new hash alike, and deleting it then would
-        # drop the freshly moved chunk.
-        stale = list(set(old_ids) - set(new_ids))
-        if stale:
-            self._collection.delete(ids=stale)
-        return len(new_ids)
+            # Chroma hands embeddings back as numpy arrays; tolist() gives the
+            # plain floats upsert wants. The vector is carried over verbatim: it
+            # already cleared the NaN guard on the way in, so re-filtering or
+            # renormalizing here would only risk corrupting a good embedding.
+            emb = embeddings[i]
+            new_embeddings.append(
+                emb.tolist() if hasattr(emb, "tolist") else list(emb)
+            )
+
+        # get() returns documents as a list of None when none were ever stored
+        # (this store never sets them), and upsert rejects a None mixed among
+        # real documents. So only forward documents when every chunk has one.
+        upsert_kwargs = {
+            "ids": new_ids,
+            "embeddings": new_embeddings,
+            "metadatas": new_metadatas,
+        }
+        if documents is not None and all(d is not None for d in documents):
+            upsert_kwargs["documents"] = list(documents)
+
+        # Write the new chunks before deleting the old ids: a crash in between
+        # can leave a duplicate to clean up on the next reindex, but never drops
+        # an embedding the way delete-then-upsert would.
+        self._collection.upsert(**upsert_kwargs)
+        self._collection.delete(ids=old_ids)
+        return len(old_ids)
 
     def get_stats(self) -> dict:
         """Return store statistics."""

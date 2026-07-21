@@ -64,8 +64,18 @@ CREATE TABLE IF NOT EXISTS files (
     width INTEGER,
     height INTEGER,
     phash TEXT,
-    indexed_at TEXT
+    indexed_at TEXT,
+    fingerprint TEXT
 )
+"""
+
+# The content fingerprint (webui.fingerprint) is a nullable sibling of phash:
+# a move-stable identity for a clip's bytes, used by the heal flow to tell a
+# renamed/moved clip apart from a brand new one. Indexed because heal groups
+# rows by fingerprint (fingerprint_map) to find a moved file's old row; the
+# index keeps that grouping cheap as the library grows.
+_SCHEMA_FILES_FINGERPRINT_INDEX = """
+CREATE INDEX IF NOT EXISTS idx_files_fingerprint ON files(fingerprint)
 """
 
 # FTS5 covers OCR and transcript text, since both are literal lookups
@@ -207,6 +217,21 @@ def _migrate_per_pass_tracking_columns(con: sqlite3.Connection) -> None:
             con.execute(f"ALTER TABLE files ADD COLUMN {column} INTEGER DEFAULT 0")
 
 
+def _migrate_files_fingerprint_column(con: sqlite3.Connection) -> None:
+    """Add the files.fingerprint column to an older files table (from before
+    content fingerprints existed), without touching existing rows.
+
+    Same PRAGMA-checked pattern as _migrate_per_pass_tracking_columns: SQLite
+    has no ADD COLUMN IF NOT EXISTS. The column defaults to NULL, which the
+    metadata pass reads as "not fingerprinted yet" and backfills on its next
+    run, so every already-indexed clip picks up a fingerprint without a full
+    reindex and none are silently treated as already done.
+    """
+    existing = {row["name"] for row in con.execute("PRAGMA table_info(files)").fetchall()}
+    if "fingerprint" not in existing:
+        con.execute("ALTER TABLE files ADD COLUMN fingerprint TEXT")
+
+
 def _migrate_persons_folder_column(con: sqlite3.Connection) -> None:
     """Add the persons.folder scope column to an older persons table (from
     add-face-recognition), without touching existing rows.
@@ -245,6 +270,8 @@ def init_db() -> None:
     try:
         con.execute(_SCHEMA_FILES)
         _migrate_per_pass_tracking_columns(con)
+        _migrate_files_fingerprint_column(con)
+        con.execute(_SCHEMA_FILES_FINGERPRINT_INDEX)
         try:
             con.execute(_SCHEMA_SEGMENTS_FTS5)
         except sqlite3.OperationalError:
@@ -338,6 +365,78 @@ def has_file(path: str) -> bool:
         return row is not None
     finally:
         con.close()
+
+
+def set_fingerprint(path: str, fingerprint: str) -> None:
+    """Record *path*'s content fingerprint (see webui.fingerprint).
+
+    An UPDATE, so it is a no-op when *path* has no files row yet (the same
+    row-must-exist contract as _mark_pass_done): the metadata pass upserts the
+    row first, then sets the fingerprint, and the backfill path only ever
+    fingerprints a row that already exists.
+    """
+    con = connect()
+    try:
+        con.execute("UPDATE files SET fingerprint = ? WHERE path = ?", (fingerprint, path))
+        con.commit()
+    finally:
+        con.close()
+
+
+def get_fingerprint(path: str) -> str | None:
+    """Return *path*'s stored content fingerprint, or None if the row is
+    absent or has not been fingerprinted yet (a NULL fingerprint column).
+
+    The metadata pass treats None as "needs fingerprinting" for both a brand
+    new file and an older row indexed before fingerprints existed, so the two
+    cases (no row, NULL column) collapse to the same "compute it" outcome here.
+    """
+    con = connect()
+    try:
+        row = con.execute("SELECT fingerprint FROM files WHERE path = ?", (path,)).fetchone()
+        return row["fingerprint"] if row is not None else None
+    finally:
+        con.close()
+
+
+def files_missing_fingerprint() -> list[str]:
+    """Return the paths of files rows whose fingerprint is still NULL, sorted.
+
+    The one-time backfill set: rows the metadata pass recorded before content
+    fingerprints existed. Ordered by path so a caller processing the backlog
+    has deterministic progress.
+    """
+    con = connect()
+    try:
+        rows = con.execute(
+            "SELECT path FROM files WHERE fingerprint IS NULL ORDER BY path"
+        ).fetchall()
+        return [row["path"] for row in rows]
+    finally:
+        con.close()
+
+
+def fingerprint_map() -> dict[str, list[str]]:
+    """Return non-NULL fingerprint -> list of paths that carry it, each path
+    list sorted.
+
+    Heal groups rows by fingerprint to spot a moved clip: a fingerprint that
+    maps to a path no longer on disk plus a new path not yet indexed is the
+    signature of a rename. Rows still missing a fingerprint (NULL) are omitted,
+    since they cannot participate in that match yet.
+    """
+    con = connect()
+    try:
+        rows = con.execute(
+            "SELECT fingerprint, path FROM files "
+            "WHERE fingerprint IS NOT NULL ORDER BY fingerprint, path"
+        ).fetchall()
+    finally:
+        con.close()
+    grouped: dict[str, list[str]] = {}
+    for row in rows:
+        grouped.setdefault(row["fingerprint"], []).append(row["path"])
+    return grouped
 
 
 def _mark_pass_done(path: str, column: str) -> None:
@@ -1110,21 +1209,35 @@ def _apply_rename(
     return changed
 
 
-def rename_file(path: str, new_path: str, new_folder: str | None = None) -> bool:
-    """Re-point one clip from *path* to *new_path* across every path-bearing
-    table, preserving everything else about it: metadata, per-pass done
-    flags, favorites, collection memberships, OCR/speech segments, face
-    detections, and skipped/force-index status.
+def rename_file(old_path: str, new_path: str, new_folder: str | None = None) -> bool:
+    """Re-point one clip from *old_path* to *new_path* across every
+    path-bearing table, preserving everything else about it: metadata,
+    fingerprint, per-pass done flags, favorites, collection memberships,
+    OCR/speech segments, face detections, and skipped/force-index status.
 
     Used when the file was renamed or moved on disk -- the clip is the same,
     only its address changed, so nothing has to be re-derived. *new_folder*,
     when given, replaces the folder label on files/skipped rows (a move can
-    land the clip in a different subfolder). Collisions merge; see
-    _apply_rename. Returns whether a files row moved.
+    land the clip in a different subfolder); when None the label is left
+    alone. Returns whether a files row moved; skipped/force rows follow the
+    rename even when no files row exists.
+
+    Raises ValueError when *new_path* already has a files row, BEFORE any
+    write: folding a move onto an occupied path would merge two distinct
+    clips' rows with no way to separate them again, and heal's rollback
+    contract depends on the refusal (the same guard the vector store's
+    rename_file makes). Deliberate folder-level merges still exist, via
+    rename_under_root, which calls _apply_rename directly.
     """
     con = connect()
     try:
-        changed = _apply_rename(con, path, new_path, new_folder)
+        if con.execute(
+            "SELECT 1 FROM files WHERE path = ?", (new_path,)
+        ).fetchone() is not None:
+            raise ValueError(
+                f"cannot rename onto {new_path!r}: it already has a files row"
+            )
+        changed = _apply_rename(con, old_path, new_path, new_folder)
         con.commit()
         return changed
     finally:

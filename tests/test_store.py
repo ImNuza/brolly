@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from sentrysearch.store import _make_chunk_id
+from sentrysearch.store import _finite_embedding, _make_chunk_id
 
 
 class TestMakeChunkId:
@@ -24,6 +24,17 @@ class TestMakeChunkId:
         cid = _make_chunk_id("test.mp4", 0.0)
         assert len(cid) == 16
         int(cid, 16)  # should not raise
+
+
+class TestFiniteEmbedding:
+    def test_accepts_finite(self):
+        assert _finite_embedding([0.1, -2.0, 3.5, 0.0])
+
+    def test_rejects_nan(self):
+        assert not _finite_embedding([0.1, float("nan"), 0.2])
+
+    def test_rejects_inf(self):
+        assert not _finite_embedding([0.1, float("inf"), 0.2])
 
 
 def _make_embedding(seed: float = 1.0, dim: int = 768) -> list[float]:
@@ -94,6 +105,28 @@ class TestSentryStore:
         meta = {"source_file": "v.mp4", "start_time": 0.0, "end_time": 30.0}
         tmp_store.add_chunk("same_id", emb1, meta)
         tmp_store.add_chunk("same_id", emb2, meta)
+        assert tmp_store.get_stats()["total_chunks"] == 1
+
+    def test_add_chunk_skips_non_finite_embedding(self, tmp_store):
+        # A NaN embedding must never be stored: ChromaDB's HNSW index build
+        # spins forever on a non-finite vector and wedges the whole collection
+        # (count()/query() hang), which is exactly what took the web UI down.
+        bad = _make_embedding(seed=1.0)
+        bad[0] = float("nan")
+        tmp_store.add_chunk("bad", bad, {
+            "source_file": "v.mp4", "start_time": 0.0, "end_time": 30.0,
+        })
+        assert tmp_store.get_stats()["total_chunks"] == 0
+
+    def test_add_chunks_keeps_only_finite(self, tmp_store):
+        good = _make_embedding(seed=1.0)
+        nan = _make_embedding(seed=2.0); nan[5] = float("nan")
+        inf = _make_embedding(seed=3.0); inf[7] = float("inf")
+        tmp_store.add_chunks([
+            {"source_file": "v.mp4", "start_time": 0.0, "end_time": 30.0, "embedding": good},
+            {"source_file": "v.mp4", "start_time": 30.0, "end_time": 60.0, "embedding": nan},
+            {"source_file": "v.mp4", "start_time": 60.0, "end_time": 90.0, "embedding": inf},
+        ])
         assert tmp_store.get_stats()["total_chunks"] == 1
 
     def test_has_chunk(self, tmp_store):
@@ -172,6 +205,94 @@ class TestSentryStore:
         results = tmp_store.search(emb, n_results=1)
         assert len(results) == 1
         assert results[0]["score"] > 0.99
+
+
+class TestRenameFile:
+    def test_rename_moves_chunks_to_new_path(self, tmp_store):
+        for i in range(3):
+            start = float(i * 30)
+            tmp_store.add_chunk(
+                tmp_store.make_chunk_id("/old/clip.mp4", start),
+                _make_embedding(seed=float(i)),
+                {
+                    "source_file": "/old/clip.mp4",
+                    "start_time": start,
+                    "end_time": start + 30.0,
+                },
+            )
+        before = tmp_store.get_stats()["total_chunks"]
+
+        moved = tmp_store.rename_file("/old/clip.mp4", "/new/clip.mp4")
+
+        assert moved == 3
+        assert not tmp_store.is_indexed("/old/clip.mp4")
+        assert tmp_store.is_indexed("/new/clip.mp4")
+        # Nothing lost or duplicated: same total, all under the new path.
+        assert tmp_store.get_stats()["total_chunks"] == before
+        hits = tmp_store.search(_make_embedding(seed=0.0), n_results=10)
+        assert hits
+        assert all(h["source_file"] == "/new/clip.mp4" for h in hits)
+
+    def test_rename_preserves_embedding_exactly(self, tmp_store):
+        emb = _make_embedding(seed=7.0)
+        tmp_store.add_chunk("c1", emb, {
+            "source_file": "/old/v.mp4", "start_time": 5.0, "end_time": 8.0,
+        })
+        # Compare against what chroma actually holds (float32), not the float64
+        # input, so this asserts the move copied the stored vector verbatim.
+        stored_before = tmp_store.get_chunk_embedding("/old/v.mp4", 5.0)
+
+        tmp_store.rename_file("/old/v.mp4", "/new/v.mp4")
+
+        stored_after = tmp_store.get_chunk_embedding("/new/v.mp4", 5.0)
+        assert stored_after is not None
+        assert stored_after == stored_before
+        assert tmp_store.get_chunk_embedding("/old/v.mp4", 5.0) is None
+
+    def test_rename_rederives_chunk_ids(self, tmp_store):
+        old_id = tmp_store.make_chunk_id("/old/v.mp4", 30.0)
+        tmp_store.add_chunk(old_id, _make_embedding(), {
+            "source_file": "/old/v.mp4", "start_time": 30.0, "end_time": 60.0,
+        })
+        assert tmp_store.has_chunk(old_id)
+
+        tmp_store.rename_file("/old/v.mp4", "/new/v.mp4")
+
+        new_id = tmp_store.make_chunk_id("/new/v.mp4", 30.0)
+        assert tmp_store.has_chunk(new_id)
+        assert not tmp_store.has_chunk(old_id)
+
+    def test_rename_unindexed_path_returns_zero_and_no_change(self, tmp_store):
+        tmp_store.add_chunk("keep", _make_embedding(), {
+            "source_file": "/present.mp4", "start_time": 0.0, "end_time": 30.0,
+        })
+        before = tmp_store.get_stats()
+
+        moved = tmp_store.rename_file("/absent.mp4", "/whatever.mp4")
+
+        assert moved == 0
+        assert tmp_store.get_stats() == before
+        assert not tmp_store.is_indexed("/whatever.mp4")
+
+    def test_rename_onto_indexed_path_raises_and_leaves_both(self, tmp_store):
+        tmp_store.add_chunk("o1", _make_embedding(seed=1.0), {
+            "source_file": "/old.mp4", "start_time": 0.0, "end_time": 30.0,
+        })
+        tmp_store.add_chunk("n1", _make_embedding(seed=2.0), {
+            "source_file": "/new.mp4", "start_time": 0.0, "end_time": 30.0,
+        })
+        old_before = tmp_store.get_chunk_embedding("/old.mp4", 0.0)
+        new_before = tmp_store.get_chunk_embedding("/new.mp4", 0.0)
+
+        with pytest.raises(ValueError, match="/new.mp4"):
+            tmp_store.rename_file("/old.mp4", "/new.mp4")
+
+        # Guard fires before any write, so both clips are exactly as they were.
+        assert tmp_store.get_stats()["total_chunks"] == 2
+        assert tmp_store.is_indexed("/old.mp4")
+        assert tmp_store.is_indexed("/new.mp4")
+        assert tmp_store.get_chunk_embedding("/old.mp4", 0.0) == old_before
+        assert tmp_store.get_chunk_embedding("/new.mp4", 0.0) == new_before
 
 
 # ---------------------------------------------------------------------------
