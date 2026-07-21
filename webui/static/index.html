@@ -1144,6 +1144,70 @@
     .wrap { padding: 0 18px; }
     .grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
   }
+
+  /* --- Two-pane layout: left = monitored folders + indexing, right = search --- */
+  .layout {
+    display: grid;
+    grid-template-columns: 300px minmax(0, 1fr);
+    gap: 28px;
+    align-items: start;
+    padding-bottom: 60px;
+  }
+  .pane-left { position: sticky; top: 20px; display: flex; flex-direction: column; gap: 18px; }
+  .pane-right { min-width: 0; }
+  .pane-card {
+    background: linear-gradient(180deg, var(--bg-2), var(--bg));
+    border: 1px solid var(--line-2);
+    border-radius: 16px;
+    padding: 16px;
+  }
+  .pane-title {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.14em;
+    text-transform: uppercase; color: var(--faint); margin-bottom: 12px;
+  }
+  .folder-list { display: flex; flex-direction: column; gap: 4px; }
+  .folder-item {
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 10px; border-radius: 10px; cursor: pointer;
+    border: 1px solid transparent; transition: background 0.15s ease, border-color 0.15s ease;
+  }
+  .folder-item:hover { background: var(--bg-3); }
+  .folder-item.active { background: var(--accent-soft); border-color: var(--accent); }
+  .folder-item.offline { opacity: 0.5; }
+  .fi-name {
+    flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; font-size: 13px; color: var(--text);
+  }
+  .fi-count { font-family: var(--mono); font-size: 11px; color: var(--faint); }
+  .fi-stray {
+    font-family: var(--mono); font-size: 10px; font-weight: 600;
+    color: #1a0d05; background: var(--accent-2); border-radius: 999px; padding: 1px 7px;
+  }
+  .fi-offline-tag { font-family: var(--mono); font-size: 10px; color: var(--faint); }
+  .fi-remove {
+    flex: none; opacity: 0; background: none; border: none;
+    color: var(--faint); cursor: pointer; padding: 2px; border-radius: 6px;
+    display: inline-flex; transition: color 0.15s ease, opacity 0.15s ease;
+  }
+  .folder-item:hover .fi-remove { opacity: 1; }
+  .fi-remove:hover { color: var(--danger); }
+  .folder-item.all-folders .fi-remove { display: none; }
+
+  /* Re-index panel sits in the left pane now: trim its outer margin/padding. */
+  .pane-left .reindex-bar { margin: 0; padding: 16px 18px; }
+  .rb-controls { display: flex; gap: 10px; margin-top: 16px; }
+  .rb-pause, .rb-resume {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase;
+    padding: 8px 16px; border-radius: 999px; cursor: pointer;
+    border: 1px solid var(--line-2); background: transparent; color: var(--muted);
+    transition: all 0.2s ease;
+  }
+  .rb-pause:hover, .rb-resume:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+
+  @media (max-width: 900px) {
+    .layout { grid-template-columns: 1fr; gap: 20px; }
+    .pane-left { position: static; }
+  }
 </style>
 </head>
 <body>
@@ -1164,6 +1228,40 @@
       </div>
     </header>
 
+    <div class="layout">
+      <aside class="pane-left">
+        <div class="pane-card">
+          <div class="pane-title">Folders</div>
+          <div class="folder-list" id="folderList"></div>
+        </div>
+
+        <div class="reindex-bar" id="reindexBar" hidden>
+          <div class="rb-head">
+            <span class="rb-title">
+              <span class="rb-spinner" id="rbSpinner"></span>
+              <svg class="rb-alert" id="rbAlert" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+              <span id="rbHeading">Indexing…</span>
+            </span>
+            <span class="rb-eta" id="rbEta"></span>
+          </div>
+          <div class="rb-steps" id="rbSteps"></div>
+          <div class="rb-track"><div class="rb-fill" id="rbFill"></div></div>
+          <div class="rb-foot">
+            <span class="rb-sub" id="rbSub"></span>
+            <span class="rb-pct" id="rbPct"></span>
+          </div>
+          <div class="rb-controls" id="rbControls" hidden>
+            <button class="rb-pause" id="rbPause" type="button">Pause</button>
+            <button class="rb-resume" id="rbResume" type="button" hidden>Resume</button>
+          </div>
+          <div class="rb-actions" id="rbActions" hidden>
+            <button class="rb-retry" id="rbRetry" type="button">Try again</button>
+            <button class="rb-dismiss" id="rbDismiss" type="button">Dismiss</button>
+          </div>
+        </div>
+      </aside>
+
+      <section class="pane-right">
     <div class="search">
       <div class="search-field" id="searchField">
         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
@@ -1176,8 +1274,6 @@
       </div>
       <div class="modes" id="modes">
         <button class="mode-btn active" id="modeScene" type="button" data-mode="scene" title="Search by scene content (visual meaning)">Scene</button>
-        <button class="mode-btn" id="modeOcr" type="button" data-mode="ocr" title="Search words that appear on screen">On-screen text</button>
-        <button class="mode-btn" id="modeSpeech" type="button" data-mode="speech" title="Search words that are spoken">Spoken</button>
         <button class="mode-btn" id="modePeople" type="button" data-mode="people" title="Find every clip a person appears in">People</button>
       </div>
       <div class="chips" id="chips">
@@ -1208,34 +1304,10 @@
 
     <div class="filters">
       <div class="grp">
-        <span class="lbl">Folder</span>
-        <select id="fFolder">
-          <option value="">All folders</option>
-        </select>
-      </div>
-      <div class="sep"></div>
-      <div class="grp">
-        <span class="lbl">Length</span>
-        <input id="fMinDur" type="number" min="0" step="1" placeholder="min s" />
-        <span class="to">to</span>
-        <input id="fMaxDur" type="number" min="0" step="1" placeholder="max s" />
-      </div>
-      <div class="sep"></div>
-      <div class="grp">
         <span class="lbl">Shot</span>
         <input id="fAfter" type="date" />
         <span class="to">to</span>
         <input id="fBefore" type="date" />
-      </div>
-      <div class="sep"></div>
-      <div class="grp">
-        <span class="lbl">Min res</span>
-        <select id="fMinRes">
-          <option value="">Any</option>
-          <option value="720">720p</option>
-          <option value="1080">1080p</option>
-          <option value="2160">2160p</option>
-        </select>
       </div>
       <div class="sep"></div>
       <div class="grp">
@@ -1246,11 +1318,6 @@
           <option value="0.5">High only</option>
         </select>
       </div>
-      <div class="sep"></div>
-      <label class="grp group-toggle">
-        <input id="fGroup" type="checkbox" />
-        <span class="lbl">Group takes</span>
-      </label>
       <button class="clear-filters-btn" id="clearFilters">Clear filters</button>
     </div>
 
@@ -1259,32 +1326,13 @@
       <div class="n" id="rn"></div>
     </div>
 
-    <div class="reindex-bar" id="reindexBar" hidden>
-      <div class="rb-head">
-        <span class="rb-title">
-          <span class="rb-spinner" id="rbSpinner"></span>
-          <svg class="rb-alert" id="rbAlert" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-          <span id="rbHeading">Indexing…</span>
-        </span>
-        <span class="rb-eta" id="rbEta"></span>
-      </div>
-      <div class="rb-steps" id="rbSteps"></div>
-      <div class="rb-track"><div class="rb-fill" id="rbFill"></div></div>
-      <div class="rb-foot">
-        <span class="rb-sub" id="rbSub"></span>
-        <span class="rb-pct" id="rbPct"></span>
-      </div>
-      <div class="rb-actions" id="rbActions" hidden>
-        <button class="rb-retry" id="rbRetry" type="button">Try again</button>
-        <button class="rb-dismiss" id="rbDismiss" type="button">Dismiss</button>
-      </div>
-    </div>
-
     <div id="stage">
       <div class="state" id="welcome">
         <div class="big">What are you looking for?</div>
         <p>Describe a moment in plain language and get the clips that match, ranked by relevance. Or skip the query and hit Highlights to surface the most visually distinctive clips instead.</p>
       </div>
+    </div>
+      </section>
     </div>
   </div>
 
@@ -1472,19 +1520,24 @@
   let selectMode = false;
   let selectedItems = new Map();
 
-  // Search mode: "scene" hits /api/search (vector, the default), "ocr" and
-  // "speech" hit /api/search_text (lexical FTS over sidecar segments) with
-  // source=ocr / source=speech respectively. Only run() branches on this;
-  // image search, find-similar, and highlights are scene-only actions and
-  // stay wired to their own endpoints regardless of the active mode.
+  // Search mode: "scene" hits /api/search (vector, the default) and "people"
+  // runs face search. On-screen-text and spoken search were removed with the
+  // OCR/transcript indexing passes, so there is no lexical text mode anymore.
   let currentMode = "scene";
-  const MODE_SOURCE = { ocr: "ocr", speech: "speech" };
   const MODE_PLACEHOLDER = {
     scene: "Describe a scene, or drop an image...",
-    ocr: "Search words that appear on screen...",
-    speech: "Search words that are spoken...",
     people: "Type a name to filter people, or click a person...",
   };
+
+  // Folder scope lives in the left pane now (not a filter dropdown): "" means
+  // the whole library, otherwise a monitored root's absolute path that every
+  // search/highlights/people action scopes to. The left-pane folder list sets
+  // this and re-runs the active view. Kept separate from the right-pane
+  // filters so "Clear filters" never silently changes which folder is scoped.
+  let folderScope = "";
+  // Tracks whether the scene stage is currently showing Highlights (vs a query
+  // search), so a folder-scope change re-runs the right kind of scene view.
+  let highlightsActive = false;
 
   // People mode state: the enrolled person list (loaded on entering the
   // mode and after enroll/delete), the id whose clips are currently shown
@@ -1604,17 +1657,17 @@
     return `${p2(hr)}:${p2(min)}:${p2(sec)}.${p3(ms)}`;
   }
 
-  // Re-index runs five stages back to back, each reporting done/total.
-  // Give each a plain-language name and a step number so the bar reads as
-  // "Step 2 of 5 · Reading clip details" rather than a bare code word.
+  // Re-index runs three user-facing stages back to back, each reporting
+  // done/total. Give each a plain-language name and a step number so the bar
+  // reads as "Step 2 of 3 · Reading clip details" rather than a bare code
+  // word. The backend's "heal" pre-step (re-linking moved clips) has no entry
+  // here, so it falls back to Step 1 · Scene ("Getting ready" while it runs).
   const RX_STAGES = {
     vectors:  { n: 1, label: "Scene indexing", short: "Scene" },
     metadata: { n: 2, label: "Reading clip details", short: "Details" },
-    ocr:      { n: 3, label: "Reading on-screen text", short: "Text" },
-    speech:   { n: 4, label: "Transcribing speech", short: "Speech" },
-    faces:    { n: 5, label: "Finding faces", short: "Faces" },
+    faces:    { n: 3, label: "Finding faces", short: "Faces" },
   };
-  const RX_ORDER = ["vectors", "metadata", "ocr", "speech", "faces"];
+  const RX_ORDER = ["vectors", "metadata", "faces"];
   const RX_TOTAL_STAGES = RX_ORDER.length;
 
   // Throughput tracker for the time-remaining estimate. Reset whenever the
@@ -1632,7 +1685,7 @@
   // status never re-announces itself.
   let wasReindexing = false;
 
-  // Paint the five-stage stepper: stages before the current one are done, the
+  // Paint the three-stage stepper: stages before the current one are done, the
   // current one is active (or failed), later ones are pending.
   function renderSteps(currentStage, failed, allDone) {
     // allDone pushes the cursor past the last stage so every step reads as
@@ -1716,10 +1769,19 @@
         rxDismissed = false;                  // a fresh run clears any prior dismissal
         wasReindexing = true;                 // so the finish transition can report heals
         $("reindex").disabled = true;
-        $("count").innerHTML = "indexing…";
+        $("count").innerHTML = rx.paused ? "paused" : "indexing…";
         bar.hidden = false;
         bar.classList.remove("rb-error");
         bar.classList.remove("rb-warn");
+
+        // Pause/Resume controls show only while a run is in progress; the pair
+        // swaps on the reported paused flag.
+        const controls = $("rbControls");
+        if (controls) {
+          controls.hidden = false;
+          $("rbPause").hidden = !!rx.paused;
+          $("rbResume").hidden = !rx.paused;
+        }
 
         const info = RX_STAGES[rx.stage] || { n: 1, label: "Getting ready" };
         renderSteps(rx.stage, false);
@@ -1757,7 +1819,8 @@
           $("rbSub").textContent = phrase;
           $("rbEta").textContent = "";
         }
-        $("rbHeading").innerHTML = "Step <b>" + info.n + "</b> of " + RX_TOTAL_STAGES + " · " + info.label;
+        $("rbHeading").innerHTML = "Step <b>" + info.n + "</b> of " + RX_TOTAL_STAGES + " · " + info.label
+          + (rx.paused ? " · Paused" : "");
       } else if (isError && !rxDismissed) {
         // A failed run stays on screen instead of silently collapsing to
         // "0 clips indexed", so the user knows it stopped and can retry.
@@ -1766,6 +1829,7 @@
         bar.hidden = false;
         bar.classList.remove("rb-warn");
         bar.classList.add("rb-error");
+        if ($("rbControls")) $("rbControls").hidden = true;
         $("rbEta").textContent = "";
         $("rbPct").textContent = "";
         const fill = $("rbFill");
@@ -1790,6 +1854,7 @@
         bar.hidden = false;
         bar.classList.remove("rb-error");
         bar.classList.add("rb-warn");
+        if ($("rbControls")) $("rbControls").hidden = true;
         $("rbEta").textContent = "";
         $("rbPct").textContent = "";
         const fill = $("rbFill");
@@ -1814,6 +1879,10 @@
         bar.hidden = true;
         bar.classList.remove("rb-error");
         bar.classList.remove("rb-warn");
+        if ($("rbControls")) $("rbControls").hidden = true;
+        // A finished run also refreshes the left-pane folder list so indexed
+        // and stray counts reflect what the run just pulled in.
+        if (wasReindexing) loadFoldersStatus();
         rxTrack = { stage: null, startT: 0, startDone: 0 };
         // A clean run just finished under this page's watch: if the heal pass
         // re-linked any moved clips, say so once, on the running->done edge.
@@ -1829,34 +1898,87 @@
     } catch (e) { $("count").textContent = ""; return false; }
   }
 
-  async function loadFolders() {
+  // The left-pane monitored-folder list: each root with its indexed count, a
+  // stray badge (on-disk clips not yet indexed), a ✕ remove, and offline
+  // dimming, plus an "All folders" entry that scopes to the whole library.
+  // Backed by /api/folders_status. Idempotent: adding/removing a folder or a
+  // finished index re-calls it.
+  let foldersStatus = [];
+  async function loadFoldersStatus() {
     try {
-      const r = await fetch("/api/folders"); const data = await r.json();
-      const select = $("fFolder");
-      // Idempotent: adding/removing a footage folder re-calls this, so drop
-      // any previously-appended options (keeping "All folders" and the
-      // current selection when it still exists) before re-listing.
-      const prev = select.value;
-      while (select.options.length > 1) select.remove(1);
-      (data.folders || []).forEach((folder) => {
-        const opt = document.createElement("option");
-        opt.value = folder;
-        opt.textContent = folder;
-        select.appendChild(opt);
-      });
-      if (prev && Array.from(select.options).some((o) => o.value === prev)) {
-        select.value = prev;
-      }
-    } catch (e) { /* folder list is a nice-to-have; leave "All folders" only */ }
+      const r = await fetch("/api/folders_status");
+      const data = await r.json();
+      foldersStatus = data.folders || [];
+    } catch (e) { foldersStatus = []; }
+    // Drop a scope that no longer exists (its folder was removed) back to All.
+    if (folderScope && !foldersStatus.some((f) => f.path === folderScope)) {
+      folderScope = "";
+    }
+    renderFolderList();
   }
 
+  function renderFolderList() {
+    const host = $("folderList");
+    if (!host) return;
+    host.innerHTML = "";
+
+    const all = document.createElement("div");
+    all.className = "folder-item all-folders" + (folderScope === "" ? " active" : "");
+    all.innerHTML = '<span class="fi-name">All folders</span>';
+    all.addEventListener("click", () => selectFolderScope(""));
+    host.appendChild(all);
+
+    foldersStatus.forEach((f) => {
+      const item = document.createElement("div");
+      item.className = "folder-item"
+        + (folderScope === f.path ? " active" : "")
+        + (f.exists ? "" : " offline");
+      const stray = (f.stray_count || 0) > 0
+        ? '<span class="fi-stray" title="' + f.stray_count + ' clip(s) on disk not indexed yet">+' + f.stray_count + '</span>'
+        : "";
+      const tail = f.exists
+        ? '<span class="fi-count">' + (f.indexed_count || 0) + '</span>' + stray
+        : '<span class="fi-offline-tag">offline</span>';
+      item.innerHTML =
+        '<span class="fi-name" title="' + escapeHtml(f.path) + '">' + escapeHtml(f.name || f.path) + '</span>'
+        + tail
+        + '<button class="fi-remove" type="button" title="Stop indexing this folder">'
+        + '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>'
+        + '</button>';
+      item.addEventListener("click", (e) => {
+        if (e.target.closest(".fi-remove")) return;
+        selectFolderScope(f.path);
+      });
+      item.querySelector(".fi-remove").addEventListener("click", (e) => {
+        e.stopPropagation();
+        removeFootageFolder(f.path);
+      });
+      host.appendChild(item);
+    });
+  }
+
+  // Set the scoped folder from the left pane and re-run whatever view is on
+  // screen so results, people, and highlights immediately reflect the scope.
+  function selectFolderScope(path) {
+    if (folderScope === path) return;
+    folderScope = path;
+    renderFolderList();
+    if (currentMode === "people") {
+      loadPersons();
+      if (facesViewOpen) openFacesView();
+      else rerunActiveFaceSearch();
+      return;
+    }
+    if ($("q").value.trim()) run();
+    else if (highlightsActive) runHighlights();
+  }
+
+  // Clear the right-pane filters only (Confidence + Shoot-date). Folder scope
+  // is a left-pane selection and is left untouched, so clearing filters never
+  // silently changes which folder you are looking at.
   function clearFilters() {
-    $("fFolder").value = "";
-    $("fMinDur").value = "";
-    $("fMaxDur").value = "";
     $("fAfter").value = "";
     $("fBefore").value = "";
-    $("fMinRes").value = "";
     $("fMinScore").value = "";
     if ($("q").value.trim()) run();
   }
@@ -1872,18 +1994,11 @@
   // controls actually offer.
   function scopeAndFilterParams() {
     const params = {};
-    const folder = $("fFolder").value;
-    if (folder) params.folder = folder;
-    const minDur = $("fMinDur").value;
-    if (minDur !== "") params.min_dur = minDur;
-    const maxDur = $("fMaxDur").value;
-    if (maxDur !== "") params.max_dur = maxDur;
+    if (folderScope) params.folder = folderScope;
     const after = $("fAfter").value;
     if (after) params.after = after;
     const before = $("fBefore").value;
     if (before) params.before = before;
-    const minRes = $("fMinRes").value;
-    if (minRes) params.min_res = minRes;
     const minScore = $("fMinScore").value;
     if (minScore) params.min_score = minScore;
     return params;
@@ -1893,18 +2008,9 @@
     return Object.keys(params).length > 0;
   }
 
-  // group is a display preference (collapse near-duplicate takes), not a
-  // scope/filter: it never removes a clip from the candidate set, so it is
-  // read separately from scopeAndFilterParams() and left out of the
-  // hasActiveFilters() check that drives the "no matches in scope" message.
-  function groupParam() {
-    return $("fGroup").checked ? { group: "true" } : {};
-  }
-
-  // Scene mode calls /api/search (vector); on-screen-text and spoken modes
-  // call /api/search_text with source=ocr / source=speech. Both endpoints
-  // return the same {query, results} shape and card-compatible result
-  // objects, so a single render() call handles either.
+  // Scene mode calls /api/search (vector). People mode is handled separately
+  // (face search). The lexical on-screen-text/spoken modes were removed with
+  // the OCR/transcript passes.
   async function run() {
     const q = $("q").value.trim();
     if (!q) return;
@@ -1918,18 +2024,16 @@
       else toast(matches.length + " people match, click one");
       return;
     }
+    highlightsActive = false;
     rhead.style.display = "flex";
     $("rq").textContent = "“" + q + "”";
     $("rn").textContent = "searching...";
     stage.innerHTML = skeletons(8);
     const filterParams = scopeAndFilterParams();
-    const source = MODE_SOURCE[currentMode];
-    const endpoint = source ? "/api/search_text" : "/api/search";
     const params = { q, n: "24", ...filterParams };
-    if (source) params.source = source; else Object.assign(params, groupParam());
     const search = new URLSearchParams(params);
     try {
-      const r = await fetch(endpoint + "?" + search.toString());
+      const r = await fetch("/api/search?" + search.toString());
       if (!r.ok) {
         const err = await r.json().catch(() => ({}));
         throw new Error(err.detail || "Search failed");
@@ -1948,12 +2052,8 @@
       btn.classList.toggle("active", btn.dataset.mode === mode);
     });
     $("q").placeholder = MODE_PLACEHOLDER[mode] || MODE_PLACEHOLDER.scene;
-    // group-takes and image search only make sense for scene (vector)
-    // search: /api/search_text has no group param, and there is no reason
-    // to embed an uploaded image against a lexical text index.
+    // Image search only makes sense for scene (vector) search.
     $("imageSearchBtn").style.display = mode === "scene" ? "" : "none";
-    const groupToggle = $("fGroup").closest(".grp");
-    if (groupToggle) groupToggle.style.display = mode === "scene" ? "" : "none";
     // People mode swaps the example chips for the person rail.
     $("peopleBar").classList.toggle("visible", mode === "people");
     $("chips").style.display = mode === "people" ? "none" : "";
@@ -1974,6 +2074,7 @@
   // with the resident model and runs the same grouped search as text search.
   async function runImageSearch(file) {
     if (!file) return;
+    highlightsActive = false;
     rhead.style.display = "flex";
     $("rq").textContent = "image: " + file.name;
     $("rn").textContent = "searching...";
@@ -1982,7 +2083,7 @@
     const formData = new FormData();
     formData.append("file", file);
     formData.append("n", "24");
-    Object.entries({ ...filterParams, ...groupParam() }).forEach(([k, v]) => formData.append(k, v));
+    Object.entries(filterParams).forEach(([k, v]) => formData.append(k, v));
     try {
       const r = await fetch("/api/search_image", { method: "POST", body: formData });
       if (!r.ok) {
@@ -2000,13 +2101,14 @@
   // "Find similar": search by a result's own matched chunk instead of text
   // or an uploaded image, reusing the same grouped rendering.
   async function findSimilar(res) {
+    highlightsActive = false;
     rhead.style.display = "flex";
     $("rq").textContent = "similar to " + res.filename;
     $("rn").textContent = "searching...";
     stage.innerHTML = skeletons(8);
     const filterParams = scopeAndFilterParams();
     const search = new URLSearchParams({
-      file: res.file, start: String(res.start), n: "24", ...filterParams, ...groupParam(),
+      file: res.file, start: String(res.start), n: "24", ...filterParams,
     });
     try {
       const r = await fetch("/api/similar?" + search.toString());
@@ -2029,11 +2131,12 @@
   // matches, just the standout clips.
   async function runHighlights() {
     $("q").value = "";
+    highlightsActive = true;
     rhead.style.display = "flex";
     $("rq").innerHTML = '<span class="highlights-label">Highlights</span>';
     $("rn").textContent = "finding standout clips...";
     stage.innerHTML = skeletons(8);
-    const folder = $("fFolder").value;
+    const folder = folderScope;
     const params = { n: "24" };
     if (folder) params.folder = folder;
     const search = new URLSearchParams(params);
@@ -3275,7 +3378,7 @@
     // Folder-aware: the rail lists global persons plus those scoped to the
     // active folder, so the cast of the event you are working on is right
     // there and other events' people stay out of the way.
-    const folder = $("fFolder").value;
+    const folder = folderScope;
     const params = folder ? "?folder=" + encodeURIComponent(folder) : "";
     try {
       const r = await fetch("/api/persons" + params);
@@ -3558,7 +3661,7 @@
     // pointerleave, so a live hover scrub must be torn down explicitly.
     deactivateScrub();
     rhead.style.display = "flex";
-    const folder = $("fFolder").value;
+    const folder = folderScope;
     $("rq").textContent = folder ? "Faces in " + folder : "Faces in the whole library";
     $("rn").textContent = "clustering...";
     stage.innerHTML = skeletons(8);
@@ -3699,7 +3802,7 @@
   function openNameFaceDialog(cluster) {
     nameFaceTarget = cluster;
     $("nameFaceName").value = "";
-    const folder = $("fFolder").value;
+    const folder = folderScope;
     const checkbox = $("nameFaceGlobal");
     const row = $("nameFaceScopeRow");
     if (folder) {
@@ -3730,7 +3833,7 @@
     if ($("nameFaceSubmit").disabled || !nameFaceTarget) return;
     const name = $("nameFaceName").value.trim();
     if (!name) { toast("Enter the person's name"); return; }
-    const folder = $("fFolder").value;
+    const folder = folderScope;
     const scopeFolder = $("nameFaceGlobal").checked ? null : (folder || null);
     const submitBtn = $("nameFaceSubmit");
     submitBtn.disabled = true;
@@ -3997,21 +4100,19 @@
   });
   $("highlightsBtn").onclick = runHighlights;
   $("clearFilters").onclick = clearFilters;
-  ["fFolder", "fMinDur", "fMaxDur", "fAfter", "fBefore", "fMinRes", "fMinScore", "fGroup"].forEach((id) => {
+  ["fAfter", "fBefore", "fMinScore"].forEach((id) => {
     $(id).addEventListener("change", () => {
       // In People mode a filter change re-runs whatever face search is on
       // screen (person or photo), matching the strictness control; the
-      // query text is a rail filter there, not a search to re-run. A
-      // folder change additionally reloads the rail (folder-scoped persons
-      // appear and disappear with their folder) and re-clusters an open
-      // faces view to the new scope.
+      // query text is a rail filter there, not a search to re-run. (Folder
+      // scope is a left-pane concern and re-runs via selectFolderScope.)
       if (currentMode === "people") {
-        if (id === "fFolder") loadPersons();
         if (facesViewOpen) openFacesView();
         else rerunActiveFaceSearch();
         return;
       }
       if ($("q").value.trim()) run();
+      else if (highlightsActive) runHighlights();
     });
   });
 
@@ -4101,6 +4202,18 @@
   $("rbDismiss").onclick = () => {
     rxDismissed = true;
     $("reindexBar").hidden = true;
+  };
+
+  // Pause/Resume a running index. The button state is corrected by the next
+  // status poll (which reads reindex.paused), so an optimistic refresh here
+  // just makes the swap feel instant.
+  $("rbPause").onclick = async () => {
+    try { await fetch("/api/reindex/pause", { method: "POST" }); } catch (e) { /* poll corrects */ }
+    refreshStatus();
+  };
+  $("rbResume").onclick = async () => {
+    try { await fetch("/api/reindex/resume", { method: "POST" }); } catch (e) { /* poll corrects */ }
+    refreshStatus();
   };
 
   // --- Settings: footage-folder picker ---------------------------------
@@ -4330,7 +4443,7 @@
       const n = res.removed_clips || 0;
       toast("Removed (" + n + (n === 1 ? " clip" : " clips") + ")");
       renderFootageList(Array.isArray(res.roots) ? res.roots : []);
-      await loadFolders();
+      await loadFoldersStatus();
       await refreshStatus();
       // Removed clips must vanish from any grid on screen. lastRender holds
       // the previous result set, so drop every clip that lived under the
@@ -4418,7 +4531,7 @@
       }
       if (res.added) {
         toast(res.persisted ? "Folder added, re-indexing…" : "Folder added (couldn't save to config), re-indexing…");
-        await loadFolders();
+        await loadFoldersStatus();
         rxTrack = { stage: null, startT: 0, startDone: 0 };
         await fetch("/api/reindex", { method: "POST" });
         startReindexPoll();
@@ -4486,7 +4599,7 @@
   // If an index is already running when the page loads (e.g. it was kicked
   // off from another tab), show the bar and start polling straight away.
   refreshStatus().then((running) => { if (running) startReindexPoll(); });
-  loadFolders();
+  loadFoldersStatus();
   loadFavorites();
   restoreTray();
   $("q").focus();
