@@ -1,19 +1,17 @@
 # Brolly
 
-Find the right b-roll in seconds, on your own Mac. Describe a scene, type words that appear on screen or that someone said, or point it at a person, and Brolly returns the exact clips and the moments they happen. Everything runs on-device: no uploads, no accounts, no cloud, no monthly cost.
+Find the right b-roll in seconds, on your own Mac. Describe a scene or point it at a person, and Brolly returns the exact clips and the moments they happen. Everything runs on-device: no uploads, no accounts, no cloud, no monthly cost.
 
-> Brolly is built on [sentrysearch](https://github.com/ssrajadh/sentrysearch) and adds a browser UI plus on-screen-text, spoken-word, and face search. See [Built on](#built-on) for full credits.
+> Brolly is built on [sentrysearch](https://github.com/ssrajadh/sentrysearch) and adds a browser UI plus face search. See [Built on](#built-on) for full credits.
 
 ![Brolly](broll-landing.png)
 
 ## What it does
 
 - **Scene search**: describe the shot in plain language ("someone handing over a box", "boats on the river at night").
-- **On-screen text**: find a booth name, a slide title, or a product label that appears in the picture.
-- **Spoken words**: find a phrase someone said on camera.
 - **People**: enroll someone from a few reference photos, then find every clip they appear in, pointed at the moments they are on screen.
 
-Plus reference-image search, folder and metadata filters (length, date, resolution), duplicate-take grouping, favorites and collections, and one-click export to a folder you can drop straight into CapCut. Footage is indexed once and searched instantly, and nothing ever leaves your machine.
+Plus reference-image search, find-similar on any result, highlights, shoot-date and confidence filters, per-folder search, favorites and collections, and a full CapCut hand-off (drag a clip straight in, send to a project, or export a folder). Footage is indexed once and searched instantly - even while indexing is still running - and nothing ever leaves your machine.
 
 ## Quick start
 
@@ -34,12 +32,10 @@ The full walkthrough, including the People feature, model choices for higher-RAM
 
 Brolly stands on excellent open-source work:
 
-- **[sentrysearch](https://github.com/ssrajadh/sentrysearch)** by ssrajadh: the semantic scene-search engine Brolly is forked from (local Qwen3-VL embedding plus a ChromaDB vector store). Brolly is the b-roll-focused web app layered on top, with face, on-screen-text, and spoken-word search added.
+- **[sentrysearch](https://github.com/ssrajadh/sentrysearch)** by ssrajadh: the semantic scene-search engine Brolly is forked from (local Qwen3-VL embedding plus a ChromaDB vector store). Brolly is the b-roll-focused web app layered on top, with face search added.
 - **[Qwen3-VL-Embedding](https://github.com/QwenLM)** (Alibaba Qwen team): the local model that embeds video scenes for text and image search.
 - **[ChromaDB](https://github.com/chroma-core/chroma)**: the local vector store.
 - **[InsightFace](https://github.com/deepinsight/insightface)**: face detection and recognition (the buffalo_l pack) for the People feature, run with **[ONNX Runtime](https://github.com/microsoft/onnxruntime)**.
-- **[whisper.cpp](https://github.com/ggerganov/whisper.cpp)** via **[pywhispercpp](https://pypi.org/project/pywhispercpp/)**: on-device speech transcription.
-- **[ocrmac](https://pypi.org/project/ocrmac/)**: on-screen-text recognition through Apple's Vision framework.
 - **[FastAPI](https://github.com/fastapi/fastapi)** and **[ffmpeg](https://ffmpeg.org/)**: the local web backend and media processing.
 
 ## License

@@ -1,10 +1,8 @@
 # Brolly: How to Use It
 
-Brolly finds your B-roll footage four ways, all from one search box on your Mac:
+Brolly finds your B-roll footage two ways, all from one search box on your Mac:
 
 - **Describe a scene** ("someone handing over a box", "boats on the river at night").
-- **Search on-screen text** (a booth name, a slide title, a product box).
-- **Search spoken words** (a phrase someone said on camera).
 - **Find a person** (enroll someone once from a few photos, then see every clip they appear in).
 
 You can also drop in a reference photo to find similar-looking clips. Everything runs on your Mac. Nothing is uploaded, there are no accounts, and there is no monthly cost.
@@ -14,10 +12,10 @@ You can also drop in a reference photo to find similar-looking clips. Everything
 - An Apple Silicon Mac (M1 or newer) with **24GB of memory** or more. On a
   machine with 32GB or more you can switch to the higher-quality `qwen8b`
   scene model (see "Good to know" below).
-- Free disk for the models (about **5GB** total: a few GB for scene search,
-  ~150MB for speech, ~330MB for faces) plus the search index. The index is
-  small next to the footage but grows with the size of your library, so leave
-  headroom for a large one.
+- Free disk for the models (about **4.5GB** total: a few GB for scene search
+  and ~330MB for faces) plus the search index. The index is small next to the
+  footage but grows with the size of your library, so leave headroom for a
+  large one.
 - macOS, and a few minutes for the one-time setup.
 
 ## One-time setup
@@ -30,8 +28,8 @@ You can also drop in a reference photo to find similar-looking clips. Everything
    cd /path/to/brolly
    ./brolly.sh setup
    ```
-   This installs everything (uv, Python 3.12, ffmpeg, PyTorch, the on-screen-text
-   reader, and the speech-to-text model library). Run it once.
+   This installs everything Brolly needs (uv, Python 3.12, ffmpeg, PyTorch, and
+   the face-recognition library). Run it once.
 
 3. Tell it where your footage is:
    ```
@@ -46,29 +44,58 @@ You can also drop in a reference photo to find similar-looking clips. Everything
 ./brolly.sh index
 ```
 
-Indexing now does five things per clip: it learns the scene (for scene search),
-records basic details (length, date, resolution), reads any on-screen text,
-transcribes any speech, and detects faces (for People search). The first run
-downloads the models (a few GB for scene search, about 150MB for speech, about
-330MB for faces). This is the slow part, so a large library is an overnight
-job. It runs once; when you add new footage later, run it again (it skips
-clips it has already done) or press **Re-index** in the app.
+Indexing does three things per clip: it learns the scene (for scene search),
+records basic details (length, date, resolution, and a small fingerprint that
+lets Brolly reconnect clips you later rename or move), and detects faces (for
+People search). The first run downloads the models (a few GB for scene search
+and about 330MB for faces). This is the slow part, so a large library is an
+overnight job. It runs once; when you add new footage later, run it again (it
+skips clips it has already done) or press **Re-index** in the app.
 
-### Indexing more than one folder
+You do not have to wait for indexing to finish before you start searching.
+Search stays available the whole time a re-index is running, and freshly
+indexed clips show up in results as they land.
 
-Brolly keeps a *list* of folders and searches across all of them at once.
-Press **Folder** in the app to manage the list:
+### The two-pane layout
+
+The app has two sides:
+
+- The **left pane** is your list of folders. Each folder shows how many clips
+  are indexed in it, plus a small **+N** badge counting videos sitting on disk
+  in that folder that Brolly has not indexed yet. This is also where indexing
+  progress and the Pause / Resume buttons appear while a re-index runs.
+- The **right pane** is where you search: the search box, the Scene / People
+  mode switch, the filters, and your result cards.
+
+### Choosing which folder to search
+
+Brolly keeps a *list* of folders and can search across all of them at once, or
+just one.
+
+- Click any folder in the left pane to scope every search to just that folder.
+- Click the **All folders** row at the top of the list to search your whole
+  library again. That is the default.
+
+There is no separate "Folder" dropdown by the search box any more; picking a
+folder on the left is how you narrow things down.
+
+### Adding and removing folders
+
+Open **Folders** (the button in the top bar, next to Re-index) to manage the list:
 
 - **Add this folder** stacks a folder onto your library without disturbing the
   folders already indexed, handy for a second drive or another shoot. Adding a
-  folder that already contains one you track replaces it with the wider parent
-  (nothing is indexed twice).
-- The **✕** next to a folder removes it: its clips stop showing in search. Your
-  actual video files on disk are never touched.
+  folder that Brolly already covers just checks it for new clips rather than
+  indexing anything twice.
+- The **✕** next to a folder (in the left pane or in Folders) removes it: its
+  clips stop showing in search. Your actual video files on disk are never
+  touched.
 
-If a folder lives on a drive that is currently unplugged, its clips still appear
-in search but are dimmed and marked **drive not connected**. Reconnect the
-drive to play or export them again.
+If a folder lives on a drive that is currently unplugged, it is dimmed and
+marked **offline** in the left pane, and its clips are dimmed and marked
+**drive not connected** in results. Reconnect the drive to play or export them
+again. If a clip's file was moved or renamed on disk, it is marked **file
+moved**; the next re-index reconnects it automatically.
 
 ## Searching
 
@@ -76,35 +103,43 @@ drive to play or export them again.
 ./brolly.sh start
 ```
 
-Your browser opens to the search page. Next to the search box is a **mode**
-switch:
+Your browser opens to the search page. At the top of the right pane is a
+**mode** switch:
 
 - **Scene**: type what happens in the shot.
-- **On-screen text**: type words that appear in the picture.
-- **Spoken**: type a phrase someone said.
 - **People**: click a person you have enrolled and see every clip they appear in.
 
 Two more ways in:
 
-- **Search by image**: use the image button by the search box to pick a photo,
-  and get clips that look similar.
+- **Search by image**: use the image button by the search box to pick a photo
+  (or drag a photo onto the box), and get clips that look similar. The photo
+  stays on your Mac.
 - **Find similar**: on any scene result, ask for more clips like it.
 
-Narrow the results with the controls under the search box:
+Narrow the results with the two filters under the search box:
 
-- **Folder**: limit the search to one subfolder of your library.
-- **Filters**: clip length, shoot date, and minimum resolution.
-- **Group takes**: collapse near-identical takes into one card; expand to compare.
-- **Highlights**: skip the query and surface the most visually distinctive clips
-  in the chosen folder.
+- **Shoot date**: a "Shot ... to ..." date range that limits results to
+  footage filmed in that window.
+- **Confidence**: a dropdown (Show all / Medium & up / High only) that hides
+  weaker matches.
+
+**Clear filters** resets those two (your folder choice on the left is left
+alone). **Highlights** skips the query and surfaces the most visually
+distinctive clips in whatever folder you have selected.
 
 For each result you can:
 
 - **Click the thumbnail** to preview. The preview starts at the moment that
   matched, not the top of the clip.
+- **Skim by hovering**: sweep the mouse across a card's thumbnail and it plays
+  through the clip like a Final Cut or CapCut library, with a line and a live
+  time following your cursor.
 - **Copy the timecode** of that moment.
 - **Reveal in Finder** to grab the file, or **Copy path**.
 - **Favorite** it, or **add it to a collection**.
+
+Some cards show small clickable timecodes underneath: other moments in the
+same clip that also matched. Click one to open the clip right there.
 
 To stop the app, press Ctrl+C in the Terminal window, or just close it.
 
@@ -116,7 +151,8 @@ Switch to the **People** mode and enroll someone once:
    (2 to 5 work well; different settings help). The photos can come from
    anywhere: exports from other videos, phone pictures, screenshots.
 2. Their face appears as a chip in the People row. Click it to see every clip
-   they are in, each pointing at the exact moments they are on screen.
+   they are in, each pointing at the exact moments they are on screen. Typing
+   in the box filters that row of people by name.
 3. **Match** controls how strict the face matching is. Normal is right for most
    libraries; use Strict if you see wrong people in the results, or Loose if
    clips you know they are in are missing.
@@ -127,9 +163,9 @@ Switch to the **People** mode and enroll someone once:
 ### Browse faces: the cast list
 
 You do not need reference photos at all. **Browse faces** shows every face
-detected in the footage you are looking at (scoped to the folder filter, or the
-whole library), grouped by person and sorted by how many clips they appear in:
-the cast list for that event.
+detected in the footage you are looking at (scoped to the folder you picked on
+the left, or the whole library), grouped by person and sorted by how many clips
+they appear in: the cast list for that event.
 
 - Anyone already enrolled is labeled with their name; click their card to see
   their clips.
@@ -178,8 +214,9 @@ Notes:
 
 Gather clips as you work. Favorite a clip for one-click saving, or add clips to a
 named collection (for a project or a theme). Collections and favorites are saved
-on your Mac and are still there next time you open the app. Open a collection
-from the sidebar to see its clips with the same preview and reveal actions.
+on your Mac and are still there next time you open the app. Open **Collections**
+to see Favorites and every collection you have made, each shown in the normal
+result grid with the same preview and reveal actions.
 
 ## Sending clips to CapCut
 
@@ -228,12 +265,14 @@ staging tray offers three exits:
   staged clip into CapCut at once, same hand-off card as the single-clip drag.
 - **Send to CapCut**: pick one of your CapCut projects and the clips land in
   its media panel, ready the next time you open it. The project must be closed
-  in CapCut first (CapCut only re-reads a project when it opens it); one click
-  undoes a send.
+  in CapCut first (CapCut only re-reads a project when it opens it), so open
+  projects are shown greyed out with a "close it first" hint; one click undoes
+  a send.
 - **Export folder**: gather the clips into a folder on disk, for hand-offs,
   archiving, or any other editor.
 
-Before exporting a folder, choose how it should hold the clips:
+Your staged selection survives a page reload, so you will not lose it by
+refreshing. Before exporting a folder, choose how it should hold the clips:
 
 - **Links (default)**: lightweight links to the original files. Nothing is
   copied, so exporting is instant even for a large selection. Fine for Finder
@@ -252,17 +291,29 @@ Exports go to `~/broll-exports` by default (change it with `BROLL_EXPORT_DIR`).
 - Everything runs locally. Your footage never leaves the Mac, and the app makes
   no network calls once set up.
 - Search is instant. Only indexing is slow, and only the first time (and after
-  you add new footage).
+  you add new footage) - and you can keep searching while it runs.
+- You can search while a re-index is running; only the Re-index button is
+  switched off during a run. Freshly indexed clips appear in results as they
+  land, and you can Pause and Resume indexing from the left pane at any time.
 - Keep the footage folder connected whenever you index or open results. The index
   stores each file's location.
-- Do not rename or move clips after indexing, or their results will not open. If
-  you reorganize, run `./brolly.sh index` again.
+- If you rename or move clips, the next re-index reconnects them automatically
+  (no re-indexing from scratch, and your favorites are kept). Run
+  `./brolly.sh index` again after a big reorganize.
 - The scene model defaults to `qwen2b`, which fits a 24GB Mac. If your Mac has
   32GB or more, set `BROLL_MODEL="qwen8b"` in `brolly.conf` for a higher
   ceiling (it uses noticeably more memory and takes longer to index). Switching
   models means a fresh index, since the two are stored separately, so pick one
   before indexing a large library. If search feels slow, close heavy apps (like
   a video editor) while the app is running.
+- **Skip long videos** (in Folders) keeps your library full of short B-roll: turn
+  it on with a minutes value and clips longer than that are left out (and any
+  already indexed are removed on the next re-index). Anything skipped shows up in
+  a "Not added yet (too long)" list with an **Add anyway** button for the odd
+  one you do want.
+- **Model memory** (in Folders) can unload the model when you have not searched
+  for a while, freeing memory, with a live countdown to sleep. Turn it off and
+  every search is instant.
 - The face models (InsightFace buffalo_l) are licensed for non-commercial
   research use only. That is fine for using Brolly on your own footage, but if
   Brolly is ever turned into a product or sold, the face models must be
@@ -273,9 +324,6 @@ Exports go to `~/broll-exports` by default (change it with `BROLL_EXPORT_DIR`).
 - **"command not found: brew"** during setup: install Homebrew (step 1 above).
 - **Setup fails on PyTorch or Python**: it pins Python 3.12 on purpose, because
   newer Python breaks PyTorch. Let setup finish each step.
-- **On-screen-text or spoken search finds nothing**: those come from the indexing
-  passes. Run `./brolly.sh index` (or press Re-index) so on-screen text and
-  transcripts are recorded, then search again.
 - **A person search finds nothing or misses clips**: make sure indexing has run
   since the People feature was added (faces are recorded at index time). Then
   try Loose match, or enroll the same name again with a few more, clearer
@@ -284,6 +332,7 @@ Exports go to `~/broll-exports` by default (change it with `BROLL_EXPORT_DIR`).
   internet once (about 330MB). Reconnect and run `./brolly.sh index` again; it
   resumes where it stopped.
 - **Results will not open / previews are blank**: the footage drive is probably
-  disconnected, or files were moved. Reconnect the drive, or re-index.
+  disconnected, or files were moved. Reconnect the drive, or re-index (a
+  re-index reconnects moved and renamed clips).
 - **"address already in use"**: the app is already running, or change `BROLL_PORT`
   in `brolly.conf`.
