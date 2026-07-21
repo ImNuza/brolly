@@ -1163,6 +1163,128 @@ class TestApiReindexPauseResume:
             self._reset_reindex_state(app_module)
 
 
+class TestSceneWatchdog:
+    """The watchdog that force-stops a wedged scene index so a run can never
+    freeze the progress bar with running=True forever (subprocess died with its
+    output pipe held open, hung on a bad clip, or a drive went away)."""
+
+    def _status(self, **over):
+        st = {"running": True, "paused": False, "stage": "vectors"}
+        st.update(over)
+        return st
+
+    def test_should_kill_when_running_unpaused_and_stalled(self, app_module):
+        now = 10_000.0
+        last = now - app_module.SCENE_STALL_TIMEOUT - 1  # just over the limit
+        proc = _FakeSceneProc(pid=1, returncode=None)
+        assert app_module._scene_watchdog_should_kill(self._status(), proc, last, now) is True
+
+    def test_no_kill_when_not_running(self, app_module):
+        proc = _FakeSceneProc(pid=1)
+        assert app_module._scene_watchdog_should_kill(
+            self._status(running=False), proc, 0.0, 10_000.0
+        ) is False
+
+    def test_no_kill_when_paused(self, app_module):
+        # A paused run SIGSTOPs the subprocess, so its silence is expected.
+        proc = _FakeSceneProc(pid=1)
+        assert app_module._scene_watchdog_should_kill(
+            self._status(paused=True), proc, 0.0, 10_000.0
+        ) is False
+
+    def test_no_kill_when_no_subprocess(self, app_module):
+        # Preliminary/relink/heal stages own no subprocess; nothing to kill.
+        assert app_module._scene_watchdog_should_kill(self._status(), None, 0.0, 10_000.0) is False
+
+    def test_no_kill_when_progress_is_recent(self, app_module):
+        now = 10_000.0
+        last = now - 1.0  # progressed a second ago
+        proc = _FakeSceneProc(pid=1, returncode=None)
+        assert app_module._scene_watchdog_should_kill(self._status(), proc, last, now) is False
+
+    def test_kill_scene_group_signals_the_whole_group(self, app_module, monkeypatch):
+        import signal as signal_mod
+
+        calls: list[tuple[int, int]] = []
+        monkeypatch.setattr(app_module.os, "getpgid", lambda pid: 777 if pid == 4321 else -1)
+        monkeypatch.setattr(app_module.os, "killpg", lambda pgid, sig: calls.append((pgid, sig)))
+        app_module._kill_scene_group(_FakeSceneProc(pid=4321, returncode=None))
+        # The group id (from getpgid), not the bare pid, is SIGKILLed.
+        assert calls == [(777, signal_mod.SIGKILL)]
+
+    def test_kill_scene_group_swallows_missing_process(self, app_module, monkeypatch):
+        """getpgid on a dead pid raises ProcessLookupError; the helper must
+        return quietly and never call killpg."""
+        def _gone(pid):
+            raise ProcessLookupError("gone")
+
+        killed: list = []
+        monkeypatch.setattr(app_module.os, "getpgid", _gone)
+        monkeypatch.setattr(app_module.os, "killpg", lambda *a: killed.append(a))
+        app_module._kill_scene_group(_FakeSceneProc(pid=1))  # must not raise
+        assert killed == []
+
+    def test_kill_scene_group_swallows_killpg_error(self, app_module, monkeypatch):
+        """If the group dies between getpgid and killpg, killpg's error is
+        swallowed rather than crashing the watchdog thread."""
+        def _boom(pgid, sig):
+            raise ProcessLookupError("race")
+
+        monkeypatch.setattr(app_module.os, "getpgid", lambda pid: 5)
+        monkeypatch.setattr(app_module.os, "killpg", _boom)
+        app_module._kill_scene_group(_FakeSceneProc(pid=1))  # must not raise
+
+    def test_watchdog_loop_flags_and_kills_a_stalled_run(self, app_module, monkeypatch):
+        """End to end on the loop: a running, unpaused, stalled scene run gets
+        scene_stalled set and its group killed exactly once."""
+        import threading
+
+        monkeypatch.setattr(app_module, "SCENE_WATCHDOG_INTERVAL", 0.01)
+        monkeypatch.setattr(app_module, "SCENE_STALL_TIMEOUT", 0.0)  # anything counts as stalled
+        stop = threading.Event()
+        calls: list = []
+
+        def _fake_kill(proc):
+            calls.append(proc)
+            stop.set()  # one kill, then let the loop exit
+
+        monkeypatch.setattr(app_module, "_kill_scene_group", _fake_kill)
+        proc = _FakeSceneProc(pid=222, returncode=None)
+        app_module._register_scene_proc(proc)
+        app_module.state.reindex_status["running"] = True
+        app_module.state.reindex_status["paused"] = False
+        app_module.state.last_scene_progress = 0.0
+        app_module.state.scene_stalled = False
+        try:
+            t = threading.Thread(target=app_module._reindex_watchdog, args=(stop,), daemon=True)
+            t.start()
+            t.join(timeout=2.0)
+            stop.set()  # belt-and-suspenders so a bug can't hang the suite
+            assert not t.is_alive()
+            assert calls == [proc]
+            assert app_module.state.scene_stalled is True
+        finally:
+            app_module._register_scene_proc(None)
+            app_module.state.reindex_status["running"] = False
+            app_module.state.scene_stalled = False
+
+    def test_watchdog_loop_exits_when_run_finishes(self, app_module, monkeypatch):
+        """With no run in progress the loop returns promptly and never kills."""
+        import threading
+
+        monkeypatch.setattr(app_module, "SCENE_WATCHDOG_INTERVAL", 0.01)
+        killed: list = []
+        monkeypatch.setattr(app_module, "_kill_scene_group", lambda p: killed.append(p))
+        app_module.state.reindex_status["running"] = False
+        stop = threading.Event()
+        t = threading.Thread(target=app_module._reindex_watchdog, args=(stop,), daemon=True)
+        t.start()
+        t.join(timeout=2.0)
+        stop.set()
+        assert not t.is_alive()
+        assert killed == []
+
+
 # ---------------------------------------------------------------------------
 # /api/search: the `available` flag reflects whether the clip is on disk
 # ---------------------------------------------------------------------------

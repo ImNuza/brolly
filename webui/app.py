@@ -797,6 +797,11 @@ class _State:
     # lock since the worker thread sets it and request threads read it.
     scene_proc = None
     scene_proc_lock = threading.Lock()
+    # Monotonic time of the last scene-indexing progress, and a flag the reindex
+    # watchdog sets when it force-stops a wedged scene run. Both reset at the
+    # start of every run. See _reindex_watchdog.
+    last_scene_progress: float = 0.0
+    scene_stalled: bool = False
     # Throttles reopening the chroma store during an index so freshly written
     # scene vectors become searchable mid-run without stampeding reopens.
     store_reopen_lock = threading.Lock()
@@ -1535,6 +1540,19 @@ def index_one(body: IndexOneBody) -> dict:
 # freshly written scene vectors become searchable mid-run without a stampede
 # of reopens under load. See _maybe_reopen_store_during_index.
 STORE_REOPEN_MIN_INTERVAL = 2.5
+
+# The scene stage runs an external `sentrysearch index` subprocess. If it dies
+# with its output pipe still held open by a lingering child, or hangs on a bad
+# clip or a drive that went to sleep, the worker's `for line in proc.stdout`
+# read would block forever -- freezing the progress bar at a stale percent with
+# running=True and no way to retry but restarting the app. A watchdog thread
+# checks every SCENE_WATCHDOG_INTERVAL seconds and force-stops the subprocess
+# once it has gone SCENE_STALL_TIMEOUT with no progress, so the run ends in a
+# clear, retryable "stopped" state instead. The timeout is generous so a
+# legitimately slow clip or first-run model load never trips it, and a
+# deliberate pause (which silences the subprocess by design) is exempt.
+SCENE_WATCHDOG_INTERVAL = 30.0
+SCENE_STALL_TIMEOUT = 600.0
 
 
 def _rebuild_search_store() -> None:
@@ -3431,6 +3449,75 @@ def _signal_scene_proc(sig: int) -> None:
             pass
 
 
+def _kill_scene_group(proc) -> None:
+    """Best-effort SIGKILL of the scene subprocess's whole process group.
+
+    The subprocess is started with start_new_session=True, so its PID is its own
+    process-group id and any workers it spawned share that group. Killing the
+    group (not just proc.pid) also reaps a child that may be holding the stdout
+    pipe open -- which is exactly what wedges the worker's `for line in
+    proc.stdout` read when the main process dies but a grandchild lingers.
+    Closing every write end delivers EOF and lets that read return. Errors
+    (already dead, unknown pid) are swallowed: the watchdog must never raise."""
+    try:
+        pgid = os.getpgid(proc.pid)
+    except (ProcessLookupError, OSError):
+        return
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, OSError):
+        pass
+
+
+def _scene_watchdog_should_kill(status: dict, proc, last_progress: float, now: float) -> bool:
+    """Whether a running scene index looks wedged and its subprocess should be
+    force-killed. False while idle, deliberately paused, between subprocesses
+    (proc is None -- e.g. the preliminary/relink/heal stages, which own no
+    subprocess), or when progress is recent. Pure and side-effect-free so the
+    decision can be unit-tested without threads or real time."""
+    if not status.get("running"):
+        return False
+    if status.get("paused"):
+        return False
+    if proc is None:
+        return False
+    return (now - last_progress) >= SCENE_STALL_TIMEOUT
+
+
+def _reindex_watchdog(stop_evt: threading.Event) -> None:
+    """Force-stop a scene index that has stopped making progress, so the run
+    ends in a clear, retryable state instead of the bar freezing at a stale
+    percent with running=True forever (its subprocess died with its pipe held
+    open, hung on a bad clip, or a drive went away).
+
+    Only the external scene subprocess is force-killed; the other stages run
+    in-process and a thread cannot be safely force-stopped, so the watchdog
+    leaves them be. Killing the scene group releases the worker's blocked stdout
+    read, which then flows into the normal per-folder failure path and the
+    finally that resets run state and surfaces the error. Runs for the life of
+    one reindex and exits when stop_evt is set (worker finally) or running
+    clears."""
+    while not stop_evt.wait(SCENE_WATCHDOG_INTERVAL):
+        status = state.reindex_status
+        if not status.get("running"):
+            return
+        # A deliberate pause SIGSTOPs the subprocess, so it is silent by design:
+        # keep the stall clock fresh so a long pause is never read as a hang.
+        if status.get("paused"):
+            state.last_scene_progress = _now()
+            continue
+        with state.scene_proc_lock:
+            proc = state.scene_proc
+        if not _scene_watchdog_should_kill(
+            status, proc, state.last_scene_progress, _now()
+        ):
+            continue
+        # Wedged: record it so the run ends with a clear message, then kill the
+        # whole group to unblock the worker's stdout read.
+        state.scene_stalled = True
+        _kill_scene_group(proc)
+
+
 def _run_reindex() -> None:
     with state.reindex_lock:
         state.reindex_status.update(
@@ -3444,6 +3531,12 @@ def _run_reindex() -> None:
         # never shows a stale count before this run's heal stage recomputes it.
         # The key is (re)added only when the heal stage actually runs below.
         state.reindex_status.pop("heal", None)
+        # Reset the scene-stall watchdog for this run. The stop event is created
+        # here (before the try) so the finally can always signal the watchdog to
+        # exit; the thread itself is started as the first step inside the try.
+        state.scene_stalled = False
+        state.last_scene_progress = _now()
+        watchdog_stop = threading.Event()
         # The index runs in a separate `sentrysearch` process with its own model
         # copy. The web server's resident search model is idle during indexing,
         # so drop it first: otherwise an 8B model is held twice (~16GB wasted),
@@ -3454,6 +3547,12 @@ def _run_reindex() -> None:
             except Exception:  # noqa: BLE001 - freeing the model must not block indexing
                 pass
         try:
+            # Start the scene-stall watchdog (stopped in the finally). It force-
+            # stops a wedged scene subprocess so a run can never freeze the
+            # progress bar with running=True forever.
+            threading.Thread(
+                target=_reindex_watchdog, args=(watchdog_stop,), daemon=True
+            ).start()
             # Ensure the sidecar schema exists before this function reads the
             # skipped/force-index tables (the per-stage passes call init_db too,
             # but the length-limit bookkeeping below runs before any of them).
@@ -3589,10 +3688,17 @@ def _run_reindex() -> None:
                 # in the expensive scene-embedding pass. 0/off omits the flag.
                 if max_seconds:
                     cmd += ["--max-duration", str(max_seconds)]
+                # start_new_session=True puts the subprocess in its own process
+                # group, so the watchdog can SIGKILL the whole group -- reaping a
+                # child that holds the stdout pipe open -- if the run wedges.
                 proc = subprocess.Popen(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                    start_new_session=True,
                 )
                 _register_scene_proc(proc)
+                # Fresh stall clock per folder: the first progress line only
+                # arrives after the model loads, which must not read as a hang.
+                state.last_scene_progress = _now()
                 for line in proc.stdout:
                     m = re.search(r"Indexing file (\d+)/(\d+)", line)
                     if m:
@@ -3602,6 +3708,8 @@ def _run_reindex() -> None:
                             total=int(m.group(2)),
                             message=f"indexing folder {i}/{n}" if n > 1 else "indexing",
                         )
+                        # Progress arrived: keep the watchdog's stall clock fresh.
+                        state.last_scene_progress = _now()
                         # Surface freshly written scene vectors to searches
                         # running against this server mid-index (throttled).
                         _maybe_reopen_store_during_index()
@@ -3609,13 +3717,17 @@ def _run_reindex() -> None:
                 _register_scene_proc(None)
                 if proc.returncode == 0:
                     ok_count += 1
+                # The watchdog force-stopped this subprocess as wedged: end the
+                # scene stage now instead of starting the next folder.
+                if state.scene_stalled:
+                    break
 
             # Force-add pass: clips the user chose to index despite the length
             # limit are embedded one by one WITHOUT --max-duration, so the bulk
             # pass above skipped them but this pulls them in. Only files that
             # exist under a connected folder are attempted; the call is
             # incremental, so an already-indexed forced clip is a cheap no-op.
-            if n > 0 and force_paths:
+            if n > 0 and force_paths and not state.scene_stalled:
                 state.reindex_status.update(
                     stage="vectors", done=0, total=0, message="adding chosen clips"
                 )
@@ -3627,12 +3739,32 @@ def _run_reindex() -> None:
                     proc = subprocess.Popen(
                         ["sentrysearch", "index", fp, "--model", MODEL, "--retry-failed"],
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                        start_new_session=True,
                     )
                     _register_scene_proc(proc)
+                    # One clip, no progress lines: reset the stall clock per clip
+                    # so each gets a full window before the watchdog acts.
+                    state.last_scene_progress = _now()
                     proc.wait()
                     _register_scene_proc(None)
+                    if state.scene_stalled:
+                        break
 
-            if n == 0:
+            if state.scene_stalled:
+                # The watchdog force-stopped a wedged scene subprocess. Surface a
+                # clear, retryable stop -- the "error:" prefix drives the UI's
+                # "Indexing stopped" banner with its Re-index button -- and skip
+                # the metadata/faces passes. Re-index resumes right where it left
+                # off, since already-indexed clips are skipped.
+                state.reindex_status.update(
+                    message=(
+                        "error: it stopped responding for several minutes, so "
+                        "Brolly ended the run. An external drive may have gone to "
+                        "sleep or disconnected. Nothing was lost, so press "
+                        "Re-index to pick up where it left off."
+                    )
+                )
+            elif n == 0:
                 # Nothing to do: every tracked folder is on an unplugged drive.
                 # Surface it as a stop so the user knows to reconnect a drive,
                 # rather than silently reporting a clean finish.
@@ -3671,6 +3803,9 @@ def _run_reindex() -> None:
         except Exception as exc:  # noqa: BLE001
             state.reindex_status.update(message=f"error: {exc}")
         finally:
+            # Stop the scene-stall watchdog first, so it can never fire against
+            # the next run or re-clear state we are about to reset.
+            watchdog_stop.set()
             # The vectors were written by a separate `sentrysearch` process, so
             # our chromadb client is now stale: count() sees the new rows but a
             # plain reconstruct leaves query() returning the old (cached) result
