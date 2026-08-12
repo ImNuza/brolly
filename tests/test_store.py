@@ -315,6 +315,30 @@ class TestStoreBackend:
         store = SentryStore(db_path=tmp_path / "db", backend="local", model="qwen2b")
         assert store.collection.name == "dashcam_chunks_local_qwen2b"
 
+    def test_photo_collection_is_separate_from_video(self, tmp_path):
+        from sentrysearch.store import SentryStore
+
+        db = tmp_path / "db"
+        video = SentryStore(db_path=db, backend="local", model="qwen2b")
+        photo = SentryStore(db_path=db, backend="local", model="qwen2b", media_kind="photo")
+        assert video.collection.name == "dashcam_chunks_local_qwen2b"
+        assert photo.collection.name == "dashcam_photos_local_qwen2b"
+        video.add_chunk("v1", _make_embedding(1.0), {
+            "source_file": "/v.mp4", "start_time": 0.0, "end_time": 4.0,
+        })
+        photo.add_chunk("p1", _make_embedding(2.0), {
+            "source_file": "/p.jpg", "start_time": 0.0, "end_time": 0.0,
+        })
+        v_files = video.get_stats()["source_files"]
+        p_files = photo.get_stats()["source_files"]
+        assert "/v.mp4" in v_files
+        assert "/p.jpg" not in v_files
+        assert "/p.jpg" in p_files
+        assert "/v.mp4" not in p_files
+        # A video-mode query must not surface the photo vector.
+        hits = video.search(_make_embedding(2.0), n_results=5)
+        assert all(h["source_file"] != "/p.jpg" for h in hits)
+
     def test_gemini_backend_collection_name(self, tmp_path):
         from sentrysearch.store import SentryStore
 

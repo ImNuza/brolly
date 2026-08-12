@@ -1,6 +1,6 @@
 # Brolly: How to Use It
 
-Brolly finds your B-roll footage four ways, all from one search box on your Mac:
+Brolly finds your B-roll footage (and stills, in Photos mode) four ways, all from one search box on your Mac:
 
 - **Describe a scene** ("someone handing over a box", "boats on the river at night").
 - **Search on-screen text** (a booth name, a slide title, a product box). Optional, off by default.
@@ -88,6 +88,40 @@ If you want the index to travel with the footage SSD:
 
 You can also set `BROLL_DATA="/path/on/ssd/brolly-index"` in `brolly.conf`.
 
+### Photos mode (stills)
+
+Photos are a separate library next to video, not mixed into scene ranking.
+
+Formats in this version: **`.jpg` / `.jpeg` / `.png`** (any case). **`.heic`**
+and **`.arw`** are skipped and not decoded.
+
+Index a photo folder the same way as video. `./brolly.sh index` auto-detects
+stills vs clips. Use `--photos` to force a stills-only walk. Speech is ignored
+for photos. OCR is still optional and off by default.
+
+Photo work must use its **own** `BROLL_DATA`. Do not point it at a live video
+index (especially a long-running video re-index on another checkout). Example
+for the test stills on the T7:
+
+```
+# brolly.conf in this checkout
+BROLL_FOOTAGE="/Volumes/T7 Shield 1/brollyPhotosTest"
+BROLL_DATA="/Volumes/T7 Shield 1/brolly-index-photos-test"
+BROLL_MODEL="qwen2b"
+BROLL_PORT="8757"
+```
+
+```
+./brolly.sh index --photos
+./brolly.sh start
+```
+
+Then switch the UI to **Photos**. Re-index from the header indexes stills only
+while Photos is selected. Person export (copy / hardlink / zip) copies the
+matching JPEGs.
+
+If a video Brolly is already running on port 8756, keep this one on 8757.
+
 ### Indexing more than one folder
 
 Brolly keeps a *list* of folders and searches across all of them at once.
@@ -110,12 +144,17 @@ drive to play or export them again.
 ./brolly.sh start
 ```
 
-Your browser opens to the search page. Next to the search box is a **mode**
-switch:
+Your browser opens to the search page. At the top of the search box is a
+**Video | Photos** switch. Video is B-roll clips. Photos is stills (`.jpg`,
+`.jpeg`, `.png` only in this version; HEIC and ARW are skipped). Each mode
+has its own scene index, so a photo never ranks inside a video search.
+
+Next to the search box is a **mode** switch:
 
 - **Scene**: type what happens in the shot.
 - **On-screen text**: type words that appear in the picture.
-- **Spoken**: type a phrase someone said.
+- **Spoken**: type a phrase someone said. Hidden in Photos mode (stills have
+  no soundtrack).
 - **People**: click a person you have enrolled and see every clip they appear in.
 
 Two more ways in:

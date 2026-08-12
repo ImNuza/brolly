@@ -276,6 +276,28 @@
   /* Search-mode selector: Scene (vector) vs On-screen text / Spoken (lexical
      FTS over sidecar segments). Sits right under the search field so the
      active mode is always visible before a query is run. */
+  .media-modes {
+    display: flex; gap: 6px; margin-top: 12px;
+  }
+  .media-btn {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em;
+    text-transform: uppercase; color: var(--muted); background: transparent;
+    border: 1px solid var(--line); border-radius: 999px;
+    padding: 6px 14px; cursor: pointer; transition: all 0.18s ease;
+  }
+  .media-btn:hover { color: var(--text); border-color: var(--line-2); }
+  .media-btn.active { color: #1a0d05; background: var(--text); border-color: transparent; }
+  .card.photo-card .dur,
+  .card.photo-card .play,
+  .card.photo-card .scrub-line,
+  .card.photo-card .scrub-load { display: none; }
+  #vphoto {
+    display: none; width: 100%; max-height: 62vh; object-fit: contain;
+    background: #000;
+  }
+  .viewer.photo-view video { display: none; }
+  .viewer.photo-view #vphoto { display: block; }
+
   .modes { display: flex; gap: 8px; margin-top: 14px; }
   .mode-btn {
     font-family: var(--mono); font-size: 12px; letter-spacing: 0.06em;
@@ -1189,6 +1211,10 @@
         <input id="imageFile" type="file" accept="image/*" style="display:none;" />
         <button class="go" id="go">Search</button>
       </div>
+      <div class="media-modes" id="mediaModes" role="tablist" aria-label="Library">
+        <button class="media-btn active" id="mediaVideo" type="button" data-media="video">Video</button>
+        <button class="media-btn" id="mediaPhotos" type="button" data-media="photo">Photos</button>
+      </div>
       <div class="modes" id="modes">
         <button class="mode-btn active" id="modeScene" type="button" data-mode="scene" title="Search by scene content (visual meaning)">Scene</button>
         <button class="mode-btn" id="modeOcr" type="button" data-mode="ocr" title="Search words that appear on screen">On-screen text</button>
@@ -1330,6 +1356,7 @@
     <div class="viewer">
       <div class="vwrap">
         <video id="vplayer" controls autoplay playsinline></video>
+        <img id="vphoto" alt="" />
         <div class="face-overlay" id="faceOverlay"></div>
       </div>
       <div class="vmeta">
@@ -1537,6 +1564,10 @@
   // image search, find-similar, and highlights are scene-only actions and
   // stay wired to their own endpoints regardless of the active mode.
   let currentMode = "scene";
+  let mediaMode = "video";
+  try {
+    if (sessionStorage.getItem("brollyMediaMode") === "photo") mediaMode = "photo";
+  } catch (e) { /* sessionStorage can throw in some privacy modes */ }
   const MODE_SOURCE = { ocr: "ocr", speech: "speech" };
   const MODE_PLACEHOLDER = {
     scene: "Describe a scene, or drop an image...",
@@ -1854,7 +1885,7 @@
         // A failed run stays on screen instead of silently collapsing to
         // "0 clips indexed", so the user knows it stopped and can retry.
         $("reindex").disabled = false;
-        $("count").innerHTML = "<b>" + s.indexed_clips + "</b> clips indexed";
+        $("count").innerHTML = indexCountLabel(s);
         bar.hidden = false;
         bar.classList.remove("rb-warn");
         bar.classList.add("rb-error");
@@ -1878,7 +1909,7 @@
         // succeeded, so this is a calm heads-up, not a stop: the amber notice
         // says how many updated and offers Try again for the rest.
         $("reindex").disabled = false;
-        $("count").innerHTML = "<b>" + s.indexed_clips + "</b> clips indexed";
+        $("count").innerHTML = indexCountLabel(s);
         bar.hidden = false;
         bar.classList.remove("rb-error");
         bar.classList.add("rb-warn");
@@ -1902,7 +1933,7 @@
         wasReindexing = false;                // consumed: reported in-bar above
       } else {
         $("reindex").disabled = false;
-        $("count").innerHTML = "<b>" + s.indexed_clips + "</b> clips indexed";
+        $("count").innerHTML = indexCountLabel(s);
         bar.hidden = true;
         bar.classList.remove("rb-error");
         bar.classList.remove("rb-warn");
@@ -1923,7 +1954,7 @@
 
   async function loadFolders() {
     try {
-      const r = await fetch("/api/folders"); const data = await r.json();
+      const r = await fetch("/api/folders?media=" + encodeURIComponent(mediaMode)); const data = await r.json();
       const select = $("fFolder");
       // Idempotent: adding/removing a footage folder re-calls this, so drop
       // any previously-appended options (keeping "All folders" and the
@@ -1966,10 +1997,12 @@
     const params = {};
     const folder = $("fFolder").value;
     if (folder) params.folder = folder;
-    const minDur = $("fMinDur").value;
-    if (minDur !== "") params.min_dur = minDur;
-    const maxDur = $("fMaxDur").value;
-    if (maxDur !== "") params.max_dur = maxDur;
+    if (mediaMode !== "photo") {
+      const minDur = $("fMinDur").value;
+      if (minDur !== "") params.min_dur = minDur;
+      const maxDur = $("fMaxDur").value;
+      if (maxDur !== "") params.max_dur = maxDur;
+    }
     const after = $("fAfter").value;
     if (after) params.after = after;
     const before = $("fBefore").value;
@@ -2017,7 +2050,7 @@
     const filterParams = scopeAndFilterParams();
     const source = MODE_SOURCE[currentMode];
     const endpoint = source ? "/api/search_text" : "/api/search";
-    const params = { q, n: "24", ...filterParams };
+    const params = { q, n: "24", media: mediaMode, ...filterParams };
     if (source) params.source = source; else Object.assign(params, groupParam());
     const search = new URLSearchParams(params);
     try {
@@ -2066,6 +2099,38 @@
     if ($("q").value.trim()) run();
   }
 
+  function setMediaMode(next) {
+    if (next !== "video" && next !== "photo") return;
+    if (next === mediaMode) return;
+    mediaMode = next;
+    applyMediaMode();
+    if (facesViewOpen) openFacesView();
+    else if (currentMode === "people") rerunActiveFaceSearch();
+    else if ($("q").value.trim()) run();
+  }
+
+  function applyMediaMode() {
+    document.querySelectorAll(".media-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.media === mediaMode);
+    });
+    const photos = mediaMode === "photo";
+    $("modeSpeech").style.display = photos ? "none" : "";
+    $("highlightsBtn").style.display = photos ? "none" : "";
+    const lengthGrp = $("fMinDur") && $("fMinDur").closest(".grp");
+    if (lengthGrp) lengthGrp.style.display = photos ? "none" : "";
+    try { sessionStorage.setItem("brollyMediaMode", mediaMode); } catch (e) { /* ignore */ }
+    if (photos && currentMode === "speech") setMode("scene");
+    loadFolders();
+  }
+
+  function indexCountLabel(s) {
+    if (mediaMode === "photo") {
+      const n = (s && s.indexed_photos) || 0;
+      return "<b>" + n + "</b> photos indexed";
+    }
+    return "<b>" + ((s && s.indexed_clips) || 0) + "</b> clips indexed";
+  }
+
   // Search by a reference image: the image never leaves the machine, it is
   // posted straight to the local /api/search_image endpoint, which embeds it
   // with the resident model and runs the same grouped search as text search.
@@ -2079,6 +2144,7 @@
     const formData = new FormData();
     formData.append("file", file);
     formData.append("n", "24");
+    formData.append("media", mediaMode);
     Object.entries({ ...filterParams, ...groupParam() }).forEach(([k, v]) => formData.append(k, v));
     try {
       const r = await fetch("/api/search_image", { method: "POST", body: formData });
@@ -2103,7 +2169,7 @@
     stage.innerHTML = skeletons(8);
     const filterParams = scopeAndFilterParams();
     const search = new URLSearchParams({
-      file: res.file, start: String(res.start), n: "24", ...filterParams, ...groupParam(),
+      file: res.file, start: String(res.start), n: "24", media: mediaMode, ...filterParams, ...groupParam(),
     });
     try {
       const r = await fetch("/api/similar?" + search.toString());
@@ -2518,6 +2584,7 @@
       // An unavailable clip's preview request can only fail (its drive is
       // gone), so don't warm it; the card blocks scrubbing anyway.
       if (res.available === false) return;
+      if (res.media_type === "photo") return;
       const url = res.preview || (res.file && "/api/preview?file=" + encodeURIComponent(res.file));
       if (url && !prefetchedPreviews.has(url) && !urls.includes(url)) urls.push(url);
     });
@@ -2579,7 +2646,8 @@
     textPassState = textPassState || null;
     facesViewOpen = false; // any standard grid replaces the faces view
     lastRender = { results, scopedOrFiltered, collectionContext, textPassState };
-    $("rn").textContent = results.length + (results.length === 1 ? " clip" : " clips");
+    const unit = mediaMode === "photo" ? "photo" : "clip";
+    $("rn").textContent = results.length + (results.length === 1 ? " " + unit : " " + unit + "s");
     if (!results.length) {
       // The pass-state message wins over the generic copy: "we never indexed
       // this" is a more useful answer than "try different words".
@@ -2623,8 +2691,9 @@
         : movedAway
           ? "File renamed, moved, or deleted. Re-index to reconnect it (favorites kept) — or clear it if it's really gone."
           : "Drive not connected. Reconnect it to play or export";
+      const isPhoto = res.media_type === "photo";
       const card = document.createElement("div");
-      card.className = "card" + (selectMode ? " selectable" : "") +
+      card.className = "card" + (isPhoto ? " photo-card" : "") + (selectMode ? " selectable" : "") +
         (isSelected ? " selected" : "") + (unavailable ? " unavailable" : "");
       card.style.animationDelay = (i * 45) + "ms";
       card.innerHTML =
@@ -2664,7 +2733,8 @@
             '<button class="icon-btn" title="Find similar" data-act="find-similar"' +
               (hideFindSimilar ? ' style="display:none;"' : '') + '>' +
               '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/><path d="M11 8v6M8 11h6"/></svg></button>' +
-            '<button class="icon-btn" title="Copy timecode" data-act="copy-timecode"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg></button>' +
+            '<button class="icon-btn" title="Copy timecode" data-act="copy-timecode"' +
+              (isPhoto ? ' style="display:none;"' : '') + '><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg></button>' +
             '<button class="icon-btn" title="Reveal in Finder" data-act="reveal"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></button>' +
             '<button class="icon-btn" title="Copy path" data-act="copy"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>' +
             // Remove-from-collection: only rendered inside an opened
@@ -2779,7 +2849,7 @@
       if (unavailable) {
         card.querySelector(".thumb").draggable = false;
       } else {
-        if (CAN_SCRUB) wireScrub(card, res);
+        if (CAN_SCRUB && !isPhoto) wireScrub(card, res);
         wireDragOut(card.querySelector(".thumb"), res);
         card.querySelector(".grab").addEventListener("pointerdown",
           (e) => startAim(e, () => [res.file]));
@@ -2873,18 +2943,33 @@
     deactivateScrub();
     current = res;
     const start = seekStart !== undefined ? seekStart : res.start;
+    const isPhoto = res.media_type === "photo";
     $("vname").textContent = res.filename;
-    $("vsub").textContent = "score " + fmtScore(res.score) + "  ·  " + fmtDur(res.duration) +
-      "  ·  " + fmtTimecode(start) + "  ·  " + res.file;
+    $("vsub").textContent = isPhoto
+      ? ("score " + fmtScore(res.score) + "  ·  " + res.file)
+      : ("score " + fmtScore(res.score) + "  ·  " + fmtDur(res.duration) +
+        "  ·  " + fmtTimecode(start) + "  ·  " + res.file);
+    const viewer = document.querySelector("#modal .viewer");
+    if (viewer) viewer.classList.toggle("photo-view", isPhoto);
+    $("vcopytc").style.display = isPhoto ? "none" : "";
     const player = $("vplayer");
-    player.src = res.preview;
-    // Seek to the matched moment once metadata is loaded, rather than
-    // playing from the clip head: currentTime is only meaningful after the
-    // browser knows the video's duration.
-    player.addEventListener("loadedmetadata", function seekToMatch() {
-      player.currentTime = start;
-      player.removeEventListener("loadedmetadata", seekToMatch);
-    });
+    const photo = $("vphoto");
+    if (isPhoto) {
+      player.pause();
+      player.removeAttribute("src");
+      player.load();
+      photo.src = res.preview || ("/api/file?file=" + encodeURIComponent(res.file));
+    } else {
+      photo.removeAttribute("src");
+      player.src = res.preview;
+      // Seek to the matched moment once metadata is loaded, rather than
+      // playing from the clip head: currentTime is only meaningful after the
+      // browser knows the video's duration.
+      player.addEventListener("loadedmetadata", function seekToMatch() {
+        player.currentTime = start;
+        player.removeEventListener("loadedmetadata", seekToMatch);
+      });
+    }
     // Boxes from the previous clip must never sit over the new one; the
     // highlighter toggle itself keeps its session state.
     closeFaceMenu();
@@ -2896,6 +2981,10 @@
     closeFaceMenu();
     clearFaceOverlay();
     const v = $("vplayer"); v.pause(); v.removeAttribute("src"); v.load();
+    const photo = $("vphoto");
+    if (photo) photo.removeAttribute("src");
+    const viewer = document.querySelector("#modal .viewer");
+    if (viewer) viewer.classList.remove("photo-view");
   }
 
   async function reveal(file) {
@@ -3447,6 +3536,7 @@
     if (personId) q.set("person_id", String(personId));
     if (faceId) q.set("face_id", String(faceId));
     if (folder) q.set("folder", folder);
+    q.set("media", mediaMode);
     try {
       const r = await fetch("/api/person_clips?" + q.toString());
       const data = await r.json().catch(() => ({}));
@@ -3493,6 +3583,7 @@
       };
       if (personExportState.person_id) body.person_id = personExportState.person_id;
       if (personExportState.face_id) body.face_id = personExportState.face_id;
+      body.media = mediaMode;
       const folder = $("fFolder").value;
       if (folder) body.folder = folder;
       const r = await fetch("/api/person_clips/export", {
@@ -3624,7 +3715,7 @@
     stage.innerHTML = skeletons(8);
     const filterParams = scopeAndFilterParams();
     const search = new URLSearchParams({
-      person_id: String(p.id), n: "24",
+      person_id: String(p.id), n: "24", media: mediaMode,
       min_sim: $("faceStrictness").value, ...filterParams,
     });
     try {
@@ -3658,6 +3749,7 @@
     formData.append("file", file);
     formData.append("n", "24");
     formData.append("min_sim", $("faceStrictness").value);
+    formData.append("media", mediaMode);
     Object.entries(filterParams).forEach(([k, v]) => formData.append(k, v));
     try {
       const r = await fetch("/api/search_face_photo", { method: "POST", body: formData });
@@ -3797,7 +3889,7 @@
     $("rq").textContent = folder ? "Faces in " + folder : "Faces in the whole library";
     $("rn").textContent = "clustering...";
     stage.innerHTML = skeletons(8);
-    const params = new URLSearchParams({ strictness: facesStrictness });
+    const params = new URLSearchParams({ strictness: facesStrictness, media: mediaMode });
     if (folder) params.set("folder", folder);
     try {
       const r = await fetch("/api/faces_overview?" + params.toString());
@@ -3914,7 +4006,7 @@
     stage.innerHTML = skeletons(8);
     const filterParams = scopeAndFilterParams();
     const search = new URLSearchParams({
-      face_id: String(cluster.best.face_id), n: "24",
+      face_id: String(cluster.best.face_id), n: "24", media: mediaMode,
       min_sim: $("faceStrictness").value, ...filterParams,
     });
     try {
@@ -4230,6 +4322,9 @@
   document.querySelectorAll(".mode-btn").forEach((btn) => {
     btn.addEventListener("click", () => setMode(btn.dataset.mode));
   });
+  document.querySelectorAll(".media-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setMediaMode(btn.dataset.media));
+  });
   $("highlightsBtn").onclick = runHighlights;
   $("clearFilters").onclick = clearFilters;
   ["fFolder", "fMinDur", "fMaxDur", "fAfter", "fBefore", "fMinRes", "fMinScore", "fGroup"].forEach((id) => {
@@ -4318,7 +4413,7 @@
   $("reindex").onclick = async () => {
     if (!confirm("Re-index your footage? This scans every folder you track for new clips and can take a while.")) return;
     rxTrack = { stage: null, startT: 0, startDone: 0 };
-    await fetch("/api/reindex", { method: "POST" });
+    await fetch("/api/reindex?media=" + encodeURIComponent(mediaMode), { method: "POST" });
     toast("Re-indexing started");
     startReindexPoll();
   };
@@ -4328,7 +4423,7 @@
   $("rbRetry").onclick = async () => {
     rxDismissed = false;
     rxTrack = { stage: null, startT: 0, startDone: 0 };
-    await fetch("/api/reindex", { method: "POST" });
+    await fetch("/api/reindex?media=" + encodeURIComponent(mediaMode), { method: "POST" });
     toast("Re-indexing started");
     startReindexPoll();
     refreshStatus();
@@ -4956,6 +5051,7 @@
 
   // If an index is already running when the page loads (e.g. it was kicked
   // off from another tab), show the bar and start polling straight away.
+  applyMediaMode();
   refreshStatus().then((running) => { if (running) startReindexPoll(); });
   loadFolders();
   loadFavorites();

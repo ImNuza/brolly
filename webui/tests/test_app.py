@@ -1184,7 +1184,7 @@ class TestApiSearchDefaultBehaviorUnchanged:
         result = data["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
-            "ranges", "available", "missing",
+            "ranges", "available", "missing", "media_type",
         }
         assert result["file"] == "/videos/a.mp4"
         assert result["filename"] == "a.mp4"
@@ -1234,6 +1234,63 @@ class TestApiSearchDefaultBehaviorUnchanged:
         assert resp.status_code == 200
         files = [r["file"] for r in resp.json()["results"]]
         assert files == ["/videos/unindexed.mp4"]
+
+
+class TestPhotoSearchIsolation:
+    def test_scene_search_media_param_selects_store(
+        self, app_module, isolated_data_dir, client, monkeypatch
+    ):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/videos/clip.mp4", folder=".", media_type="video")
+        sidecar.upsert_file("/photos/still.jpg", folder=".", media_type="photo")
+        monkeypatch.setattr(app_module.state, "embedder", FakeEmbedder())
+        monkeypatch.setattr(
+            app_module.state, "store",
+            FakeStore([_hit("/videos/clip.mp4", 0.0, 4.0, 0.9)]),
+        )
+        monkeypatch.setattr(
+            app_module.state, "photo_store",
+            FakeStore([_hit("/photos/still.jpg", 0.0, 0.0, 0.8)]),
+        )
+
+        video = client.get("/api/search", params={"q": "boat"})
+        photo = client.get("/api/search", params={"q": "boat", "media": "photo"})
+
+        assert [r["file"] for r in video.json()["results"]] == ["/videos/clip.mp4"]
+        assert video.json()["results"][0]["media_type"] == "video"
+        assert [r["file"] for r in photo.json()["results"]] == ["/photos/still.jpg"]
+        assert photo.json()["results"][0]["media_type"] == "photo"
+        assert photo.json()["results"][0]["preview"].startswith("/api/file?")
+
+    def test_face_search_respects_media_type(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        person_id = sidecar.create_person("Alex")
+        sidecar.add_person_photo(person_id, _emb_bytes(1.0))
+        sidecar.set_person_reference(person_id, embedding=_emb_bytes(1.0), crop=b"c")
+        sidecar.upsert_file("/videos/a.mp4", media_type="video")
+        sidecar.upsert_file("/photos/a.jpg", media_type="photo")
+        _seed_face(sidecar, "/videos/a.mp4", 1.0, _emb_bytes(1.0))
+        _seed_face(sidecar, "/photos/a.jpg", 0.0, _emb_bytes(1.0))
+
+        video = client.get("/api/search_face", params={"person_id": person_id})
+        photo = client.get(
+            "/api/search_face", params={"person_id": person_id, "media": "photo"}
+        )
+        assert [r["file"] for r in video.json()["results"]] == ["/videos/a.mp4"]
+        assert [r["file"] for r in photo.json()["results"]] == ["/photos/a.jpg"]
+
+    def test_folders_endpoint_filters_by_media(
+        self, app_module, isolated_data_dir, client
+    ):
+        sidecar = isolated_data_dir
+        sidecar.upsert_file("/lib/a.mp4", folder="clips", media_type="video")
+        sidecar.upsert_file("/lib/b.jpg", folder="stills", media_type="photo")
+        photos = client.get("/api/folders", params={"media": "photo"})
+        videos = client.get("/api/folders", params={"media": "video"})
+        assert photos.json()["folders"] == ["stills"]
+        assert videos.json()["folders"] == ["clips"]
 
 
 # ---------------------------------------------------------------------------
@@ -2082,7 +2139,7 @@ class TestApiSearchImage:
         result = data["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
-            "ranges", "available", "missing",
+            "ranges", "available", "missing", "media_type",
         }
         assert result["file"] == "/videos/a.mp4"
         assert result["score"] == 0.77
@@ -2303,7 +2360,7 @@ class TestApiSimilar:
         result = resp.json()["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
-            "ranges", "available", "missing",
+            "ranges", "available", "missing", "media_type",
         }
 
     def test_query_field_notes_it_is_a_similarity_search(
@@ -2437,7 +2494,7 @@ class TestApiHighlights:
         result = data["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
-            "ranges", "available", "missing",
+            "ranges", "available", "missing", "media_type",
         }
         assert result["file"] == "/videos/a.mp4"
         assert result["filename"] == "a.mp4"

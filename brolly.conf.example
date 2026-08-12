@@ -12,6 +12,7 @@ BROLL_FOOTAGE="/path/to/your/BRoll"
 BROLL_MODEL="qwen2b"
 
 # Port for the local web UI (http://localhost:PORT).
+# Use 8757 (or another free port) when a video Brolly is already on 8756.
 BROLL_PORT="8756"
 
 # Durable index location (SQLite + scene vectors under db/). Default when
@@ -20,6 +21,12 @@ BROLL_PORT="8756"
 # skip re-indexing. You can also set this from Settings in the app
 # (Index location / Export / Import).
 # BROLL_DATA="/Volumes/YourDrive/brolly-index"
+#
+# Photos mode: stills need their own data dir. Never point this at a live
+# video index. Example for the T7 test stills:
+#   BROLL_FOOTAGE="/Volumes/T7 Shield 1/brollyPhotosTest"
+#   BROLL_DATA="/Volumes/T7 Shield 1/brolly-index-photos-test"
+#   BROLL_PORT="8757"
 
 # Optional: override only the Chroma path. Leave unset so vectors live at
 # $BROLL_DATA/db (or the legacy ~/.sentrysearch/db for older home installs).

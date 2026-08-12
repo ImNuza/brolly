@@ -145,6 +145,70 @@ class TestPerPassTrackingMigration:
         assert columns.count("speech_done") == 1
 
 
+class TestMediaTypeMigration:
+    def test_new_rows_default_to_video(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4")
+        row = sidecar.get_file("/videos/a.mp4")
+        assert row["media_type"] == "video"
+
+    def test_photo_upsert_records_photo(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/photos/a.jpg", media_type="photo")
+        assert sidecar.get_file("/photos/a.jpg")["media_type"] == "photo"
+
+    def test_upsert_without_media_type_does_not_recast_photo(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/photos/a.jpg", media_type="photo")
+        sidecar.upsert_file("/photos/a.jpg", duration=0.0)
+        assert sidecar.get_file("/photos/a.jpg")["media_type"] == "photo"
+
+    def test_migration_defaults_existing_rows_to_video(self, isolated_data_dir):
+        sidecar, data_dir = isolated_data_dir
+        data_dir.mkdir(parents=True, exist_ok=True)
+        con = sidecar.connect()
+        con.execute(
+            """
+            CREATE TABLE files (
+                path TEXT PRIMARY KEY,
+                folder TEXT,
+                duration REAL,
+                captured_at TEXT,
+                captured_approx INTEGER,
+                width INTEGER,
+                height INTEGER,
+                phash TEXT,
+                indexed_at TEXT
+            )
+            """
+        )
+        con.execute("INSERT INTO files(path, duration) VALUES (?, ?)", ("/videos/old.mp4", 5.0))
+        con.commit()
+        con.close()
+        sidecar.init_db()
+        row = sidecar.get_file("/videos/old.mp4")
+        assert row["media_type"] == "video"
+
+    def test_files_in_folder_filters_by_media_type(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/lib/a.mp4", folder="shoot", media_type="video")
+        sidecar.upsert_file("/lib/b.jpg", folder="shoot", media_type="photo")
+        assert sidecar.files_in_folder("shoot", media_type="photo") == ["/lib/b.jpg"]
+        assert sidecar.files_in_folder("shoot", media_type="video") == ["/lib/a.mp4"]
+
+    def test_list_folders_filters_by_media_type(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/lib/a.mp4", folder="clips", media_type="video")
+        sidecar.upsert_file("/lib/b.jpg", folder="stills", media_type="photo")
+        assert sidecar.list_folders(media_type="photo") == ["stills"]
+        assert sidecar.list_folders(media_type="video") == ["clips"]
+
+
 class TestOcrAndSpeechDoneHelpers:
     def test_is_ocr_done_false_when_row_absent(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir

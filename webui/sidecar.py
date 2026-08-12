@@ -78,7 +78,8 @@ CREATE TABLE IF NOT EXISTS files (
     height INTEGER,
     phash TEXT,
     indexed_at TEXT,
-    fingerprint TEXT
+    fingerprint TEXT,
+    media_type TEXT DEFAULT 'video'
 )
 """
 
@@ -230,6 +231,21 @@ def _migrate_per_pass_tracking_columns(con: sqlite3.Connection) -> None:
             con.execute(f"ALTER TABLE files ADD COLUMN {column} INTEGER DEFAULT 0")
 
 
+def _migrate_files_media_type_column(con: sqlite3.Connection) -> None:
+    """Add files.media_type to an older files table (from before Photos
+    mode), without touching existing rows beyond the default.
+
+    Same PRAGMA-checked pattern as the other files-column migrations.
+    Existing rows become ``video`` so a video library opened after upgrade
+    keeps ranking and exporting only clips. New photo rows set the column
+    explicitly on upsert.
+    """
+    existing = {row["name"] for row in con.execute("PRAGMA table_info(files)").fetchall()}
+    if "media_type" not in existing:
+        con.execute("ALTER TABLE files ADD COLUMN media_type TEXT DEFAULT 'video'")
+        con.execute("UPDATE files SET media_type = 'video' WHERE media_type IS NULL")
+
+
 def _migrate_files_fingerprint_column(con: sqlite3.Connection) -> None:
     """Add the files.fingerprint column to an older files table (from before
     content fingerprints existed), without touching existing rows.
@@ -284,6 +300,7 @@ def init_db() -> None:
         con.execute(_SCHEMA_FILES)
         _migrate_per_pass_tracking_columns(con)
         _migrate_files_fingerprint_column(con)
+        _migrate_files_media_type_column(con)
         con.execute(_SCHEMA_FILES_FINGERPRINT_INDEX)
         try:
             con.execute(_SCHEMA_SEGMENTS_FTS5)
@@ -331,9 +348,18 @@ def upsert_file(
     height: int | None = None,
     phash: str | None = None,
     indexed_at: str | None = None,
+    media_type: str | None = None,
 ) -> None:
     """Insert or update the row for *path*. Idempotent: re-running with the
-    same path updates the existing row instead of creating a duplicate."""
+    same path updates the existing row instead of creating a duplicate.
+
+    *media_type* is ``video`` or ``photo``. Omitted on insert defaults to
+    ``video`` so existing video callers stay unchanged. Omitted on update
+    leaves the stored kind alone, so a later metadata-less upsert (the
+    faces/OCR bare-row path) cannot recast a photo as video.
+    """
+    if media_type is not None and media_type not in ("video", "photo"):
+        raise ValueError(f"media_type must be 'video' or 'photo', got {media_type!r}")
     values = {
         "path": path,
         "folder": folder,
@@ -344,10 +370,14 @@ def upsert_file(
         "height": height,
         "phash": phash,
         "indexed_at": indexed_at,
+        "media_type": media_type if media_type is not None else "video",
     }
     columns = ", ".join(values.keys())
     placeholders = ", ".join(f":{k}" for k in values.keys())
-    update_clause = ", ".join(f"{c} = excluded.{c}" for c in _FILE_COLUMNS)
+    update_cols = list(_FILE_COLUMNS)
+    if media_type is not None:
+        update_cols.append("media_type")
+    update_clause = ", ".join(f"{c} = excluded.{c}" for c in update_cols)
     con = connect()
     try:
         con.execute(
@@ -513,20 +543,31 @@ def is_faces_done(path: str) -> bool:
     return _is_pass_done(path, "faces_done")
 
 
-def list_folders() -> list[str]:
+def list_folders(media_type: str | None = None) -> list[str]:
     """Return the distinct non-null folder values in files, sorted.
 
     Used by GET /api/folders and the folder-scope control, so it only lists
-    folders that actually have at least one indexed clip.
+    folders that actually have at least one indexed clip. *media_type*, when
+    given (``video`` or ``photo``), keeps only folders that have a file of
+    that kind so Photos mode does not list empty video-only folders.
     """
     con = connect()
     try:
         rows = con.execute(
-            "SELECT DISTINCT folder FROM files WHERE folder IS NOT NULL ORDER BY folder"
+            "SELECT DISTINCT folder, media_type FROM files "
+            "WHERE folder IS NOT NULL ORDER BY folder"
         ).fetchall()
-        return [row["folder"] for row in rows]
     finally:
         con.close()
+    seen: list[str] = []
+    for row in rows:
+        kind = row["media_type"] or "video"
+        if media_type is not None and kind != media_type:
+            continue
+        folder = row["folder"]
+        if folder not in seen:
+            seen.append(folder)
+    return seen
 
 
 def _folder_in_scope(folder: str | None, scope: str) -> bool:
@@ -542,10 +583,13 @@ def _folder_in_scope(folder: str | None, scope: str) -> bool:
     return folder == scope or folder.startswith(scope + "/")
 
 
-def files_in_folder(folder: str | None) -> list[str]:
+def files_in_folder(folder: str | None, media_type: str | None = None) -> list[str]:
     """Return the indexed file paths whose folder is in scope for *folder*
     (the folder itself or nested beneath it), or every indexed path when
     *folder* is None.
+
+    *media_type*, when given, keeps only ``video`` or ``photo`` rows. A
+    missing media_type on an older row is treated as video.
 
     Filtered in Python over one small read rather than with SQL LIKE, so the
     scope rule stays byte-identical to _folder_in_scope (no LIKE-wildcard
@@ -553,12 +597,19 @@ def files_in_folder(folder: str | None) -> list[str]:
     """
     con = connect()
     try:
-        rows = con.execute("SELECT path, folder FROM files ORDER BY path").fetchall()
+        rows = con.execute(
+            "SELECT path, folder, media_type FROM files ORDER BY path"
+        ).fetchall()
     finally:
         con.close()
-    if folder is None:
-        return [row["path"] for row in rows]
-    return [row["path"] for row in rows if _folder_in_scope(row["folder"], folder)]
+    out = []
+    for row in rows:
+        kind = row["media_type"] or "video"
+        if media_type is not None and kind != media_type:
+            continue
+        if folder is None or _folder_in_scope(row["folder"], folder):
+            out.append(row["path"])
+    return out
 
 
 # --- Segments (OCR and transcript text) --------------------------------------

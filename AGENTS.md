@@ -17,9 +17,12 @@ Users drive everything through `./brolly.sh`, never by calling Python directly:
 - `./brolly.sh index [FOLDER]`: indexes footage. Incremental and safe to re-run
   (skips clips already done). Uses `brolly.conf` for the footage folder when
   FOLDER is omitted. Add `--ocr` / `--speech` (or `--no-ocr` / `--no-speech`)
-  to override the stored optional-pass preference for that one run.
+  to override the stored optional-pass preference for that one run. Add
+  `--photos` or `--video` to walk only stills or only clips; default
+  auto-detects. Speech is a no-op for photos.
 - `./brolly.sh start`: launches the web UI at http://localhost:8756 and opens
-  the browser.
+  the browser. Use `BROLL_PORT=8757` (or another free port) when a video
+  Brolly is already on 8756.
 
 Config is `brolly.conf` (copy from `brolly.conf.example`): `BROLL_FOOTAGE` (the
 footage folder), `BROLL_MODEL` (`qwen2b` default; `qwen8b` on a 32GB+ Mac for
@@ -50,7 +53,8 @@ job; it is incremental, so adding footage later just re-runs the index command.
 ## Layout
 
 - `webui/`: FastAPI backend (`app.py`), single-page UI (`static/index.html`),
-  index passes (`indexer_extra.py`: metadata, OCR, speech, faces), indexing
+  index passes (`indexer_extra.py`: metadata, OCR, speech, faces;
+  `indexer_photos.py`: stills), media discovery (`media.py`), indexing
   preferences (`index_settings.py`), SQLite storage (`sidecar.py`).
 - `sentrysearch/`: the underlying CLI and local Qwen3-VL embedder plus ChromaDB
   store.
@@ -90,3 +94,13 @@ commercial product.
 - Any live probe of the app (TestClient, uvicorn, or direct sidecar calls) hits
   the real `~/.sentrysearch/` index unless `BROLL_DATA` is pointed at a temp dir
   first.
+- Sidecar `files.media_type` is `video` or `photo`. Existing rows migrate to
+  `video`. Photo scene vectors live in a separate Chroma collection
+  (`dashcam_photos_local_<model>`), never in the video chunk collection.
+- Photo work in this repo must not open or write a concurrent video index.
+  Use a dedicated `BROLL_DATA` (for example
+  `/Volumes/T7 Shield 1/brolly-index-photos-test`) and never point it at the
+  video checkout's data dir. Do not stop or restart a video indexer running
+  in `/Users/dewa/Documents/github-experiments/brolly`.
+- v1 stills: `.jpg` / `.jpeg` / `.png` only. Skip `.heic` and `.arw` entirely
+  (do not decode, do not claim support).

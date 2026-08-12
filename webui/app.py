@@ -43,6 +43,8 @@ from webui import (
     index_package,
     index_settings,
     indexer_extra,
+    indexer_photos,
+    media,
     person_export,
     relink,
     sidecar,
@@ -498,11 +500,7 @@ def _prune_missing_files(hold_probable_renames: bool = False) -> int:
             )
             continue
         for path in gone:
-            if state.store is not None:
-                try:
-                    state.store.remove_file(path)
-                except Exception:  # noqa: BLE001 - a stale id must not wedge the sweep
-                    pass
+            _remove_from_stores(path)
             try:
                 sidecar.remove_file(path)
             except Exception:  # noqa: BLE001
@@ -747,6 +745,9 @@ FFMPEG = _ffmpeg_bin()
 class _State:
     embedder: LocalEmbedder | None = None
     store: SentryStore | None = None
+    # Photo scene vectors live in a separate Chroma collection so Video-mode
+    # search cannot rank stills. Opened alongside the video store.
+    photo_store: SentryStore | None = None
     # Serializes model use (embed) against the idle monitor's unload, so the
     # timer can never drop the model out from under an in-flight search. Embeds
     # on one MPS device are already effectively serial, so this adds no real
@@ -803,6 +804,7 @@ async def lifespan(app: FastAPI):
     sidecar.init_db()
     state.embedder = LocalEmbedder(MODEL)
     state.store = SentryStore(backend="local", model=MODEL)
+    state.photo_store = SentryStore(backend="local", model=MODEL, media_kind="photo")
     # Follow tracked folders that were renamed/moved on a still-mounted drive
     # BEFORE the prune below can see their clips as missing: the whole library
     # under a renamed root re-points in seconds, nothing re-processes.
@@ -964,6 +966,32 @@ def _date_in_range(captured_at: str | None, after: str | None, before: str | Non
     return True
 
 
+def _parse_media(value: str | None, *, default: str = media.MEDIA_VIDEO) -> str:
+    """Normalize a request media kind; 422 on an unknown value."""
+    try:
+        return media.parse_media_kind(value, default=default)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _store_for(kind: str) -> SentryStore | None:
+    """Return the Chroma handle for *kind* (video or photo)."""
+    if kind == media.MEDIA_PHOTO:
+        return state.photo_store
+    return state.store
+
+
+def _remove_from_stores(path: str) -> None:
+    """Drop *path* from both scene collections. Missing ids are a no-op."""
+    for store in (state.store, state.photo_store):
+        if store is None:
+            continue
+        try:
+            store.remove_file(path)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _hit_passes_filters(
     source_file: str,
     *,
@@ -973,6 +1001,7 @@ def _hit_passes_filters(
     after: str | None,
     before: str | None,
     min_res: int | None,
+    media_type: str | None = None,
 ) -> bool:
     """Return whether the clip at *source_file* satisfies every active
     folder/duration/date/resolution constraint.
@@ -988,6 +1017,9 @@ def _hit_passes_filters(
         return False
 
     if folder and not _folder_in_scope(meta.get("folder"), folder):
+        return False
+
+    if media_type is not None and (meta.get("media_type") or media.MEDIA_VIDEO) != media_type:
         return False
 
     duration = meta.get("duration")
@@ -1036,18 +1068,24 @@ def _build_result(file: str, ranges: list[dict]) -> dict:
     # a "moved" clip is a stale entry pruned on the next index. A handful of
     # os.path.exists calls per result page is cheap.
     available, missing = _clip_availability(file)
+    meta = sidecar.get_file(file) or {}
+    media_type = meta.get("media_type") or media.MEDIA_VIDEO
+    is_photo = media_type == media.MEDIA_PHOTO
     return {
         "file": file,
         "filename": os.path.basename(file),
         "start": start,
         "end": end,
-        "duration": round(max(0.0, end - start), 2),
+        "duration": 0.0 if is_photo else round(max(0.0, end - start), 2),
         "score": best["score"],
-        "thumb": f"/api/thumb?file={quote(file)}&t={mid:.2f}",
-        "preview": f"/api/preview?file={quote(file)}",
+        "thumb": f"/api/thumb?file={quote(file)}&t={0.0 if is_photo else mid:.2f}",
+        "preview": (
+            f"/api/file?file={quote(file)}" if is_photo else f"/api/preview?file={quote(file)}"
+        ),
         "ranges": ranges,
         "available": available,
         "missing": missing,
+        "media_type": media_type,
     }
 
 
@@ -1189,8 +1227,9 @@ def font_file(filename: str) -> FileResponse:
 
 
 @app.get("/api/folders")
-def folders() -> dict:
-    return {"folders": sidecar.list_folders()}
+def folders(media: str | None = None) -> dict:
+    kind = _parse_media(media) if media else None
+    return {"folders": sidecar.list_folders(media_type=kind)}
 
 
 _VIDEO_SUFFIXES = {".mp4", ".mov"}
@@ -1506,6 +1545,7 @@ def _grouped_search(
     group: bool,
     min_score: float | None = None,
     exclude_file: str | None = None,
+    media_type: str = media.MEDIA_VIDEO,
 ) -> list[dict]:
     """Run the shared search-and-grouping pipeline for any query embedding
     (text, reference image, or an existing chunk's own embedding), so text
@@ -1535,18 +1575,27 @@ def _grouped_search(
     # result set whenever some of the top n chunks share a file or fail a
     # filter.
     n_results = min(n * OVERFETCH, MAX_CANDIDATES)
-    hits = state.store.search(embedding, n_results=n_results)
+    store = _store_for(media_type)
+    hits = store.search(embedding, n_results=n_results) if store is not None else []
 
     if exclude_file is not None:
         hits = [h for h in hits if h["source_file"] != exclude_file]
 
-    passing_hits = [
-        h for h in hits
-        if not filters_active or _hit_passes_filters(
+    passing_hits = []
+    for h in hits:
+        if filters_active and not _hit_passes_filters(
             h["source_file"], folder=folder, min_dur=min_dur, max_dur=max_dur,
-            after=after, before=before, min_res=min_res,
-        )
-    ]
+            after=after, before=before, min_res=min_res, media_type=media_type,
+        ):
+            continue
+        # Collection already isolates video vs photo. If a sidecar row exists
+        # and names the other kind, drop the hit; if there is no row yet
+        # (metadata pass not reached), keep it so scene search still works.
+        if not filters_active:
+            meta = sidecar.get_file(h["source_file"])
+            if meta is not None and (meta.get("media_type") or media.MEDIA_VIDEO) != media_type:
+                continue
+        passing_hits.append(h)
     # Group by file (one result per clip, ranked by that clip's best chunk),
     # then trim to n FILES, not n chunks, so a clip that matched several
     # times still only takes one of the n result slots.
@@ -1574,18 +1623,20 @@ def search(
     min_res: int | None = None,
     min_score: float | None = None,
     group: bool = False,
+    media: str = media.MEDIA_VIDEO,
 ) -> dict:
     q = (q or "").strip()
     if not q:
         return {"query": q, "results": []}
 
+    kind = _parse_media(media)
     with state.embedder_lock:
         state.last_activity = _now()
         embedding = state.embedder.embed_query(q)
     results = _grouped_search(
         embedding, n=n, folder=folder, min_dur=min_dur, max_dur=max_dur,
         after=after, before=before, min_res=min_res, min_score=min_score,
-        group=group,
+        group=group, media_type=kind,
     )
     return {"query": q, "results": results}
 
@@ -1621,6 +1672,7 @@ async def search_image(
     min_res: int | None = Form(None),
     min_score: float | None = Form(None),
     group: bool = Form(False),
+    media: str = Form(media.MEDIA_VIDEO),
 ) -> dict:
     """Search by a reference image: embed the upload locally into the same
     vector space as text search, then run the shared grouped-search pipeline.
@@ -1647,10 +1699,11 @@ async def search_image(
     finally:
         temp_path.unlink(missing_ok=True)
 
+    kind = _parse_media(media)
     results = _grouped_search(
         embedding, n=n, folder=folder, min_dur=min_dur, max_dur=max_dur,
         after=after, before=before, min_res=min_res, min_score=min_score,
-        group=group,
+        group=group, media_type=kind,
     )
     return {"query": file.filename or "image", "results": results}
 
@@ -1668,6 +1721,7 @@ def similar(
     min_res: int | None = None,
     min_score: float | None = None,
     group: bool = False,
+    media: str = media.MEDIA_VIDEO,
 ) -> dict:
     """Find clips visually similar to an existing result's matched chunk.
 
@@ -1676,14 +1730,16 @@ def similar(
     trivial top hit.
     """
     p = _safe_media_path(file)
-    embedding = state.store.get_chunk_embedding(str(p), start)
+    kind = _parse_media(media)
+    store = _store_for(kind)
+    embedding = store.get_chunk_embedding(str(p), start) if store is not None else None
     if embedding is None:
         raise HTTPException(status_code=404, detail="No indexed chunk at that file and start time")
 
     results = _grouped_search(
         embedding, n=n, folder=folder, min_dur=min_dur, max_dur=max_dur,
         after=after, before=before, min_res=min_res, min_score=min_score,
-        group=group, exclude_file=str(p),
+        group=group, exclude_file=str(p), media_type=kind,
     )
     return {"query": f"similar to {os.path.basename(file)}", "results": results}
 
@@ -1800,6 +1856,7 @@ def search_text(
     after: str | None = None,
     before: str | None = None,
     min_res: int | None = None,
+    media: str = media.MEDIA_VIDEO,
 ) -> dict:
     """Lexical search over indexed OCR and transcript segments.
 
@@ -1834,19 +1891,25 @@ def search_text(
         return {"query": q, "source": source, "results": [], "passes": passes}
 
     folder = (folder or "").strip() or None
+    kind = _parse_media(media)
     filters_active = bool(
         folder or min_dur is not None or max_dur is not None
         or after or before or min_res is not None
     )
 
     segments = sidecar.search_segments(q, source=source)
-    passing_segments = [
-        s for s in segments
-        if not filters_active or _hit_passes_filters(
+    passing_segments = []
+    for s in segments:
+        if filters_active and not _hit_passes_filters(
             s["file"], folder=folder, min_dur=min_dur, max_dur=max_dur,
-            after=after, before=before, min_res=min_res,
-        )
-    ]
+            after=after, before=before, min_res=min_res, media_type=kind,
+        ):
+            continue
+        meta = sidecar.get_file(s["file"])
+        row_kind = (meta.get("media_type") or "video") if meta else "video"
+        if row_kind != kind:
+            continue
+        passing_segments.append(s)
 
     results = _group_segments_by_file(passing_segments)[:n]
     return {"query": q, "source": source, "results": results, "passes": passes}
@@ -1884,6 +1947,7 @@ def _face_search_results(
     after: str | None,
     before: str | None,
     min_res: int | None,
+    media_type: str = media.MEDIA_VIDEO,
 ) -> list[dict]:
     """Shared matching pipeline for person search and photo search: each
     stored detection scores as its best cosine (a plain dot product, both
@@ -1921,9 +1985,13 @@ def _face_search_results(
 
     results = []
     for file, detections in by_file.items():
+        meta = sidecar.get_file(file)
+        row_kind = (meta.get("media_type") or media.MEDIA_VIDEO) if meta else media.MEDIA_VIDEO
+        if row_kind != media_type:
+            continue
         if filters_active and not _hit_passes_filters(
             file, folder=folder, min_dur=min_dur, max_dur=max_dur,
-            after=after, before=before, min_res=min_res,
+            after=after, before=before, min_res=min_res, media_type=media_type,
         ):
             continue
         result = _build_result(file, _merge_face_spans(detections))
@@ -1946,6 +2014,7 @@ def search_face(
     after: str | None = None,
     before: str | None = None,
     min_res: int | None = None,
+    media: str = media.MEDIA_VIDEO,
 ) -> dict:
     """Find the clips a face appears in, each pointing at the moments they
     are on screen: either an enrolled person (person_id) or a single stored
@@ -1984,9 +2053,11 @@ def search_face(
             raise HTTPException(status_code=404, detail="Person has no reference embedding")
         query_label = person["name"]
 
+    kind = _parse_media(media)
     results = _face_search_results(
         references, n=n, min_sim=min_sim, folder=folder, min_dur=min_dur,
         max_dur=max_dur, after=after, before=before, min_res=min_res,
+        media_type=kind,
     )
     return {"query": query_label, "source": "face", "results": results}
 
@@ -2028,12 +2099,14 @@ def _matched_clip_inventory(
     *,
     min_sim: float,
     folder: str | None = None,
+    media_type: str = media.MEDIA_VIDEO,
 ) -> dict:
     """Unique files matching *references*, with on-disk sizes for batch export."""
     # High n: export wants every matching clip, not a search-card page.
     results = _face_search_results(
         references, n=50_000, min_sim=min_sim, folder=folder,
         min_dur=None, max_dur=None, after=None, before=None, min_res=None,
+        media_type=media_type,
     )
     clips: list[dict] = []
     missing: list[dict] = []
@@ -2078,13 +2151,15 @@ def person_clips(
     face_id: int | None = None,
     min_sim: float = FACE_MATCH_THRESHOLD,
     folder: str | None = None,
+    media: str = media.MEDIA_VIDEO,
 ) -> dict:
     """List every reachable clip matching a person or face, plus total size.
 
     Powers the People "Export all" dialog: count, GB total, and offline paths.
     """
     refs, label, person = _person_or_face_references(person_id, face_id)
-    inv = _matched_clip_inventory(refs, min_sim=min_sim, folder=folder)
+    kind = _parse_media(media)
+    inv = _matched_clip_inventory(refs, min_sim=min_sim, folder=folder, media_type=kind)
     return {
         "query": label,
         "person": _person_payload(person["id"]) if person else None,
@@ -2105,6 +2180,7 @@ class PersonExportBody(BaseModel):
     folder: str | None = None
     # Optional zip filename (path segment only). Defaults to the person name.
     zip_name: str | None = None
+    media: str = media.MEDIA_VIDEO
 
 
 @app.post("/api/person_clips/export")
@@ -2131,7 +2207,10 @@ def export_person_clips(body: PersonExportBody) -> dict:
         raise HTTPException(status_code=400, detail="Destination must be a folder")
 
     refs, label, person = _person_or_face_references(body.person_id, body.face_id)
-    inv = _matched_clip_inventory(refs, min_sim=body.min_sim, folder=body.folder)
+    kind = _parse_media(body.media)
+    inv = _matched_clip_inventory(
+        refs, min_sim=body.min_sim, folder=body.folder, media_type=kind,
+    )
     if not inv["clips"]:
         raise HTTPException(
             status_code=400,
@@ -2172,6 +2251,7 @@ def search_face_photo(
     after: str | None = Form(None),
     before: str | None = Form(None),
     min_res: int | None = Form(None),
+    media: str = Form(media.MEDIA_VIDEO),
 ) -> dict:
     """Find clips of the person in an uploaded photo without enrolling them:
     embed the photo's most prominent face on-device and run the same
@@ -2191,34 +2271,58 @@ def search_face_photo(
             detail="No detectable face in the photo. Use a clear, well-lit photo with one visible face.",
         )
 
+    kind = _parse_media(media)
     results = _face_search_results(
         [faces[0]["embedding"]], n=n, min_sim=min_sim, folder=folder, min_dur=min_dur,
         max_dur=max_dur, after=after, before=before, min_res=min_res,
+        media_type=kind,
     )
     return {"query": file.filename or "photo", "source": "face", "results": results}
 
 
 @app.get("/api/thumb")
+def _write_still_thumb(src: Path, dest: Path) -> bool:
+    """Resize a still to a 480px-wide JPEG thumb. Returns whether dest exists."""
+    try:
+        from PIL import Image
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f"{dest.name}.{os.urandom(4).hex()}.part.jpg")
+        with Image.open(src) as img:
+            img = img.convert("RGB")
+            img.thumbnail((480, 480))
+            img.save(tmp, "JPEG", quality=85)
+        if tmp.exists():
+            os.replace(tmp, dest)
+            return True
+    except Exception:
+        pass
+    return dest.exists()
+
+
 def thumb(file: str, t: float = 1.0):
     p = _safe_media_path(file)
     out = THUMB_DIR / f"{_cache_key(p, round(t, 2))}.jpg"
     if not out.exists():
-        # Render to a REQUEST-UNIQUE temp name and publish atomically, only
-        # on ffmpeg success. A shared temp name would let two simultaneous
-        # requests for the same uncached frame truncate each other's
-        # half-written output and cache a corrupt jpeg forever; the
-        # returncode gate keeps a failed or killed encode from publishing a
-        # truncated file as if it succeeded.
-        tmp = out.with_name(f"{out.name}.{os.urandom(4).hex()}.part.jpg")
-        proc = subprocess.run(
-            [FFMPEG, "-y", "-ss", str(max(0.0, t)), "-i", str(p),
-             "-frames:v", "1", "-vf", "scale=480:-1", str(tmp)],
-            capture_output=True,
-        )
-        if proc.returncode == 0 and tmp.exists():
-            os.replace(tmp, out)
+        if media.is_supported_photo_file(p.name):
+            _write_still_thumb(p, out)
         else:
-            tmp.unlink(missing_ok=True)
+            # Render to a REQUEST-UNIQUE temp name and publish atomically, only
+            # on ffmpeg success. A shared temp name would let two simultaneous
+            # requests for the same uncached frame truncate each other's
+            # half-written output and cache a corrupt jpeg forever; the
+            # returncode gate keeps a failed or killed encode from publishing a
+            # truncated file as if it succeeded.
+            tmp = out.with_name(f"{out.name}.{os.urandom(4).hex()}.part.jpg")
+            proc = subprocess.run(
+                [FFMPEG, "-y", "-ss", str(max(0.0, t)), "-i", str(p),
+                 "-frames:v", "1", "-vf", "scale=480:-1", str(tmp)],
+                capture_output=True,
+            )
+            if proc.returncode == 0 and tmp.exists():
+                os.replace(tmp, out)
+            else:
+                tmp.unlink(missing_ok=True)
     if not out.exists():
         raise HTTPException(status_code=500, detail="Thumbnail generation failed")
     # Cacheable for a day: the cache key bakes in the file path and time, and
@@ -3148,15 +3252,21 @@ def _face_crop_jpeg_for_row(row: dict) -> bytes | None:
     frame_path = None
     try:
         FACE_CROP_DIR.mkdir(parents=True, exist_ok=True)
-        fd, frame_path_str = tempfile.mkstemp(suffix=".jpg", dir=str(FACE_CROP_DIR))
-        os.close(fd)
-        frame_path = Path(frame_path_str)
-        if not indexer_extra._extract_frame_at(
-            Path(row["file"]), frame_path, float(row["t"]),
-            width=indexer_extra._FACE_FRAME_WIDTH,
-        ):
-            return None
-        img = cv2.imread(str(frame_path))
+        src = Path(row["file"])
+        if media.is_supported_photo_file(src.name):
+            img = cv2.imread(str(src))
+            if img is None:
+                return None
+        else:
+            fd, frame_path_str = tempfile.mkstemp(suffix=".jpg", dir=str(FACE_CROP_DIR))
+            os.close(fd)
+            frame_path = Path(frame_path_str)
+            if not indexer_extra._extract_frame_at(
+                src, frame_path, float(row["t"]),
+                width=indexer_extra._FACE_FRAME_WIDTH,
+            ):
+                return None
+            img = cv2.imread(str(frame_path))
         if img is None:
             return None
         height, width = img.shape[:2]
@@ -3172,7 +3282,11 @@ def _face_crop_jpeg_for_row(row: dict) -> bytes | None:
 
 
 @app.get("/api/faces_overview")
-def faces_overview(folder: str | None = None, strictness: str = "normal") -> dict:
+def faces_overview(
+    folder: str | None = None,
+    strictness: str = "normal",
+    media: str = media.MEDIA_VIDEO,
+) -> dict:
     """Browse the indexed faces as frequency-sorted clusters, scoped to a
     folder (or the whole library without one). Clusters are computed per
     request and never persisted; each carries its stable detection ids, its
@@ -3186,10 +3300,19 @@ def faces_overview(folder: str | None = None, strictness: str = "normal") -> dic
             detail=f"strictness must be one of {sorted(CLUSTER_THRESHOLDS)}",
         )
     folder = (folder or "").strip() or None
+    kind = _parse_media(media)
     if folder is None:
-        rows = sidecar.all_faces()
+        # Video-mode with no folder keeps detections that have no sidecar
+        # row yet (metadata pass not reached, and the existing tests).
+        # Photo-mode only shows faces whose files row is a still.
+        rows = []
+        for row in sidecar.all_faces():
+            meta = sidecar.get_file(row["file"])
+            row_kind = (meta.get("media_type") or "video") if meta else "video"
+            if row_kind == kind:
+                rows.append(row)
     else:
-        rows = sidecar.faces_for_files(sidecar.files_in_folder(folder))
+        rows = sidecar.faces_for_files(sidecar.files_in_folder(folder, media_type=kind))
 
     clusters = cluster_faces(rows, threshold=CLUSTER_THRESHOLDS[strictness])
 
@@ -3546,6 +3669,7 @@ def _reload_index_bindings() -> None:
     state.idle_settings = _load_idle_settings()
     # Drop any resident chromadb handle pointing at the previous path.
     state.store = SentryStore(backend="local", model=MODEL)
+    state.photo_store = SentryStore(backend="local", model=MODEL, media_kind="photo")
 
 
 def _apply_index_location(path: Path) -> dict:
@@ -3638,6 +3762,7 @@ def _apply_model(model_key: str) -> dict:
         state.embedder = LocalEmbedder(key)
     try:
         state.store = SentryStore(backend="local", model=key)
+        state.photo_store = SentryStore(backend="local", model=key, media_kind="photo")
     except Exception as exc:  # noqa: BLE001
         # Roll back the label if the store cannot open, so status stays honest.
         MODEL = prev
@@ -3791,12 +3916,18 @@ def status() -> dict:
         "unique_source_files": 0,
         "total_chunks": 0,
     }
+    photo_stats = state.photo_store.get_stats() if state.photo_store is not None else {
+        "unique_source_files": 0,
+        "total_chunks": 0,
+    }
     return {
         "model": MODEL,
         "footage_root": str(FOOTAGE_ROOT),
         "footage_roots": _roots_payload(),
         "indexed_clips": stats["unique_source_files"],
         "indexed_chunks": stats["total_chunks"],
+        "indexed_photos": photo_stats["unique_source_files"],
+        "indexed_photo_chunks": photo_stats["total_chunks"],
         "sidecar": sidecar.counts(),
         "faces": sidecar.face_counts(),
         "reindex": state.reindex_status,
@@ -3887,6 +4018,50 @@ def _run_speech_stage(max_seconds: float = 0.0, force_paths: set[str] | None = N
         # Missing whisper binding. Same policy as the OCR stage: report once,
         # keep the rest of the re-index going.
         print(f"[webui] speech pass unavailable: {exc}")
+
+
+def _run_photo_vectors_stage() -> None:
+    """Embed stills into the photo Chroma collection (one vector per file)."""
+    state.reindex_status.update(stage="vectors", done=0, total=0, message="photos")
+
+    def _on_progress(stage: str, done: int, total: int) -> None:
+        state.reindex_status.update(stage=stage, done=done, total=total, message="photos")
+
+    for root in _connected_roots():
+        indexer_photos.run_vectors(root, model=MODEL, progress_cb=_on_progress)
+
+
+def _run_photo_metadata_stage() -> None:
+    state.reindex_status.update(stage="metadata", done=0, total=0, message="photo metadata")
+
+    def _on_progress(stage: str, done: int, total: int) -> None:
+        state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
+
+    for root in _connected_roots():
+        indexer_photos.run_metadata(root, progress_cb=_on_progress)
+
+
+def _run_photo_ocr_stage() -> None:
+    state.reindex_status.update(stage="ocr", done=0, total=0, message="photo ocr")
+
+    def _on_progress(stage: str, done: int, total: int) -> None:
+        state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
+
+    try:
+        for root in _connected_roots():
+            indexer_photos.run_ocr(root, progress_cb=_on_progress)
+    except ImportError as exc:
+        print(f"[webui] photo OCR pass unavailable: {exc}")
+
+
+def _run_photo_faces_stage() -> None:
+    state.reindex_status.update(stage="faces", done=0, total=0, message="photo faces")
+
+    def _on_progress(stage: str, done: int, total: int) -> None:
+        state.reindex_status.update(stage=stage, done=done, total=total, message=stage)
+
+    for root in _connected_roots():
+        indexer_photos.run_faces(root, progress_cb=_on_progress)
 
 
 def _run_faces_stage(max_seconds: float = 0.0, force_paths: set[str] | None = None) -> None:
@@ -4065,16 +4240,30 @@ def _run_reindex() -> None:
                     path = row["path"]
                     if path in force_paths:
                         continue
-                    if state.store is not None:
-                        try:
-                            state.store.remove_file(path)
-                        except Exception:  # noqa: BLE001 - a stale id must not wedge the run
-                            pass
+                    _remove_from_stores(path)
                     try:
                         sidecar.remove_file(path)
                         sidecar.record_skipped(path, row["folder"], row["duration"])
                     except Exception:  # noqa: BLE001
                         pass
+
+            # Photos-mode re-index walks stills only: separate collection,
+            # no speech, no video chunker. Video-mode re-index is unchanged.
+            reindex_media = state.reindex_status.get("media") or media.MEDIA_VIDEO
+            if reindex_media == media.MEDIA_PHOTO:
+                connected = _connected_roots()
+                if not connected:
+                    state.reindex_status.update(
+                        message="error: no connected folders to index (is the drive plugged in?)"
+                    )
+                else:
+                    _run_photo_vectors_stage()
+                    _run_photo_metadata_stage()
+                    if passes["ocr"]:
+                        _run_photo_ocr_stage()
+                    _run_photo_faces_stage()
+                    state.reindex_status.update(message="done")
+                return
 
             # Index every tracked folder in turn. Disconnected folders (drive
             # unplugged) are skipped rather than indexed: the CLI's directory
@@ -4197,22 +4386,27 @@ def _run_reindex() -> None:
             # highlights see the freshly indexed clips without a server restart.
             try:
                 state.store = SentryStore(backend="local", model=MODEL)
+                state.photo_store = SentryStore(
+                    backend="local", model=MODEL, media_kind="photo"
+                )
             except Exception:  # noqa: BLE001 - a refresh failure must not wedge the server
                 pass
             state.reindex_status["running"] = False
 
 
 @app.post("/api/reindex")
-def reindex() -> dict:
+def reindex(media: str = media.MEDIA_VIDEO) -> dict:
     # Claim the "running" flag before starting the worker, so two
     # near-simultaneous presses can't both pass the check and launch a second
     # indexing process. Use the short start-lock, never reindex_lock (which the
     # worker holds for the whole run: acquiring it here would hang the request
     # until indexing finished). The worker re-affirms the flag and always clears
     # it in its finally block.
+    kind = _parse_media(media)
     with state.reindex_start_lock:
         if state.reindex_status["running"]:
             return {"ok": False, "message": "Re-index already running"}
         state.reindex_status["running"] = True
+        state.reindex_status["media"] = kind
     threading.Thread(target=_run_reindex, daemon=True).start()
     return {"ok": True}

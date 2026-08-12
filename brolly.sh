@@ -5,6 +5,8 @@
 #   ./brolly.sh index [FOLDER]   Index footage (uses brolly.conf if FOLDER is omitted)
 #                                Add --ocr / --speech to also run those optional
 #                                passes for this run (both default to off)
+#                                Add --photos or --video to index only stills
+#                                or only clips; default auto-detects
 #   ./brolly.sh start            Launch the web UI and open the browser
 set -euo pipefail
 
@@ -92,14 +94,21 @@ case "${1:-help}" in
     shift
     FOOTAGE=""
     PASS_FLAGS=()
+    MEDIA_KIND="auto"
     for arg in "$@"; do
       case "$arg" in
         --ocr|--no-ocr|--speech|--no-speech)
           PASS_FLAGS+=("$arg")
           ;;
+        --photos)
+          MEDIA_KIND="photos"
+          ;;
+        --video|--videos)
+          MEDIA_KIND="videos"
+          ;;
         -*)
           echo "Unknown option: $arg"
-          echo "Usage: ./brolly.sh index [FOLDER] [--ocr|--no-ocr] [--speech|--no-speech]"
+          echo "Usage: ./brolly.sh index [FOLDER] [--photos|--video] [--ocr|--no-ocr] [--speech|--no-speech]"
           exit 1
           ;;
         *)
@@ -122,14 +131,29 @@ case "${1:-help}" in
       echo "If it is on an external drive or NAS, make sure it is connected and mounted."
       exit 1
     fi
-    echo "Indexing $FOOTAGE with model $MODEL (first run downloads the model)..."
-    "$UV" run --extra local --extra webui sentrysearch index "$FOOTAGE" --model "$MODEL"
-    # indexer_extra prints which passes it will run, so this stays generic:
-    # on-screen text and transcripts are optional and often off.
-    echo "Recording clip details and faces..."
-    # ${ARR[@]+"${ARR[@]}"} so an empty array is not an unbound-variable error
-    # under `set -u` on the bash 3.2 that ships with macOS.
-    "$UV" run --extra local --extra webui python -m webui.indexer_extra "$FOOTAGE" ${PASS_FLAGS[@]+"${PASS_FLAGS[@]}"}
+    if [ "$MEDIA_KIND" = "auto" ]; then
+      MEDIA_KIND="$("$UV" run --extra local --extra webui python -c "import sys; from webui.media import describe_folder; print(describe_folder(sys.argv[1]))" "$FOOTAGE")"
+    fi
+    echo "Indexing $FOOTAGE with model $MODEL (kind=$MEDIA_KIND; first run downloads the model)..."
+    # Video indexer loads Qwen before noticing an empty folder, so skip it
+    # entirely for a photo-only tree.
+    if [ "$MEDIA_KIND" = "videos" ] || [ "$MEDIA_KIND" = "both" ]; then
+      "$UV" run --extra local --extra webui sentrysearch index "$FOOTAGE" --model "$MODEL"
+      echo "Recording clip details and faces..."
+      # ${ARR[@]+"${ARR[@]}"} so an empty array is not an unbound-variable error
+      # under `set -u` on the bash 3.2 that ships with macOS.
+      "$UV" run --extra local --extra webui python -m webui.indexer_extra "$FOOTAGE" ${PASS_FLAGS[@]+"${PASS_FLAGS[@]}"}
+    fi
+    if [ "$MEDIA_KIND" = "photos" ] || [ "$MEDIA_KIND" = "both" ]; then
+      echo "Indexing stills (jpg/jpeg/png) into the photo collection..."
+      PYTHONUNBUFFERED=1 "$UV" run --extra local --extra webui python -m webui.indexer_photos "$FOOTAGE" --vectors --model "$MODEL"
+      echo "Recording photo details and faces..."
+      PYTHONUNBUFFERED=1 "$UV" run --extra local --extra webui python -m webui.indexer_photos "$FOOTAGE" ${PASS_FLAGS[@]+"${PASS_FLAGS[@]}"}
+    fi
+    if [ "$MEDIA_KIND" = "none" ]; then
+      echo "No supported video (.mp4/.mov) or photo (.jpg/.jpeg/.png) files found in $FOOTAGE"
+      exit 1
+    fi
     ;;
   start)
     ensure_uv
@@ -151,8 +175,10 @@ case "${1:-help}" in
     echo "Usage:"
     echo "  ./brolly.sh setup            One-time: install uv, Python 3.12, ffmpeg, and dependencies"
     echo "  ./brolly.sh index [FOLDER]   Index footage (uses brolly.conf if FOLDER is omitted)"
+    echo "                               --photos / --video limit the walk to stills or clips"
     echo "                               --ocr / --speech also run those optional passes"
-    echo "                               for this run; both are off by default"
+    echo "                               for this run; both are off by default (speech is a"
+    echo "                               no-op for photos)"
     echo "  ./brolly.sh start            Launch the web UI and open the browser"
     ;;
 esac

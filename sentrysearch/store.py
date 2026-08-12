@@ -67,8 +67,24 @@ class BackendMismatchError(RuntimeError):
     """Raised when search backend/model doesn't match the indexed backend/model."""
 
 
-def _collection_name(backend: str, model: str | None = None) -> str:
-    """Return ChromaDB collection name for a backend and optional model."""
+def _collection_name(
+    backend: str, model: str | None = None, media_kind: str = "video"
+) -> str:
+    """Return ChromaDB collection name for a backend, model, and media kind.
+
+    Photo embeddings live in a distinct collection (``dashcam_photos_*``)
+    so a Video-mode query that forgets a metadata filter still cannot
+    rank stills against video chunks.
+    """
+    if media_kind == "photo":
+        if backend == "gemini":
+            return "dashcam_photos"
+        if backend == "qwen-cloud":
+            slug = _chroma_collection_slug(model or "qwen3-vl-embedding")
+            return f"dashcam_photos_qwen_cloud_{slug}"
+        if model:
+            return f"dashcam_photos_local_{model}"
+        return "dashcam_photos_local"
     if backend == "gemini":
         return "dashcam_chunks"
     if backend == "qwen-cloud":
@@ -162,18 +178,29 @@ class SentryStore:
     """Persistent vector store backed by ChromaDB."""
 
     def __init__(self, db_path: str | Path | None = None, backend: str = "gemini",
-                 model: str | None = None):
+                 model: str | None = None, media_kind: str = "video"):
+        if media_kind not in ("video", "photo"):
+            raise ValueError(
+                f"media_kind must be 'video' or 'photo', got {media_kind!r}"
+            )
         db_path = str(db_path or default_db_path())
         Path(db_path).mkdir(parents=True, exist_ok=True)
         self._db_path = db_path
         self._client = chromadb.PersistentClient(path=db_path)
         self._backend = backend
         self._model = model
-        # Separate collection per backend+model so incompatible vectors never mix.
-        col_name = _collection_name(backend, model)
+        self._media_kind = media_kind
+        # Separate collection per backend+model (and media kind) so
+        # incompatible vectors never mix.
+        col_name = _collection_name(backend, model, media_kind=media_kind)
         metadata = {"hnsw:space": "cosine", "embedding_backend": backend}
         if model:
             metadata["embedding_model"] = model
+        # Only photo collections carry media_kind: adding a new metadata key
+        # to an existing video collection can make get_or_create reject the
+        # handle, and video libraries must keep opening after this change.
+        if media_kind == "photo":
+            metadata["media_kind"] = "photo"
         self._collection = self._client.get_or_create_collection(
             name=col_name,
             metadata=metadata,
