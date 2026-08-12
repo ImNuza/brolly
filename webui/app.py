@@ -37,14 +37,31 @@ from sentrysearch.highlights import SCORING_METHODS, rank_highlights
 from sentrysearch.local_embedder import LocalEmbedder
 from sentrysearch.store import SentryStore
 
-from webui import capcut, heal, index_package, index_settings, indexer_extra, relink, sidecar
+from webui import (
+    capcut,
+    heal,
+    index_package,
+    index_settings,
+    indexer_extra,
+    person_export,
+    relink,
+    sidecar,
+)
 from webui.faces import CLUSTER_THRESHOLDS, FACE_CLUSTER_THRESHOLD, cluster_faces
 from webui.index_package import IndexPackageError
+from webui.person_export import MODES as PERSON_EXPORT_MODES
 
 
 # --- Configuration -------------------------------------------------------
 
+# Scene embedding model key (qwen2b / qwen8b). Mutable so Settings can switch
+# it at runtime; also written to brolly.conf as BROLL_MODEL for the next start.
 MODEL = os.environ.get("BROLL_MODEL", "qwen2b")
+ALLOWED_MODELS = ("qwen2b", "qwen8b")
+_MODEL_BLURBS = {
+    "qwen2b": "Faster index, ~11GB RAM. Good default for large libraries.",
+    "qwen8b": "Higher scene quality, slower index. Needs ~32GB+ RAM.",
+}
 # Falls back to the BRolls folder beside the repo (webui/ -> repo root -> BRolls)
 # rather than a hardcoded absolute path, so renaming or moving the checkout
 # never leaves the default pointing at a directory that no longer exists.
@@ -1974,6 +1991,176 @@ def search_face(
     return {"query": query_label, "source": "face", "results": results}
 
 
+def _person_or_face_references(
+    person_id: int | None, face_id: int | None
+) -> tuple[list[np.ndarray], str, dict | None]:
+    """Resolve query embeddings for a person or a single face id.
+
+    Returns (references, label, person_row_or_None).
+    """
+    if (person_id is None) == (face_id is None):
+        raise HTTPException(
+            status_code=422, detail="Provide exactly one of person_id or face_id"
+        )
+    if face_id is not None:
+        rows = sidecar.faces_by_ids([face_id])
+        if not rows:
+            raise HTTPException(status_code=404, detail="Face not found")
+        refs = [np.frombuffer(rows[0]["embedding"], dtype=np.float32)]
+        return refs, f"face {face_id}", None
+
+    person = sidecar.get_person(person_id)
+    if person is None:
+        raise HTTPException(status_code=404, detail="Person not found")
+    refs = [
+        np.frombuffer(raw, dtype=np.float32)
+        for raw in sidecar.person_photo_embeddings(person_id)
+    ]
+    if not refs and person["embedding"]:
+        refs = [np.frombuffer(person["embedding"], dtype=np.float32)]
+    if not refs:
+        raise HTTPException(status_code=404, detail="Person has no reference embedding")
+    return refs, person["name"], person
+
+
+def _matched_clip_inventory(
+    references: list[np.ndarray],
+    *,
+    min_sim: float,
+    folder: str | None = None,
+) -> dict:
+    """Unique files matching *references*, with on-disk sizes for batch export."""
+    # High n: export wants every matching clip, not a search-card page.
+    results = _face_search_results(
+        references, n=50_000, min_sim=min_sim, folder=folder,
+        min_dur=None, max_dur=None, after=None, before=None, min_res=None,
+    )
+    clips: list[dict] = []
+    missing: list[dict] = []
+    total_bytes = 0
+    seen: set[str] = set()
+    for r in results:
+        path = r.get("file")
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        p = Path(path)
+        meta = sidecar.get_file(path) or {}
+        size = person_export.file_size(p) if p.is_file() else None
+        entry = {
+            "file": path,
+            "name": p.name,
+            "folder": meta.get("folder") or r.get("folder"),
+            "duration": meta.get("duration") if meta else r.get("duration"),
+            "score": r.get("score"),
+            "size": size,
+            "size_human": person_export.human_bytes(size) if size is not None else None,
+            "exists": size is not None,
+        }
+        if size is None:
+            missing.append(entry)
+        else:
+            total_bytes += size
+            clips.append(entry)
+    return {
+        "clips": clips,
+        "missing": missing,
+        "count": len(clips),
+        "missing_count": len(missing),
+        "total_bytes": total_bytes,
+        "total_human": person_export.human_bytes(total_bytes),
+    }
+
+
+@app.get("/api/person_clips")
+def person_clips(
+    person_id: int | None = None,
+    face_id: int | None = None,
+    min_sim: float = FACE_MATCH_THRESHOLD,
+    folder: str | None = None,
+) -> dict:
+    """List every reachable clip matching a person or face, plus total size.
+
+    Powers the People "Export all" dialog: count, GB total, and offline paths.
+    """
+    refs, label, person = _person_or_face_references(person_id, face_id)
+    inv = _matched_clip_inventory(refs, min_sim=min_sim, folder=folder)
+    return {
+        "query": label,
+        "person": _person_payload(person["id"]) if person else None,
+        "person_id": person_id,
+        "face_id": face_id,
+        "min_sim": min_sim,
+        **inv,
+    }
+
+
+class PersonExportBody(BaseModel):
+    person_id: int | None = None
+    face_id: int | None = None
+    destination: str
+    # copy (default) | hardlink | zip
+    mode: str = "copy"
+    min_sim: float = FACE_MATCH_THRESHOLD
+    folder: str | None = None
+    # Optional zip filename (path segment only). Defaults to the person name.
+    zip_name: str | None = None
+
+
+@app.post("/api/person_clips/export")
+def export_person_clips(body: PersonExportBody) -> dict:
+    """Copy, hardlink, or zip every matching clip into *destination*."""
+    mode = (body.mode or "copy").strip().lower()
+    if mode not in PERSON_EXPORT_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"mode must be one of {list(PERSON_EXPORT_MODES)}",
+        )
+    dest_raw = (body.destination or "").strip()
+    if not dest_raw:
+        raise HTTPException(status_code=400, detail="destination is required")
+    dest = Path(dest_raw).expanduser()
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        dest = dest.resolve()
+    except OSError as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Could not use that destination folder: {exc}"
+        ) from exc
+    if not dest.is_dir():
+        raise HTTPException(status_code=400, detail="Destination must be a folder")
+
+    refs, label, person = _person_or_face_references(body.person_id, body.face_id)
+    inv = _matched_clip_inventory(refs, min_sim=body.min_sim, folder=body.folder)
+    if not inv["clips"]:
+        raise HTTPException(
+            status_code=400,
+            detail="No reachable clips for that person (files may be offline).",
+        )
+
+    sources = [Path(c["file"]) for c in inv["clips"]]
+    zip_name = body.zip_name
+    if mode == "zip" and not zip_name:
+        safe = re.sub(r"[^\w.\- ]+", "", label).strip() or "person-export"
+        zip_name = f"{safe}.zip"
+
+    try:
+        result = person_export.export_files(
+            sources, dest, mode=mode, zip_name=zip_name,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Export failed: {exc}") from exc
+
+    result["query"] = label
+    result["person_id"] = body.person_id
+    result["face_id"] = body.face_id
+    result["missing_count"] = inv["missing_count"]
+    result["skipped_offline"] = inv["missing_count"]
+    return result
+
+
 @app.post("/api/search_face_photo")
 def search_face_photo(
     file: UploadFile,
@@ -3392,6 +3579,107 @@ def _apply_index_location(path: Path) -> dict:
     return summary
 
 
+def _model_has_vectors(model_key: str) -> bool:
+    """True when the Chroma collection for *model_key* already has chunks."""
+    try:
+        store = SentryStore(backend="local", model=model_key)
+        return int(store.collection.count()) > 0
+    except Exception:  # noqa: BLE001 - status probe must never wedge Settings
+        return False
+
+
+def _model_payload() -> dict:
+    options = []
+    for key in ALLOWED_MODELS:
+        has = _model_has_vectors(key)
+        options.append({
+            "id": key,
+            "label": key,
+            "blurb": _MODEL_BLURBS.get(key, ""),
+            "has_vectors": has,
+        })
+    current_has = _model_has_vectors(MODEL)
+    return {
+        "model": MODEL,
+        "options": options,
+        "needs_reindex": not current_has,
+        "ram_hint": "qwen2b fits ~24GB Macs; qwen8b wants ~32GB+ (your choice is saved to brolly.conf).",
+    }
+
+
+def _apply_model(model_key: str) -> dict:
+    """Switch the resident scene model, persist BROLL_MODEL, reopen the store."""
+    global MODEL
+    key = (model_key or "").strip().lower()
+    if key not in ALLOWED_MODELS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"model must be one of {list(ALLOWED_MODELS)}",
+        )
+    if state.reindex_status.get("running"):
+        raise HTTPException(
+            status_code=409,
+            detail="Wait for the current re-index to finish before changing the model.",
+        )
+
+    prev = MODEL
+    MODEL = key
+    os.environ["BROLL_MODEL"] = key
+
+    # Drop the old weights and open the collection for the new key. The
+    # embedder reloads on the next search (or we warm it lazily); unload
+    # frees RAM immediately when leaving an 8B model.
+    with state.embedder_lock:
+        if state.embedder is not None:
+            try:
+                state.embedder.unload()
+            except Exception:  # noqa: BLE001
+                pass
+        state.embedder = LocalEmbedder(key)
+    try:
+        state.store = SentryStore(backend="local", model=key)
+    except Exception as exc:  # noqa: BLE001
+        # Roll back the label if the store cannot open, so status stays honest.
+        MODEL = prev
+        os.environ["BROLL_MODEL"] = prev
+        raise HTTPException(
+            status_code=500, detail=f"Could not open the vector store for {key}: {exc}"
+        ) from exc
+
+    persisted = True
+    try:
+        _persist_conf_var("BROLL_MODEL", key)
+    except OSError:
+        persisted = False
+
+    payload = _model_payload()
+    payload["ok"] = True
+    payload["persisted"] = persisted
+    payload["changed"] = prev != key
+    payload["previous"] = prev
+    return payload
+
+
+@app.get("/api/model")
+def get_model() -> dict:
+    """Current scene model and whether each option already has an index."""
+    return _model_payload()
+
+
+class ModelBody(BaseModel):
+    model: str
+
+
+@app.post("/api/model")
+def set_model(body: ModelBody) -> dict:
+    """Set the scene model from Settings (writes BROLL_MODEL in brolly.conf).
+
+    Switching models does not convert existing vectors: if the new model has
+    no index yet, scene search stays empty until Re-index runs.
+    """
+    return _apply_model(body.model)
+
+
 @app.get("/api/index_location")
 def get_index_location() -> dict:
     """Where the durable index lives (SQLite + scene vectors) and basic stats."""
@@ -3518,6 +3806,7 @@ def status() -> dict:
         "index_passes": index_settings.enabled_passes(INDEX_SETTINGS),
         "idle_unload": _idle_block(),
         "index_location": index_package.summarize_location(model=MODEL),
+        "scene_model": _model_payload(),
         # Folder renames this server followed automatically, so the page can
         # mention it once -- the user's one chance to notice a wrong guess.
         "renamed_roots": RENAMED_ROOTS,

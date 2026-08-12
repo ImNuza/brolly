@@ -342,6 +342,14 @@
   }
   .person-chip .pc-scope:hover { color: var(--text); border-color: var(--accent); }
   .person-chip.active .pc-scope { color: inherit; border-color: rgba(0, 0, 0, 0.3); }
+  .person-chip .pc-export {
+    display: grid; place-items: center; color: currentColor; opacity: 0.45;
+    border-radius: 50%; width: 18px; height: 18px; transition: opacity 0.18s ease;
+  }
+  .person-chip .pc-export:hover { opacity: 1; }
+  .model-picker { display: flex; flex-direction: column; gap: 8px; margin: 6px 0 4px; }
+  .model-picker label.set-skip-toggle { align-items: flex-start; }
+  .model-picker .model-blurb { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; line-height: 1.4; }
 
   /* Faces view: the folder cast list. Clusters render as face chips sorted
      by clip count; unnamed clusters offer Name and Find clips, labeled
@@ -1430,6 +1438,10 @@
       </div>
       <p class="set-hint">Put the index on the same drive as your footage if you want someone else to plug that drive in and search without re-indexing. Export copies the index to a folder you choose; Import opens an export (or uses that folder as the live location). Scene model weights are separate and still download once per Mac. Clip paths must match (same volume name) or use Re-index to relink.</p>
 
+      <p class="set-section-label">Scene model</p>
+      <div id="modelPicker" class="model-picker"></div>
+      <p class="set-hint" id="modelPickerHint">qwen2b is faster and lighter. qwen8b is higher quality and slower to index. Switching models needs a full scene re-index for the new model (faces and text stay). Saved to brolly.conf.</p>
+
       <p class="set-section-label">Not added yet (too long)</p>
       <div class="set-folders" id="skippedList"></div>
 
@@ -1462,6 +1474,25 @@
       <div class="enroll-acts">
         <button class="btn" id="capcutCancel" type="button">Cancel</button>
       </div>
+    </div>
+  </div>
+
+  <div class="enroll-overlay" id="personExportOverlay">
+    <div class="enroll-card set-card">
+      <h3 id="personExportTitle">Export all clips</h3>
+      <p id="personExportSummary" class="set-hint">Loading…</p>
+      <p class="set-section-label">How to export</p>
+      <label class="set-skip-toggle"><input type="radio" name="personExportMode" value="copy" checked /> <span>Copy files (default, safe to hand off)</span></label>
+      <label class="set-skip-toggle"><input type="radio" name="personExportMode" value="hardlink" /> <span>Hardlink when possible (saves space on the same drive)</span></label>
+      <label class="set-skip-toggle"><input type="radio" name="personExportMode" value="zip" /> <span>Zip archive (one file; larger write, slower)</span></label>
+      <p class="set-section-label">Destination folder</p>
+      <p class="set-current" id="personExportDest">Not chosen yet</p>
+      <div class="enroll-acts" style="justify-content:flex-start;gap:8px;flex-wrap:wrap;margin-top:8px">
+        <button class="btn" id="personExportPick" type="button">Choose folder…</button>
+        <button class="btn primary" id="personExportGo" type="button" disabled>Export</button>
+        <button class="btn" id="personExportCancel" type="button">Cancel</button>
+      </div>
+      <p class="set-hint" id="personExportStatus"></p>
     </div>
   </div>
 
@@ -3387,6 +3418,101 @@
     renderPeopleRail();
   }
 
+  // Batch-export every clip matching a person (or face_id). Loads inventory
+  // first so the dialog can show count + total size before any copy starts.
+  async function openPersonExport(opts) {
+    const personId = opts && opts.person_id;
+    const faceId = opts && opts.face_id;
+    const name = (opts && opts.name) || (personId ? "person" : "face");
+    personExportState = {
+      person_id: personId || null,
+      face_id: faceId || null,
+      name: name,
+      destination: null,
+      count: 0,
+      total_human: "",
+    };
+    $("personExportTitle").textContent = "Export all clips · " + name;
+    $("personExportSummary").textContent = "Counting matching clips…";
+    $("personExportDest").textContent = "Not chosen yet";
+    $("personExportGo").disabled = true;
+    $("personExportStatus").textContent = "";
+    document.querySelectorAll('input[name="personExportMode"]').forEach((el) => {
+      el.checked = el.value === "copy";
+    });
+    $("personExportOverlay").classList.add("open");
+
+    const folder = $("fFolder").value;
+    const q = new URLSearchParams();
+    if (personId) q.set("person_id", String(personId));
+    if (faceId) q.set("face_id", String(faceId));
+    if (folder) q.set("folder", folder);
+    try {
+      const r = await fetch("/api/person_clips?" + q.toString());
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.detail || "Could not list clips");
+      personExportState.count = data.count || 0;
+      personExportState.total_human = data.total_human || "0 B";
+      personExportState.missing_count = data.missing_count || 0;
+      let line = (data.count || 0) + " clips · " + (data.total_human || "0 B");
+      if (data.missing_count) {
+        line += " · " + data.missing_count + " offline (skipped)";
+      }
+      $("personExportSummary").textContent = line;
+      if (!data.count) {
+        $("personExportStatus").textContent = "Nothing reachable to export for this person.";
+      }
+      $("personExportGo").disabled = !(personExportState.destination && data.count);
+    } catch (e) {
+      $("personExportSummary").textContent = e.message || "Could not list clips";
+    }
+  }
+
+  function closePersonExport() {
+    $("personExportOverlay").classList.remove("open");
+    personExportState = null;
+  }
+
+  async function runPersonExport() {
+    if (!personExportState || !personExportState.destination) {
+      toast("Choose a destination folder first");
+      return;
+    }
+    if (!personExportState.count) {
+      toast("No clips to export");
+      return;
+    }
+    const modeEl = document.querySelector('input[name="personExportMode"]:checked');
+    const mode = (modeEl && modeEl.value) || "copy";
+    $("personExportGo").disabled = true;
+    $("personExportStatus").textContent = "Exporting… this can take a while for large libraries.";
+    try {
+      const body = {
+        destination: personExportState.destination,
+        mode: mode,
+      };
+      if (personExportState.person_id) body.person_id = personExportState.person_id;
+      if (personExportState.face_id) body.face_id = personExportState.face_id;
+      const folder = $("fFolder").value;
+      if (folder) body.folder = folder;
+      const r = await fetch("/api/person_clips/export", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const res = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(res.detail || "Export failed");
+      const n = res.count || 0;
+      const size = res.total_human || "";
+      toast("Exported " + n + " clips" + (size ? " (" + size + ")" : "") + " → " + (res.path || ""));
+      $("personExportStatus").textContent = "Done: " + (res.path || "");
+      closePersonExport();
+    } catch (e) {
+      $("personExportStatus").textContent = e.message || "Export failed";
+      $("personExportGo").disabled = false;
+      toast(e.message || "Export failed");
+    }
+  }
+
   function renderPeopleRail() {
     const rail = $("peopleRail");
     rail.innerHTML = "";
@@ -3415,6 +3541,9 @@
             ' folder is active. Click to make them visible everywhere." data-act="promote-person">' +
             escapeHtml(p.folder) + '</span>'
           : '') +
+        '<span class="pc-export" title="Export all clips of ' + escapeHtml(p.name) + '" data-act="export-person">' +
+          '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>' +
+        '</span>' +
         '<span class="pc-x" title="Rename ' + escapeHtml(p.name) + '" data-act="rename-person">' +
           '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>' +
         '</span>' +
@@ -3431,6 +3560,10 @@
         img.replaceWith(fallback);
       });
       chip.addEventListener("click", () => searchFaceByPerson(p));
+      chip.querySelector('[data-act="export-person"]').addEventListener("click", (e) => {
+        e.stopPropagation();
+        openPersonExport({ person_id: p.id, name: p.name });
+      });
       chip.querySelector('[data-act="rename-person"]').addEventListener("click", (e) => {
         e.stopPropagation();
         renamePersonFlow(p);
@@ -4213,8 +4346,10 @@
   // picking an index location / export dest / import source.
   const FOLDER_ICON = '<svg class="ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
   let browseOpen = null;
-  // "footage" | "index_location" | "index_export" | "index_import"
+  // "footage" | "index_location" | "index_export" | "index_import" | "person_export_dest"
   let browseMode = "footage";
+  // Pending person/face export dialog state (filled by openPersonExport).
+  let personExportState = null;
 
   async function openSettings() {
     browseMode = "footage";
@@ -4223,9 +4358,78 @@
     await browseTo(null);
     await loadIndexSettings();
     await loadIndexLocation();
+    await loadModelPicker();
     await loadSkippedList();
     refreshIdle();
     if (!idlePoll) idlePoll = setInterval(refreshIdle, 1000);
+  }
+
+  async function loadModelPicker() {
+    const host = $("modelPicker");
+    if (!host) return;
+    try {
+      const r = await fetch("/api/model");
+      if (!r.ok) throw new Error("Could not load model");
+      renderModelPicker(await r.json());
+    } catch (e) {
+      host.innerHTML = '<p class="set-hint">Could not load scene model options.</p>';
+    }
+  }
+
+  function renderModelPicker(data) {
+    const host = $("modelPicker");
+    if (!host) return;
+    const current = (data && data.model) || "qwen2b";
+    const options = (data && data.options) || [];
+    host.innerHTML = "";
+    options.forEach((opt) => {
+      const lab = document.createElement("label");
+      lab.className = "set-skip-toggle";
+      const checked = opt.id === current ? " checked" : "";
+      const vectors = opt.has_vectors ? "index ready" : "needs re-index for scene search";
+      lab.innerHTML =
+        '<input type="radio" name="sceneModel" value="' + escapeHtml(opt.id) + '"' + checked + ' />' +
+        '<span><b>' + escapeHtml(opt.id) + '</b> · ' + escapeHtml(vectors) +
+        '<span class="model-blurb">' + escapeHtml(opt.blurb || "") + '</span></span>';
+      lab.querySelector("input").addEventListener("change", () => applySceneModel(opt.id));
+      host.appendChild(lab);
+    });
+    const hint = $("modelPickerHint");
+    if (hint && data) {
+      hint.textContent = data.needs_reindex
+        ? "Current model has no scene vectors yet. Re-index to enable scene search with " + current + "."
+        : (data.ram_hint || hint.textContent);
+    }
+  }
+
+  async function applySceneModel(model) {
+    if (!model) return;
+    if (!confirm(
+      "Switch scene model to " + model + "?\n\n" +
+      "Scene search uses a separate index per model. If you have not indexed with this model yet, " +
+      "you will need to Re-index before scene search works. Faces and on-screen text are unchanged."
+    )) {
+      await loadModelPicker();
+      return;
+    }
+    try {
+      const r = await fetch("/api/model", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model }),
+      });
+      const res = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(res.detail || "Could not change model");
+      renderModelPicker(res);
+      await refreshStatus();
+      if (res.needs_reindex) {
+        toast("Model set to " + model + ". Re-index to build scene search for it.");
+      } else {
+        toast("Model set to " + model);
+      }
+    } catch (e) {
+      toast(e.message || "Could not change model");
+      await loadModelPicker();
+    }
   }
 
   async function loadIndexLocation() {
@@ -4523,6 +4727,8 @@
       $("setUse").textContent = data.path ? "Export index here" : "Export index here";
     } else if (browseMode === "index_import") {
       $("setUse").textContent = data.path ? "Import this folder" : "Import this folder";
+    } else if (browseMode === "person_export_dest") {
+      $("setUse").textContent = data.path ? "Use this folder" : "Use this folder";
     } else {
       // A folder already inside the library can't be added again, so the same
       // button becomes a scan for new clips. That state drops the video count:
@@ -4620,6 +4826,18 @@
       } catch (e) { toast(e.message || "Import failed"); }
       return;
     }
+    if (browseMode === "person_export_dest") {
+      if (personExportState) {
+        personExportState.destination = browseOpen;
+        $("personExportDest").textContent = browseOpen;
+        $("personExportGo").disabled = !personExportState.count;
+      }
+      browseMode = "footage";
+      $("settingsOverlay").classList.remove("open");
+      $("personExportOverlay").classList.add("open");
+      toast("Destination set");
+      return;
+    }
     try {
       const r = await fetch("/api/footage", {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -4662,6 +4880,20 @@
     toast("Open an exported index folder, then press Import this folder");
     browseTo(browseOpen);
   };
+
+  $("personExportCancel").onclick = closePersonExport;
+  $("personExportOverlay").addEventListener("click", (e) => {
+    if (e.target === $("personExportOverlay")) closePersonExport();
+  });
+  $("personExportPick").onclick = () => {
+    // Reuse Settings folder browser as a destination picker.
+    $("personExportOverlay").classList.remove("open");
+    browseMode = "person_export_dest";
+    $("settingsOverlay").classList.add("open");
+    toast("Open a folder, then press Use this folder");
+    browseTo(null);
+  };
+  $("personExportGo").onclick = runPersonExport;
 
   // Skip-long-videos toggle + minutes both save on 'change', not every
   // keystroke, so a save fires once the user is done editing.

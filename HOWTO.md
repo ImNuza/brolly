@@ -292,11 +292,16 @@ Exports go to `~/broll-exports` by default (change it with `BROLL_EXPORT_DIR`).
 - Do not rename or move clips after indexing, or their results will not open. If
   you reorganize, run `./brolly.sh index` again.
 - The scene model defaults to `qwen2b`, which fits a 24GB Mac. If your Mac has
-  32GB or more, set `BROLL_MODEL="qwen8b"` in `brolly.conf` for a higher
-  ceiling (it uses noticeably more memory and takes longer to index). Switching
-  models means a fresh index, since the two are stored separately, so pick one
-  before indexing a large library. If search feels slow, close heavy apps (like
-  a video editor) while the app is running.
+  32GB or more, pick `qwen8b` under **Settings → Scene model** (or set
+  `BROLL_MODEL="qwen8b"` in `brolly.conf`) for a higher ceiling. It uses more
+  memory and takes longer to index. Switching models means a fresh scene
+  index, since the two are stored separately, so pick one before indexing a
+  large library. If search feels slow, close heavy apps (like a video editor)
+  while the app is running.
+- To hand every clip of one person to a participant: open **People**, click
+  the download icon on their chip, check the clip count and total size, choose
+  a destination folder, then export as **copy** (default), **hardlink**, or
+  **zip**.
 - The face models (InsightFace buffalo_l) are licensed for non-commercial
   research use only. That is fine for using Brolly on your own footage, but if
   Brolly is ever turned into a product or sold, the face models must be
