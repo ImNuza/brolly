@@ -24,15 +24,28 @@ DB_FILENAME = "broll.sqlite3"
 
 
 def data_dir() -> Path:
-    """Return the durable data dir, honoring BROLL_DATA if set.
+    """Return the durable index root, honoring BROLL_DATA if set.
 
-    Read live (not cached at import time) so tests can point this at a tmp
-    dir via monkeypatch without needing to reload the module, and so a
+    This folder holds the SQLite sidecar (metadata, faces, OCR/speech marks,
+    collections) and, for portable installs, the Chroma scene vectors under
+    ``db/``. Read live (not cached at import time) so tests can point this at
+    a tmp dir via monkeypatch without needing to reload the module, and so a
     long-running process picks up an env change made before init_db().
     """
     return Path(
         os.environ.get("BROLL_DATA", str(Path.home() / ".sentrysearch" / "broll_data"))
     )
+
+
+def vector_db_dir() -> Path:
+    """Return the Chroma persist directory for the active index root.
+
+    Delegates to ``sentrysearch.store.default_db_path`` so CLI indexing and
+    the web UI always agree (including legacy ``~/.sentrysearch/db``).
+    """
+    from sentrysearch.store import default_db_path
+
+    return default_db_path()
 
 
 def _db_path() -> Path:

@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,7 +10,47 @@ from pathlib import Path
 import chromadb
 
 
-DEFAULT_DB_PATH = Path.home() / ".sentrysearch" / "db"
+def default_db_path() -> Path:
+    """Resolve where scene vectors live.
+
+    Order:
+    1. ``BROLL_DB`` when set (explicit chroma path).
+    2. ``BROLL_DATA/db`` when ``BROLL_DATA`` is set (portable index root).
+    3. Default home layout: prefer ``~/.sentrysearch/broll_data/db`` for new
+       installs, but keep using the legacy ``~/.sentrysearch/db`` when that
+       folder already has data and the nested path does not (so existing
+       libraries keep searching after upgrade).
+    """
+    explicit = os.environ.get("BROLL_DB")
+    if explicit:
+        return Path(explicit).expanduser()
+
+    broll_data = os.environ.get("BROLL_DATA")
+    if broll_data:
+        return Path(broll_data).expanduser() / "db"
+
+    nested = Path.home() / ".sentrysearch" / "broll_data" / "db"
+    legacy = Path.home() / ".sentrysearch" / "db"
+    if _chroma_dir_has_data(nested):
+        return nested
+    if _chroma_dir_has_data(legacy):
+        return legacy
+    return nested
+
+
+def _chroma_dir_has_data(path: Path) -> bool:
+    """True when *path* looks like an existing Chroma persist directory."""
+    try:
+        if not path.is_dir():
+            return False
+        return any(path.iterdir())
+    except OSError:
+        return False
+
+
+# Kept for callers/tests that still import the constant. Resolved at import
+# time for back-compat; live resolution always goes through default_db_path().
+DEFAULT_DB_PATH = default_db_path()
 
 # Chroma collection names allow [a-zA-Z0-9._-] only.
 _CHROMA_NAME_UNSAFE = re.compile(r"[^a-zA-Z0-9._-]+")
@@ -47,7 +88,7 @@ def detect_index(db_path: str | Path | None = None) -> tuple[str | None, str | N
     model-specific local collections, then the legacy ``dashcam_chunks_local``
     collection (treated as qwen8b).
     """
-    db_path = str(db_path or DEFAULT_DB_PATH)
+    db_path = str(db_path or default_db_path())
     if not Path(db_path).exists():
         return None, None
     client = chromadb.PersistentClient(path=db_path)
@@ -122,8 +163,9 @@ class SentryStore:
 
     def __init__(self, db_path: str | Path | None = None, backend: str = "gemini",
                  model: str | None = None):
-        db_path = str(db_path or DEFAULT_DB_PATH)
+        db_path = str(db_path or default_db_path())
         Path(db_path).mkdir(parents=True, exist_ok=True)
+        self._db_path = db_path
         self._client = chromadb.PersistentClient(path=db_path)
         self._backend = backend
         self._model = model

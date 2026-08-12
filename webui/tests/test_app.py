@@ -326,7 +326,7 @@ class TestIdleUnloadSettingsApi:
         idle = client.get("/api/status").json()["idle_unload"]
         assert idle["enabled"] is False
         assert idle["seconds_until_sleep"] is None
-        assert app_module.SETTINGS_FILE.exists()
+        assert app_module._idle_settings_file().exists()
 
     def test_set_timeout_choice(self, app_module, client, monkeypatch):
         _install_fakes(app_module, monkeypatch, [])
@@ -365,14 +365,15 @@ class TestIdleUnloadSettingsLoader:
     def test_loads_saved_file(self, isolated_data_dir, footage_root, export_root, cache_root, config_file):
         from webui import app as app_module
         importlib.reload(app_module)
-        app_module.SETTINGS_FILE.write_text('{"enabled": false, "timeout_s": 900}')
+        app_module._idle_settings_file().write_text('{"enabled": false, "timeout_s": 900}')
         assert app_module._load_idle_settings() == {"enabled": False, "timeout_s": 900}
 
     def test_falls_back_to_default_when_absent(self, isolated_data_dir, footage_root, export_root, cache_root, config_file):
         from webui import app as app_module
         importlib.reload(app_module)
-        if app_module.SETTINGS_FILE.exists():
-            app_module.SETTINGS_FILE.unlink()
+        idle_path = app_module._idle_settings_file()
+        if idle_path.exists():
+            idle_path.unlink()
         assert app_module._load_idle_settings() == {"enabled": True, "timeout_s": 600}
 
 
@@ -600,7 +601,7 @@ class TestApiFootageAdd:
 
         assert resp.status_code == 200
         assert resp.json()["persisted"] is True
-        assert app_module.ROOTS_FILE.exists()
+        assert app_module._roots_file().exists()
 
     def test_persisted_flag_false_when_the_save_fails(
         self, app_module, footage_root, tmp_path, client, monkeypatch
@@ -6988,7 +6989,7 @@ class TestRelocateMissingRoots:
         ]
         # The follow is persisted and reported for the one-time page notice.
         assert app_module.RENAMED_ROOTS[-1] == {"from": str(shoot), "to": str(new)}
-        saved = json.loads(app_module.ROOTS_FILE.read_text())
+        saved = json.loads(app_module._roots_file().read_text())
         assert str(new) in saved and str(shoot) not in saved
 
     def test_status_reports_followed_renames(

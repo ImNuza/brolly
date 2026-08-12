@@ -13,3 +13,14 @@ BROLL_MODEL="qwen2b"
 
 # Port for the local web UI (http://localhost:PORT).
 BROLL_PORT="8756"
+
+# Durable index location (SQLite + scene vectors under db/). Default when
+# unset: ~/.sentrysearch/broll_data on this Mac. Point this at a folder on
+# the same SSD as your footage if you want to hand the drive to a friend and
+# skip re-indexing. You can also set this from Settings in the app
+# (Index location / Export / Import).
+# BROLL_DATA="/Volumes/YourDrive/brolly-index"
+
+# Optional: override only the Chroma path. Leave unset so vectors live at
+# $BROLL_DATA/db (or the legacy ~/.sentrysearch/db for older home installs).
+# BROLL_DB="/Volumes/YourDrive/brolly-index/db"

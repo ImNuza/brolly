@@ -71,6 +71,23 @@ already have stay searchable, and nothing is deleted. New clips simply stop
 gaining them until you switch the pass on under **Folder → Extra indexing**.
 If you want the old behavior back, turn both on and re-index once.
 
+### Put the index on an external drive (share with a friend)
+
+By default the search index lives on this Mac under `~/.sentrysearch/broll_data`.
+If you want the index to travel with the footage SSD:
+
+1. In the app open **Settings → Index location → Change location…** and pick a
+   folder on the drive (for example `/Volumes/YourDrive/brolly-index`).
+2. Index as usual. Scene vectors and clip details are written there
+   (`broll.sqlite3` plus a `db/` folder).
+3. **Export index…** copies that folder somewhere else if you need a spare.
+4. On another Mac: install Brolly, plug in the drive, **Import index…** (or
+   set Index location to the exported folder). They still need the same scene
+   model downloaded once (`BROLL_MODEL` in `brolly.conf`), and the footage must
+   appear at the same path (same volume name) or use Re-index to relink.
+
+You can also set `BROLL_DATA="/path/on/ssd/brolly-index"` in `brolly.conf`.
+
 ### Indexing more than one folder
 
 Brolly keeps a *list* of folders and searches across all of them at once.

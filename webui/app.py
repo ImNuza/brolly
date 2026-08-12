@@ -37,8 +37,9 @@ from sentrysearch.highlights import SCORING_METHODS, rank_highlights
 from sentrysearch.local_embedder import LocalEmbedder
 from sentrysearch.store import SentryStore
 
-from webui import capcut, heal, index_settings, indexer_extra, relink, sidecar
+from webui import capcut, heal, index_package, index_settings, indexer_extra, relink, sidecar
 from webui.faces import CLUSTER_THRESHOLDS, FACE_CLUSTER_THRESHOLD, cluster_faces
+from webui.index_package import IndexPackageError
 
 
 # --- Configuration -------------------------------------------------------
@@ -61,9 +62,10 @@ _DEFAULT_FOOTAGE = Path(
 # The list is the source of truth, persisted as JSON next to the sidecar DB so
 # it survives a restart independently of the shell's single BROLL_FOOTAGE var
 # (which stays the bootstrap default and mirrors the first folder for the CLI).
-ROOTS_FILE = Path(
-    os.environ.get("BROLL_DATA", str(Path.home() / ".sentrysearch" / "broll_data"))
-) / "footage_roots.json"
+# Resolved live via sidecar.data_dir() so a Settings change to BROLL_DATA
+# (portable index on an SSD) picks up the new roots file without a process restart.
+def _roots_file() -> Path:
+    return sidecar.data_dir() / "footage_roots.json"
 
 
 def _dedupe_roots(roots: list[Path]) -> list[Path]:
@@ -87,7 +89,7 @@ def _load_footage_roots() -> list[Path]:
     install pointing at the default folder.
     """
     try:
-        raw = json.loads(ROOTS_FILE.read_text())
+        raw = json.loads(_roots_file().read_text())
         roots = [Path(p).resolve() for p in raw if isinstance(p, str) and p.strip()]
         roots = _dedupe_roots(roots)
         if roots:
@@ -157,24 +159,35 @@ CONFIG_FILE = Path(
 )
 
 
-def _persist_footage_root(path: Path) -> None:
-    """Write ``BROLL_FOOTAGE`` into brolly.conf so a folder change made from
-    the UI is still in effect after the app is restarted.
+def _persist_conf_var(name: str, value: str) -> None:
+    """Write ``NAME="value"`` into brolly.conf (create or rewrite in place).
 
-    Rewrites an existing ``BROLL_FOOTAGE=`` line in place, appends one if the
-    file exists without it, or creates the file. Best-effort: the running
-    footage root is updated regardless, so a write failure only means the
-    choice would not persist across a restart, which is surfaced to the caller.
+    Used for BROLL_FOOTAGE and BROLL_DATA so UI choices survive a restart.
+    Best-effort from callers' point of view: the running process is updated
+    regardless; a write failure only means the choice would not persist.
     """
-    line = f'BROLL_FOOTAGE="{path}"'
+    line = f'{name}="{value}"'
     text = CONFIG_FILE.read_text() if CONFIG_FILE.exists() else ""
-    if re.search(r"^\s*BROLL_FOOTAGE\s*=.*$", text, flags=re.M):
-        text = re.sub(r"^\s*BROLL_FOOTAGE\s*=.*$", line, text, count=1, flags=re.M)
+    pattern = rf"^\s*{re.escape(name)}\s*=.*$"
+    if re.search(pattern, text, flags=re.M):
+        text = re.sub(pattern, line, text, count=1, flags=re.M)
     elif text:
         text = text.rstrip("\n") + "\n" + line + "\n"
     else:
         text = line + "\n"
     CONFIG_FILE.write_text(text)
+
+
+def _persist_footage_root(path: Path) -> None:
+    """Write ``BROLL_FOOTAGE`` into brolly.conf so a folder change made from
+    the UI is still in effect after the app is restarted.
+    """
+    _persist_conf_var("BROLL_FOOTAGE", str(path))
+
+
+def _persist_index_location(path: Path) -> None:
+    """Write ``BROLL_DATA`` into brolly.conf for the portable index root."""
+    _persist_conf_var("BROLL_DATA", str(path))
 
 
 def _save_footage_roots(roots: list[Path]) -> bool:
@@ -187,8 +200,9 @@ def _save_footage_roots(roots: list[Path]) -> bool:
     """
     ok = True
     try:
-        ROOTS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        ROOTS_FILE.write_text(json.dumps([str(r) for r in roots], indent=2))
+        roots_path = _roots_file()
+        roots_path.parent.mkdir(parents=True, exist_ok=True)
+        roots_path.write_text(json.dumps([str(r) for r in roots], indent=2))
     except OSError:
         ok = False
     if roots:
@@ -206,9 +220,8 @@ def _save_footage_roots(roots: list[Path]) -> bool:
 # restart; the next search reloads the model lazily.
 # ---------------------------------------------------------------------------
 
-SETTINGS_FILE = Path(
-    os.environ.get("BROLL_DATA", str(Path.home() / ".sentrysearch" / "broll_data"))
-) / "settings.json"
+def _idle_settings_file() -> Path:
+    return sidecar.data_dir() / "settings.json"
 
 # The durations the Settings picker offers (seconds): 5 / 10 / 15 / 30 minutes.
 IDLE_TIMEOUT_CHOICES = (300, 600, 900, 1800)
@@ -227,7 +240,7 @@ def _load_idle_settings() -> dict:
     startup, and an unknown timeout snaps back to the default."""
     s = dict(IDLE_SETTINGS_DEFAULT)
     try:
-        raw = json.loads(SETTINGS_FILE.read_text())
+        raw = json.loads(_idle_settings_file().read_text())
         if isinstance(raw.get("enabled"), bool):
             s["enabled"] = raw["enabled"]
         if raw.get("timeout_s") in IDLE_TIMEOUT_CHOICES:
@@ -240,8 +253,9 @@ def _load_idle_settings() -> dict:
 def _save_idle_settings(settings: dict) -> bool:
     """Persist the idle-unload setting to SETTINGS_FILE. Returns True on write."""
     try:
-        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        SETTINGS_FILE.write_text(json.dumps(settings, indent=2))
+        path = _idle_settings_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(settings, indent=2))
         return True
     except OSError:
         return False
@@ -623,7 +637,7 @@ def _add_footage_root(candidate: Path) -> tuple[str, bool]:
     candidate = candidate.resolve()
     for r in FOOTAGE_ROOTS:
         if _is_within(candidate, r):
-            return "already", ROOTS_FILE.exists()
+            return "already", _roots_file().exists()
     # candidate subsumes any tracked folders nested inside it: drop them so the
     # library never walks the same clips under two overlapping roots.
     subsumed = [r for r in FOOTAGE_ROOTS if _is_within(r, candidate)]
@@ -3329,9 +3343,166 @@ def set_idle_unload(body: IdleUnloadBody) -> dict:
     return _idle_block()
 
 
+def _reload_index_bindings() -> None:
+    """After BROLL_DATA changes, re-open SQLite + Chroma and reload roots/settings.
+
+    Callers must already have set os.environ["BROLL_DATA"] (and created the
+    directory). Safe to call when the new location is empty: init_db creates
+    schema, the store opens an empty collection, roots fall back to default.
+    """
+    global FOOTAGE_ROOTS, FOOTAGE_ROOT, INDEX_SETTINGS
+    sidecar.data_dir().mkdir(parents=True, exist_ok=True)
+    sidecar.init_db()
+    FOOTAGE_ROOTS = _load_footage_roots()
+    FOOTAGE_ROOT = FOOTAGE_ROOTS[0]
+    INDEX_SETTINGS = index_settings.load()
+    state.idle_settings = _load_idle_settings()
+    # Drop any resident chromadb handle pointing at the previous path.
+    state.store = SentryStore(backend="local", model=MODEL)
+
+
+def _apply_index_location(path: Path) -> dict:
+    """Point the live process at *path* as BROLL_DATA and persist to conf."""
+    path = path.expanduser()
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        path = path.resolve()
+    except OSError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Could not use that folder as the index location: {exc}",
+        ) from exc
+    if not path.is_dir():
+        raise HTTPException(status_code=400, detail="Index location must be a folder")
+
+    os.environ["BROLL_DATA"] = str(path)
+    # Clear an explicit BROLL_DB override so vectors follow the new root's db/.
+    os.environ.pop("BROLL_DB", None)
+    _reload_index_bindings()
+
+    persisted = True
+    try:
+        _persist_index_location(path)
+    except OSError:
+        persisted = False
+
+    summary = index_package.summarize_location(path, model=MODEL)
+    summary["ok"] = True
+    summary["persisted"] = persisted
+    return summary
+
+
+@app.get("/api/index_location")
+def get_index_location() -> dict:
+    """Where the durable index lives (SQLite + scene vectors) and basic stats."""
+    return index_package.summarize_location(model=MODEL)
+
+
+class IndexLocationBody(BaseModel):
+    path: str
+
+
+@app.post("/api/index_location")
+def set_index_location(body: IndexLocationBody) -> dict:
+    """Set the durable index root (Settings: Index location).
+
+    Creates the folder if needed, switches BROLL_DATA for this process, reloads
+    the sidecar and vector store, and writes BROLL_DATA into brolly.conf so
+    CLI index and the next start use the same place.
+    """
+    if state.reindex_status.get("running"):
+        raise HTTPException(
+            status_code=409,
+            detail="Wait for the current re-index to finish before changing the index location.",
+        )
+    raw = (body.path or "").strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Path is required")
+    return _apply_index_location(Path(raw))
+
+
+class IndexExportBody(BaseModel):
+    destination: str
+
+
+@app.post("/api/index/export")
+def export_index_api(body: IndexExportBody) -> dict:
+    """Copy the current index into *destination* for moving with an SSD."""
+    if state.reindex_status.get("running"):
+        raise HTTPException(
+            status_code=409,
+            detail="Wait for the current re-index to finish before exporting.",
+        )
+    dest = (body.destination or "").strip()
+    if not dest:
+        raise HTTPException(status_code=400, detail="destination is required")
+    try:
+        return index_package.export_index(dest, model=MODEL)
+    except IndexPackageError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class IndexImportBody(BaseModel):
+    source: str
+    # When set, copy into this folder and switch to it. When omitted, copy into
+    # the current index location (or use source in place if it is already there).
+    destination: str | None = None
+    use_as_location: bool = True
+
+
+@app.post("/api/index/import")
+def import_index_api(body: IndexImportBody) -> dict:
+    """Import an exported index folder, optionally switching BROLL_DATA to it.
+
+    Default: if *destination* is omitted and *use_as_location* is true, the
+    source folder becomes the active index location (ideal when the export
+    already lives on the shared SSD). If destination is set, files are copied
+    there and that path becomes active when use_as_location is true.
+    """
+    if state.reindex_status.get("running"):
+        raise HTTPException(
+            status_code=409,
+            detail="Wait for the current re-index to finish before importing.",
+        )
+    source = (body.source or "").strip()
+    if not source:
+        raise HTTPException(status_code=400, detail="source is required")
+
+    dest_raw = (body.destination or "").strip() or None
+    try:
+        if dest_raw:
+            result = index_package.import_index(
+                source, destination=dest_raw, model=MODEL,
+            )
+            active = Path(dest_raw)
+        else:
+            # Use the export folder itself as the live index (no second copy).
+            src_path = Path(source).expanduser().resolve()
+            result = index_package.import_index(
+                source, destination=src_path, model=MODEL, in_place=True,
+            )
+            active = src_path
+    except IndexPackageError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    switched = False
+    persisted = False
+    if body.use_as_location:
+        summary = _apply_index_location(active)
+        switched = True
+        persisted = bool(summary.get("persisted"))
+        result["location"] = summary
+    result["switched"] = switched
+    result["persisted"] = persisted
+    return result
+
+
 @app.get("/api/status")
 def status() -> dict:
-    stats = state.store.get_stats()
+    stats = state.store.get_stats() if state.store is not None else {
+        "unique_source_files": 0,
+        "total_chunks": 0,
+    }
     return {
         "model": MODEL,
         "footage_root": str(FOOTAGE_ROOT),
@@ -3346,6 +3517,7 @@ def status() -> dict:
         # hard-coded five.
         "index_passes": index_settings.enabled_passes(INDEX_SETTINGS),
         "idle_unload": _idle_block(),
+        "index_location": index_package.summarize_location(model=MODEL),
         # Folder renames this server followed automatically, so the page can
         # mention it once -- the user's one chance to notice a wrong guess.
         "renamed_roots": RENAMED_ROOTS,

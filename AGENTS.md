@@ -23,7 +23,12 @@ Users drive everything through `./brolly.sh`, never by calling Python directly:
 
 Config is `brolly.conf` (copy from `brolly.conf.example`): `BROLL_FOOTAGE` (the
 footage folder), `BROLL_MODEL` (`qwen2b` default; `qwen8b` on a 32GB+ Mac for
-higher quality at more memory and time), `BROLL_PORT`.
+higher quality at more memory and time), `BROLL_PORT`, and optionally
+`BROLL_DATA` (durable index root: SQLite + Chroma under `db/`). Default index
+location is `~/.sentrysearch/broll_data`. Point `BROLL_DATA` at a folder on the
+footage SSD (or set it in Settings → Index location) so the index can travel
+with the drive. Settings also export/import that index folder for hand-off;
+model weights stay separate (`HF_HOME` / `INSIGHTFACE_HOME`).
 
 ## Fresh-machine setup (what a new install must know)
 

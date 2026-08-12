@@ -43,6 +43,23 @@ export_model_cache() {
   if [ -n "${INSIGHTFACE_HOME:-}" ]; then export INSIGHTFACE_HOME; fi
 }
 
+# Durable index root (SQLite sidecar + Chroma under db/). When BROLL_DATA is
+# set in brolly.conf (e.g. on the footage SSD so a friend can reuse the index),
+# export it for both `index` and `start`. Optional BROLL_DB overrides only the
+# chroma path; normally leave it unset so vectors live at $BROLL_DATA/db.
+export_index_location() {
+  if [ -n "${BROLL_DATA:-}" ]; then
+    export BROLL_DATA
+    if [ ! -d "$BROLL_DATA" ]; then
+      mkdir -p "$BROLL_DATA" 2>/dev/null || {
+        echo "WARNING: BROLL_DATA is set to $BROLL_DATA but that folder is not there."
+        echo "Create it, or pick an Index location in Settings, before indexing."
+      }
+    fi
+  fi
+  if [ -n "${BROLL_DB:-}" ]; then export BROLL_DB; fi
+}
+
 case "${1:-help}" in
   setup)
     ensure_uv
@@ -68,6 +85,7 @@ case "${1:-help}" in
   index)
     ensure_uv
     export_model_cache
+    export_index_location
     # The folder and the optional-pass flags can come in any order, so scan
     # rather than assuming $2 is the folder. Flags are passed straight through
     # to indexer_extra, which owns the stored-preference fallback.
@@ -116,6 +134,7 @@ case "${1:-help}" in
   start)
     ensure_uv
     export_model_cache
+    export_index_location
     export BROLL_MODEL="$MODEL"
     if [ -n "${BROLL_FOOTAGE:-}" ]; then export BROLL_FOOTAGE; fi
     echo "Starting Brolly at http://localhost:$PORT (Ctrl+C to stop)..."
