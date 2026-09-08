@@ -1,3 +1,7 @@
+> **Moved.** Brolly now lives inside Trove as its footage search engine:
+> https://github.com/limmxc1/trove (folder `engine/`). This repository is kept
+> as history and receives no further changes.
+
 # Brolly
 
 Find the right b-roll in seconds, on your own Mac. Describe a scene, type words that appear on screen or that someone said, or point it at a person, and Brolly returns the exact clips and the moments they happen. Everything runs on-device: no uploads, no accounts, no cloud, no monthly cost.
