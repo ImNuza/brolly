@@ -140,6 +140,13 @@
     font-family: var(--mono); font-size: 12px; color: var(--muted);
   }
   .status .count b { color: var(--text); font-weight: 500; }
+  /* "N missing" rides on the count line as a quiet pointer into the Folders
+     panel, where the Remove action lives; it is a fact, not an alarm. */
+  .status .count .count-missing {
+    color: var(--faint); cursor: pointer; text-decoration: underline dotted;
+    text-underline-offset: 3px;
+  }
+  .status .count .count-missing:hover { color: var(--text); }
   .reindex-btn {
     font-family: var(--mono); font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase;
     color: var(--muted); background: transparent;
@@ -772,6 +779,10 @@
   .drag-tip button:hover { color: var(--text); }
   .meta { padding: 12px 14px 14px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .meta .name { font-family: var(--mono); font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* Identical copies of one clip are one card; the chip says how many files
+     back it (title lists the other paths). Cards go down to 150px, so this is
+     the widest form that never crowds the name. */
+  .meta .copies { font-family: var(--mono); font-size: 11px; color: var(--faint); flex: none; margin-right: auto; }
   .meta .acts { display: flex; gap: 6px; flex: none; }
   .icon-btn {
     width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center;
@@ -1155,7 +1166,7 @@
       </div>
       <div class="status">
         <div class="count" id="count">&nbsp;</div>
-        <div style="display:flex; gap:8px;">
+        <div style="display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end;">
           <button class="select-btn" id="selectModeBtn" type="button" title="Select clips to export to an editor">Select</button>
           <button class="collections-btn" id="collectionsBtn" type="button">Collections</button>
           <button class="reindex-btn" id="settingsBtn" type="button" title="Manage which folders Brolly indexes">Folders</button>
@@ -1384,6 +1395,7 @@
       <h3>Settings</h3>
       <p class="set-current">Folders Brolly indexes:</p>
       <div class="set-folders" id="setFolders"></div>
+      <div class="set-folders" id="setMissing" hidden></div>
       <p class="set-section-label">Add a folder</p>
       <div class="set-crumb">
         <button class="set-up" id="setUp" type="button">↑ Up</button>
@@ -1671,14 +1683,75 @@
     return m + ":" + (r < 10 ? "0" : "") + r.toFixed(1);
   }
 
-  // After a reindex, its status block carries a heal summary of clips that
-  // moved on disk and were re-linked to their index rows. Only the healed
-  // count surfaces, and only when at least one was re-linked: absent key or
-  // zero returns "" so nothing is shown.
+  // After a reindex, its status block carries a reconcile summary: clips that
+  // moved on disk and were found again under their new path, keeping every
+  // favorite, collection and index row. Only the moved count surfaces, and
+  // only when at least one was found: absent key or zero returns "" so
+  // nothing is shown. Missing clips are not toasted; the header count and
+  // the Folders panel carry that fact.
   function healNotice(rx) {
-    const n = rx && rx.heal && typeof rx.heal.healed === "number" ? rx.heal.healed : 0;
+    const rc = rx && rx.reconcile;
+    const n = rc && typeof rc.moved === "number" ? rc.moved : 0;
     if (n <= 0) return "";
-    return n === 1 ? "1 moved clip re-linked" : n + " moved clips re-linked";
+    return n === 1 ? "1 moved clip found" : n + " moved clips found";
+  }
+
+  // Header count line: "N clips indexed", plus a quiet "M missing" pointer
+  // into the Folders panel when clips cannot be found on a connected drive.
+  // One helper for every branch of refreshStatus so the two numbers never
+  // disagree between the running, error, partial and idle states.
+  let lastMissing = 0;
+  function renderCount(s) {
+    const missing = typeof s.missing_clips === "number" ? s.missing_clips : 0;
+    lastMissing = missing;
+    let html = "<b>" + s.indexed_clips + "</b> clips indexed";
+    if (missing > 0) {
+      html += ' · <span class="count-missing" id="countMissing" title="Open Folders to review them">' +
+        missing + " missing</span>";
+    }
+    $("count").innerHTML = html;
+    const link = $("countMissing");
+    if (link) link.addEventListener("click", openSettings);
+    renderMissingRow();
+  }
+
+  // The one place a missing clip can be removed from Brolly: a row under the
+  // tracked folders in the Folders panel. Hidden when nothing is missing.
+  function renderMissingRow() {
+    const host = $("setMissing");
+    if (!host) return;
+    const n = lastMissing;
+    if (n <= 0) { host.hidden = true; host.innerHTML = ""; return; }
+    host.hidden = false;
+    host.innerHTML =
+      '<div class="set-folder-row">' +
+        '<span class="sf-info">' +
+          '<span class="sf-path"><b>' + n + (n === 1 ? " clip" : " clips") + " can't be found</b></span>" +
+          '<span class="sf-status" style="color: var(--muted)">Moved, renamed, or deleted since indexing. Re-index looks for them first.</span>' +
+        '</span>' +
+        '<button class="reindex-btn" id="setMissingRemove" type="button" title="Remove the missing clips from Brolly">Remove</button>' +
+      '</div>';
+    $("setMissingRemove").addEventListener("click", removeMissingClips);
+  }
+
+  async function removeMissingClips() {
+    const n = lastMissing;
+    if (n <= 0) return;
+    if (!confirm("Remove " + n + " missing " + (n === 1 ? "clip" : "clips") + " from Brolly?" +
+      "\n\nThey leave search, favorites and collections. The video files on disk are NOT touched." +
+      "\n\nIf you moved them, press Cancel and use Re-index instead — Brolly finds them again and keeps everything.")) return;
+    try {
+      const r = await fetch("/api/missing/prune", { method: "POST" });
+      const res = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(res.detail || "Could not remove missing clips");
+      if (res.skipped === "too_many") {
+        toast("Too many clips look missing at once; check the drive is fully mounted, then try again.");
+      } else {
+        const d = res.deleted || 0;
+        toast("Removed (" + d + (d === 1 ? " clip" : " clips") + ")");
+      }
+      await refreshStatus();
+    } catch (e) { toast(e.message || "Could not remove missing clips"); }
   }
 
   // One toast per followed folder rename, per tab: the server remembers the
@@ -1762,7 +1835,7 @@
         // A failed run stays on screen instead of silently collapsing to
         // "0 clips indexed", so the user knows it stopped and can retry.
         $("reindex").disabled = false;
-        $("count").innerHTML = "<b>" + s.indexed_clips + "</b> clips indexed";
+        renderCount(s);
         bar.hidden = false;
         bar.classList.remove("rb-warn");
         bar.classList.add("rb-error");
@@ -1786,7 +1859,7 @@
         // succeeded, so this is a calm heads-up, not a stop: the amber notice
         // says how many updated and offers Try again for the rest.
         $("reindex").disabled = false;
-        $("count").innerHTML = "<b>" + s.indexed_clips + "</b> clips indexed";
+        renderCount(s);
         bar.hidden = false;
         bar.classList.remove("rb-error");
         bar.classList.add("rb-warn");
@@ -1810,7 +1883,7 @@
         wasReindexing = false;                // consumed: reported in-bar above
       } else {
         $("reindex").disabled = false;
-        $("count").innerHTML = "<b>" + s.indexed_clips + "</b> clips indexed";
+        renderCount(s);
         bar.hidden = true;
         bar.classList.remove("rb-error");
         bar.classList.remove("rb-warn");
@@ -2488,7 +2561,7 @@
       const thumbTitle = !unavailable
         ? "Drag into CapCut or Finder; a small chip finishes the drop"
         : movedAway
-          ? "File renamed, moved, or deleted. Re-index to reconnect it (favorites kept) — or clear it if it's really gone."
+          ? "File renamed, moved, or deleted. Re-index looks for it first; remove it from Folders if it's really gone."
           : "Drive not connected. Reconnect it to play or export";
       const card = document.createElement("div");
       card.className = "card" + (selectMode ? " selectable" : "") +
@@ -2519,6 +2592,10 @@
         '</div>' +
         '<div class="meta">' +
           '<span class="name">' + res.filename + '</span>' +
+          // Identical copies are one clip; say how many files back it.
+          (Array.isArray(res.locations) && res.locations.length > 1
+            ? '<span class="copies" title="' + escapeHtml(res.locations.slice(1).join("\n")) + '">×' + res.locations.length + '</span>'
+            : '') +
           '<span class="acts">' +
             '<button class="icon-btn' + (favoritedFiles.has(res.file) ? ' favorited' : '') + '" title="Favorite" data-act="favorite"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.29 1.51 4.04 3 5.5l7 7Z"/></svg></button>' +
             '<button class="icon-btn" title="Add to collection" data-act="add-to-collection"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button>' +
@@ -2574,7 +2651,7 @@
         // same guidance instead of silently doing nothing.
         if (unavailable) {
           toast(movedAway
-            ? "That clip's file was renamed, moved, or deleted. Re-index to fix this card."
+            ? "That clip's file was renamed, moved, or deleted. Re-index looks for it first."
             : "That clip's drive isn't connected. Reconnect it to play or export.");
           return;
         }
@@ -2592,7 +2669,7 @@
       card.querySelector('[data-act="copy-timecode"]').addEventListener("click", (e) => { e.stopPropagation(); copyTimecode(res.start); });
       card.querySelector('[data-act="favorite"]').addEventListener("click", (e) => {
         e.stopPropagation();
-        toggleFavorite(res.file, e.currentTarget);
+        toggleFavorite(res.file, e.currentTarget, res.asset_id);
       });
       card.querySelector('[data-act="add-to-collection"]').addEventListener("click", (e) => {
         e.stopPropagation();
@@ -2731,7 +2808,7 @@
     // single check covers them all instead of each caller re-checking.
     if (res && res.available === false) {
       toast(res.missing === "moved"
-        ? "That clip's file was renamed, moved, or deleted. Re-index to fix this card."
+        ? "That clip's file was renamed, moved, or deleted. Re-index looks for it first."
         : "That clip's drive isn't connected. Reconnect it to play or export.");
       return;
     }
@@ -2796,21 +2873,26 @@
     } catch (e) { /* favorites state is a nice-to-have; leave the Set empty */ }
   }
 
-  async function toggleFavorite(file, btn) {
+  async function toggleFavorite(file, btn, assetId) {
     const wasFavorited = favoritedFiles.has(file);
+    // asset_id, when the result carries one, lets the server toggle a clip
+    // whose drive is unplugged: the path alone fails its exists check.
+    const body = assetId ? { file, asset_id: assetId } : { file };
     try {
       if (wasFavorited) {
-        await fetch("/api/favorites", {
+        const r = await fetch("/api/favorites", {
           method: "DELETE", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ file }),
+          body: JSON.stringify(body),
         });
+        if (!r.ok) throw new Error("Could not update favorite");
         favoritedFiles.delete(file);
         toast("Removed from favorites");
       } else {
-        await fetch("/api/favorites", {
+        const r = await fetch("/api/favorites", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ file }),
+          body: JSON.stringify(body),
         });
+        if (!r.ok) throw new Error("Could not update favorite");
         favoritedFiles.add(file);
         toast("Added to favorites");
       }
@@ -2847,7 +2929,7 @@
       selectedItems.delete(res.file);
       cardEl.classList.remove("selected");
     } else {
-      selectedItems.set(res.file, { file: res.file, start: res.start });
+      selectedItems.set(res.file, { file: res.file, asset_id: res.asset_id, start: res.start, end: res.end });
       cardEl.classList.add("selected");
     }
     updateExportTray();
@@ -2947,7 +3029,9 @@
         if (it && typeof it.file === "string" && it.file) {
           selectedItems.set(it.file, {
             file: it.file,
+            asset_id: it.asset_id,
             start: typeof it.start === "number" ? it.start : 0,
+            end: typeof it.end === "number" ? it.end : undefined,
           });
         }
       });
@@ -3964,7 +4048,10 @@
     try {
       await fetch("/api/collections/" + collectionId + "/members", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ file: addPopoverTarget.file, timecode: addPopoverTarget.start }),
+        body: JSON.stringify({
+          file: addPopoverTarget.file, timecode: addPopoverTarget.start,
+          asset_id: addPopoverTarget.asset_id || undefined,
+        }),
       });
       toast("Added to " + name);
     } catch (e) { toast("Could not add to collection"); }
@@ -4489,6 +4576,70 @@
   loadFolders();
   loadFavorites();
   restoreTray();
+  // The same workspace can run standalone or inside Trove. Only the local,
+  // same-origin parent may receive a save request, and it validates asset IDs.
+  if (new URLSearchParams(location.search).get("embed") === "trove" && parent !== window) {
+    const integrationStyle = document.createElement("style");
+    integrationStyle.textContent = `
+      body::before, body::after, header .brand { display: none; }
+      .wrap { max-width: none; padding: 0 26px; }
+      header { justify-content: flex-end; padding: 14px 0; }
+      header .status { flex-direction: row; align-items: center; gap: 22px; }
+      .search-field, .search-field.drag-over { background: var(--bg-2); }
+      .search-field:focus-within { box-shadow: 0 0 0 3px var(--accent-soft); }
+      .go, .mode-btn.active, .btn.primary, .highlights-btn.active { color: var(--on-accent); }
+      .welcome .big, .state .big { font-family: var(--sans); font-style: normal; }
+      @media (max-width: 760px) { .wrap { padding: 0 16px; } header .status { flex-wrap: wrap; } }
+    `;
+    document.head.append(integrationStyle);
+    function syncTroveTheme() {
+      try {
+        const theme = getComputedStyle(parent.document.documentElement);
+        for (const key of ["bg", "bg-2", "line", "line-2", "text", "muted", "faint", "accent", "accent-2", "accent-soft", "danger", "danger-soft", "on-accent"]) {
+          document.documentElement.style.setProperty("--" + key, theme.getPropertyValue("--" + key));
+        }
+        document.documentElement.style.setProperty("--bg-3", theme.getPropertyValue("--panel-2"));
+        document.documentElement.style.setProperty("--good", theme.getPropertyValue("--accent"));
+      } catch (_) { /* Standalone cross-origin embedding is not supported. */ }
+    }
+    syncTroveTheme();
+    const themeObserver = new MutationObserver(syncTroveTheme);
+    try { themeObserver.observe(parent.document.documentElement, { attributes: true, attributeFilter: ["data-theme"] }); } catch (_) {}
+    window.addEventListener("pagehide", () => themeObserver.disconnect(), { once: true });
+    function sendToTrove(items) {
+      const selections = items.filter(it => it && it.asset_id).map(it => {
+        const value = { asset_id: it.asset_id };
+        if (Number.isFinite(it.start) && Number.isFinite(it.end) && it.end > it.start) {
+          value.start = it.start; value.end = it.end;
+        }
+        return value;
+      });
+      if (!selections.length) { toast("Search again to refresh this older selection before saving."); return; }
+      parent.postMessage({ type: "brolly:save", items: selections }, location.origin);
+      toast("Saving to Trove...");
+    }
+    const save = document.createElement("button");
+    save.className = "btn primary"; save.type = "button"; save.textContent = "Save to Trove Library";
+    save.onclick = () => sendToTrove(Array.from(selectedItems.values()));
+    $("etFolder").parentElement.prepend(save);
+    const single = save.cloneNode(true);
+    single.onclick = () => sendToTrove([current]);
+    $("vreveal").parentElement.prepend(single);
+    window.addEventListener("message", event => {
+      if (event.origin === location.origin && event.source === parent && event.data?.type === "trove:saved") {
+        toast(String(event.data.message));
+      }
+    });
+    const asset = new URLSearchParams(location.search).get("asset");
+    if (asset && /^[0-9a-f]{32}$/i.test(asset)) {
+      fetch("/api/assets/" + encodeURIComponent(asset)).then(r => r.ok ? r.json() : Promise.reject()).then(a => {
+        if (!a.available) { toast("Footage is offline or moved. Reconnect its drive or rescan locations."); return; }
+        openViewer({ asset_id: a.asset_id, file: a.file, filename: a.filename, available: true,
+          start: 0, end: a.duration || 1, duration: a.duration || 1, score: 1, ranges: [],
+          preview: "/api/assets/" + a.asset_id + "/preview", thumb: "/api/assets/" + a.asset_id + "/thumb" });
+      }).catch(() => toast("Could not open that footage asset."));
+    }
+  }
   $("q").focus();
 </script>
 </body>

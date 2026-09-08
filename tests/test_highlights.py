@@ -178,10 +178,10 @@ class TestRankHighlights:
         # The top hit should be that outlier (start_time = 21 * 30)
         assert results[0]["start_time"] == 630.0
 
-    def test_source_files_restricts_candidates_to_named_files(self, tmp_store):
-        """A small set of chunks spanning two source files: passing
-        source_files={file_a} must restrict candidates (and therefore every
-        returned result) to that one file, even though file_b's chunks would
+    def test_asset_ids_restricts_candidates_to_named_assets(self, tmp_store):
+        """A small set of chunks spanning two assets: passing
+        asset_ids={file_a} must restrict candidates (and therefore every
+        returned result) to that one asset, even though file_b's chunks would
         otherwise also be eligible."""
         rng = np.random.default_rng(3)
         dim = 16
@@ -204,28 +204,55 @@ class TestRankHighlights:
 
         results = rank_highlights(
             tmp_store, count=5, method="knn", neighbors=3,
-            dedupe_threshold=1.0, source_files={"file_a.mp4"},
+            dedupe_threshold=1.0, asset_ids={"file_a.mp4"},
         )
 
         assert results
+        assert all(r["asset_id"] == "file_a.mp4" for r in results)
+        # Default (path) identity: the resolved path is the id itself.
         assert all(r["source_file"] == "file_a.mp4" for r in results)
 
-    def test_source_files_none_is_unchanged_behavior(self, tmp_store):
-        """source_files=None (the default) must behave exactly like omitting
+    def test_asset_ids_none_is_unchanged_behavior(self, tmp_store):
+        """asset_ids=None (the default) must behave exactly like omitting
         the parameter: whole-index ranking, unrestricted."""
         self._populate(tmp_store)
         baseline = rank_highlights(tmp_store, count=3, method="knn", neighbors=5,
                                     dedupe_threshold=1.0)
         explicit_none = rank_highlights(tmp_store, count=3, method="knn", neighbors=5,
-                                         dedupe_threshold=1.0, source_files=None)
+                                         dedupe_threshold=1.0, asset_ids=None)
         assert baseline == explicit_none
 
-    def test_source_files_empty_after_mask_returns_empty(self, tmp_store):
-        """A source_files set that matches nothing in the index must return
+    def test_asset_ids_empty_after_mask_returns_empty(self, tmp_store):
+        """An asset_ids set that matches nothing in the index must return
         an empty list, the same way the existing empty-candidate guard does,
         rather than raising."""
         self._populate(tmp_store)
         results = rank_highlights(
-            tmp_store, count=3, source_files={"nonexistent_file.mp4"},
+            tmp_store, count=3, asset_ids={"nonexistent_file.mp4"},
         )
         assert results == []
+
+    def test_results_resolve_source_file_through_store_resolver(self, tmp_path):
+        """Under a non-path identity the id is opaque; the result must still
+        carry a human path, obtained from the store's resolver, and None when
+        the resolver has no path for that asset (a clip with no location)."""
+        from sentrysearch.store import SentryStore
+
+        paths = {"asset-a": "/vids/a.mp4"}
+        store = SentryStore(db_path=tmp_path / "db", resolver=paths.get)
+        rng = np.random.default_rng(5)
+        for i, aid in enumerate(["asset-a", "asset-b"]):
+            for j in range(3):
+                vec = np.zeros(768, dtype=np.float32)
+                vec[i] = 1.0
+                vec[10 + j] = 0.3
+                vec += 0.01 * rng.standard_normal(768).astype(np.float32)
+                store.add_chunk(f"{aid}-{j}", vec.tolist(), {
+                    "asset_id": aid, "start_time": j * 10.0, "end_time": j * 10.0 + 10.0,
+                })
+
+        results = rank_highlights(store, count=6, method="knn", neighbors=2,
+                                  dedupe_threshold=1.0)
+
+        by_asset = {r["asset_id"]: r["source_file"] for r in results}
+        assert by_asset == {"asset-a": "/vids/a.mp4", "asset-b": None}

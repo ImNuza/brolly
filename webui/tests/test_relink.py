@@ -1,15 +1,19 @@
-"""Tests for webui.relink: reconnecting renamed/moved clips to their records.
+"""Tests for webui.relink: the metadata fallback for legacy (unfingerprinted)
+clips whose file moved.
 
 The engine's file probing is monkeypatched (no ffmpeg/ffprobe in tests): each
-test declares what every on-disk candidate would fingerprint as, and the DB
-row carries the fingerprint recorded at index time. Real tmp files stand in
-for the on-disk side so existence checks behave exactly like production.
+test declares what every on-disk candidate would probe as, and the DB row
+carries the metadata recorded at index time. Real tmp files stand in for the
+on-disk side so existence checks behave exactly like production. Every seeded
+row is registered while its file is absent, which is how a NULL-fingerprint
+asset arises; content-proven moves are reconcile's job (test_reconcile.py).
 """
 
 from __future__ import annotations
 
 import importlib
 import os
+import stat
 
 import pytest
 
@@ -58,15 +62,6 @@ def _fake_probe(monkeypatch, relink, table: dict) -> None:
     monkeypatch.setattr(relink, "probe_metadata", probe)
 
 
-class _FakeStore:
-    def __init__(self):
-        self.renames: list[tuple[str, str]] = []
-
-    def rename_file(self, old, new):
-        self.renames.append((old, new))
-        return 1
-
-
 def _gone(path: str) -> bool:
     return not os.path.lexists(path)
 
@@ -77,16 +72,17 @@ class TestFolderRename:
         old = str(root / "day 4" / "C0001.MP4")
         new = root / "day4 final" / "C0001.MP4"
         _seed_row(sidecar, old, folder="day 4")
+        asset_id = sidecar.asset_for_path(old)
         sidecar.add_favorite(old)
         sidecar.mark_ocr_done(old)
+        sidecar.mark_missing([old], at="2026-01-01T00:00:00+00:00")
         pid = sidecar.create_person("Aiman", folder="day 4")
         _touch(new)
         _fake_probe(monkeypatch, relink, {str(new): {}})
-        store = _FakeStore()
         progress = []
 
         moved = relink.relink_moved_files(
-            store, [root], file_gone=_gone,
+            None, [root], file_gone=_gone,
             progress_cb=lambda d, t: progress.append((d, t)),
         )
 
@@ -96,11 +92,16 @@ class TestFolderRename:
         assert row["folder"] == "day4 final"
         assert sidecar.is_ocr_done(str(new))
         assert [f["file"] for f in sidecar.list_favorites()] == [str(new)]
-        assert store.renames == [(old, str(new))]
+        # The asset itself is untouched: only its location's path changed.
+        assert row["asset_id"] == asset_id
+        assert row["fingerprint"] is None
+        assert sidecar.locations_for(asset_id)[0]["missing_since"] is None
         # The person scoped to the old label follows the clips.
         assert sidecar.get_person(pid)["folder"] == "day4 final"
         assert progress and progress[-1] == (1, 1)
-        assert (sidecar.data_dir() / "relink.log").exists()
+        log = sidecar.data_dir() / "relink.log"
+        assert log.exists()
+        assert stat.S_IMODE(log.stat().st_mode) == 0o600
 
     def test_content_mismatch_never_relinks(self, env, monkeypatch):
         relink, sidecar, root = env
@@ -110,7 +111,7 @@ class TestFolderRename:
         _touch(new)
         _fake_probe(monkeypatch, relink, {str(new): {"phash": "ffff000011112222"}})
 
-        moved = relink.relink_moved_files(_FakeStore(), [root], file_gone=_gone)
+        moved = relink.relink_moved_files(None, [root], file_gone=_gone)
 
         assert moved == 0
         assert sidecar.has_file(old)
@@ -124,13 +125,11 @@ class TestFolderRename:
         _touch(cand_a)
         _touch(cand_b)
         _fake_probe(monkeypatch, relink, {str(cand_a): {}, str(cand_b): {}})
-        store = _FakeStore()
 
-        moved = relink.relink_moved_files(store, [root], file_gone=_gone)
+        moved = relink.relink_moved_files(None, [root], file_gone=_gone)
 
         assert moved == 0
         assert sidecar.has_file(old)
-        assert store.renames == []
 
     def test_one_candidate_claimed_by_two_missing_is_ambiguous(self, env, monkeypatch):
         """Fixed-length recordings (dashcam-style) can fingerprint alike:
@@ -144,7 +143,7 @@ class TestFolderRename:
         _touch(cand)
         _fake_probe(monkeypatch, relink, {str(cand): {}})
 
-        moved = relink.relink_moved_files(_FakeStore(), [root], file_gone=_gone)
+        moved = relink.relink_moved_files(None, [root], file_gone=_gone)
 
         assert moved == 0
 
@@ -156,7 +155,7 @@ class TestFolderRename:
         _touch(new)
         _fake_probe(monkeypatch, relink, {str(new): {"phash": ""}})
 
-        assert relink.relink_moved_files(_FakeStore(), [root], file_gone=_gone) == 1
+        assert relink.relink_moved_files(None, [root], file_gone=_gone) == 1
 
     def test_empty_phash_with_different_date_never_matches(self, env, monkeypatch):
         relink, sidecar, root = env
@@ -167,7 +166,7 @@ class TestFolderRename:
         _fake_probe(monkeypatch, relink,
                     {str(new): {"phash": "", "captured_at": "2020-01-01T00:00:00"}})
 
-        assert relink.relink_moved_files(_FakeStore(), [root], file_gone=_gone) == 0
+        assert relink.relink_moved_files(None, [root], file_gone=_gone) == 0
 
     def test_unreadable_candidate_is_skipped_not_fatal(self, env, monkeypatch):
         relink, sidecar, root = env
@@ -177,7 +176,7 @@ class TestFolderRename:
         _touch(bad)
         _fake_probe(monkeypatch, relink, {})  # every probe raises
 
-        assert relink.relink_moved_files(_FakeStore(), [root], file_gone=_gone) == 0
+        assert relink.relink_moved_files(None, [root], file_gone=_gone) == 0
         assert sidecar.has_file(old)
 
     def test_candidate_in_another_root_relinks_with_that_roots_label(self, env, monkeypatch):
@@ -190,7 +189,7 @@ class TestFolderRename:
         _fake_probe(monkeypatch, relink, {str(new): {}})
 
         moved = relink.relink_moved_files(
-            _FakeStore(), [root, second], file_gone=_gone
+            None, [root, second], file_gone=_gone
         )
 
         assert moved == 1
@@ -206,12 +205,12 @@ class TestSingleFileRename:
         _touch(new)
         _fake_probe(monkeypatch, relink, {str(new): {}})
 
-        assert relink.relink_moved_files(_FakeStore(), [root], file_gone=_gone) == 1
+        assert relink.relink_moved_files(None, [root], file_gone=_gone) == 1
         assert sidecar.has_file(str(new))
 
     def test_renamed_in_place_needs_a_real_phash(self, env, monkeypatch):
         """Without the name anchoring the match, the capture-date fallback
-        could pair two takes shot in the same second -- so it is not allowed."""
+        could pair two takes shot in the same second, so it is not allowed."""
         relink, sidecar, root = env
         old = str(root / "day 4" / "C0001.MP4")
         new = root / "day 4" / "sunset take 3.mp4"
@@ -219,34 +218,7 @@ class TestSingleFileRename:
         _touch(new)
         _fake_probe(monkeypatch, relink, {str(new): {"phash": ""}})
 
-        assert relink.relink_moved_files(_FakeStore(), [root], file_gone=_gone) == 0
-
-
-class TestCaseOnlyRename:
-    def test_case_rename_relinks_without_probing(self, env, monkeypatch):
-        relink, sidecar, root = env
-        on_disk = root / "Day 4" / "C0001.MP4"
-        _touch(on_disk)
-        recased = str(root / "day 4" / "C0001.MP4")
-        if not os.path.exists(recased):
-            pytest.skip("filesystem is case-sensitive; case renames look like moves")
-        _seed_row(sidecar, recased, folder="day 4")
-
-        def no_probe(path):  # pragma: no cover - must never be called
-            raise AssertionError("case pass must not probe")
-
-        monkeypatch.setattr(relink, "probe_metadata", no_probe)
-        store = _FakeStore()
-
-        # The old spelling still resolves on a case-insensitive volume, so
-        # file_gone must see it as present; the engine catches it by spotting
-        # the unindexed on-disk spelling pointing at the same file.
-        moved = relink.relink_moved_files(store, [root], file_gone=_gone)
-
-        assert moved == 1
-        assert sidecar.has_file(str(on_disk))
-        assert not sidecar.has_file(recased)
-        assert store.renames == [(recased, str(on_disk))]
+        assert relink.relink_moved_files(None, [root], file_gone=_gone) == 0
 
 
 class TestOfflineRootsUntouched:
@@ -261,13 +233,11 @@ class TestOfflineRootsUntouched:
         _seed_row(sidecar, offline, folder="day 4")
         _touch(copy)
         _fake_probe(monkeypatch, relink, {str(copy): {}})
-        store = _FakeStore()
 
-        moved = relink.relink_moved_files(store, [root], file_gone=_gone)
+        moved = relink.relink_moved_files(None, [root], file_gone=_gone)
 
         assert moved == 0
         assert sidecar.has_file(offline)
-        assert store.renames == []
 
 
 class TestFolderLabelPoisoning:
@@ -291,7 +261,56 @@ class TestFolderLabelPoisoning:
             probes[str(new)] = {"phash": phash}
         _fake_probe(monkeypatch, relink, probes)
 
-        moved = relink.relink_moved_files(_FakeStore(), [root], file_gone=_gone)
+        moved = relink.relink_moved_files(None, [root], file_gone=_gone)
 
         assert moved == 3
         assert sidecar.get_person(pid)["folder"] == "day 4"
+
+
+class TestFingerprintedRowsAreNotRelinksBusiness:
+    def test_fingerprinted_missing_clip_is_left_to_reconcile(self, env, monkeypatch):
+        """A clip whose asset carries a content fingerprint can have its move
+        proven exactly by reconcile; a metadata guess must never pre-empt
+        that, even when a same-named candidate probes identically."""
+        relink, sidecar, root = env
+        old = root / "day 4" / "C0001.MP4"
+        old.parent.mkdir()
+        old.write_bytes(b"x" * 70_000)  # above the fingerprint floor
+        sidecar.upsert_file(str(old), folder="day 4", duration=12.0,
+                            captured_at="2026-07-01T10:00:00", width=1920,
+                            height=1080, phash="aaaa111122223333")
+        assert sidecar.get_fingerprint(str(old)) is not None
+        new = root / "day4 final" / "C0001.MP4"
+        _touch(new)
+        os.remove(old)
+        _fake_probe(monkeypatch, relink, {str(new): {}})
+
+        moved = relink.relink_moved_files(None, [root], file_gone=_gone)
+
+        assert moved == 0
+        assert sidecar.has_file(str(old)) and not sidecar.has_file(str(new))
+
+    def test_relink_never_touches_a_store(self, env, monkeypatch):
+        """The store argument survives for call-site compatibility only."""
+        relink, sidecar, root = env
+        old = str(root / "day 4" / "C0001.MP4")
+        new = root / "day4 final" / "C0001.MP4"
+        _seed_row(sidecar, old, folder="day 4")
+        _touch(new)
+        _fake_probe(monkeypatch, relink, {str(new): {}})
+
+        class Exploding:
+            def __getattr__(self, name):
+                raise AssertionError(f"store.{name} must not be called")
+
+        assert relink.relink_moved_files(Exploding(), [root], file_gone=_gone) == 1
+
+
+class TestCandidateHygiene:
+    def test_symlink_escaping_roots_is_not_a_candidate(self, env, tmp_path):
+        relink, sidecar, root = env
+        outside = tmp_path / "elsewhere" / "C0001.MP4"
+        _touch(outside)
+        os.symlink(outside, root / "C0001.MP4")
+
+        assert relink.find_unindexed_files([root]) == []

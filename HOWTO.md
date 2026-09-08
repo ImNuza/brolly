@@ -255,8 +255,14 @@ Exports go to `~/broll-exports` by default (change it with `BROLL_EXPORT_DIR`).
   you add new footage).
 - Keep the footage folder connected whenever you index or open results. The index
   stores each file's location.
-- Do not rename or move clips after indexing, or their results will not open. If
-  you reorganize, run `./brolly.sh index` again.
+- You can rename or move clips inside your tracked folders. Brolly recognises a
+  clip by its contents, not its name, so after a reorganisation press
+  **Re-index** (or run `./brolly.sh index`) and it finds the moved clips
+  again, keeping their favorites, collections and search data. Until then a
+  moved clip is simply hidden from results. A clip that is really gone
+  (deleted, or moved outside your tracked folders) shows in the **Folder**
+  panel as "can't be found", with a **Remove** button to drop it from Brolly;
+  the video files on disk are never touched.
 - The scene model defaults to `qwen2b`, which fits a 24GB Mac. If your Mac has
   32GB or more, set `BROLL_MODEL="qwen8b"` in `brolly.conf` for a higher
   ceiling (it uses noticeably more memory and takes longer to index). Switching
@@ -284,6 +290,11 @@ Exports go to `~/broll-exports` by default (change it with `BROLL_EXPORT_DIR`).
   internet once (about 330MB). Reconnect and run `./brolly.sh index` again; it
   resumes where it stopped.
 - **Results will not open / previews are blank**: the footage drive is probably
-  disconnected, or files were moved. Reconnect the drive, or re-index.
+  disconnected. Reconnect it and the clips play again.
+- **Clips are missing from results after moving or renaming them**: press
+  **Re-index**. Brolly looks for moved clips first and reconnects them; nothing
+  is re-processed. The header shows how many clips are still missing, and the
+  **Folder** panel lists them as "can't be found" with a **Remove** button for
+  the ones that are really gone.
 - **"address already in use"**: the app is already running, or change `BROLL_PORT`
   in `brolly.conf`.

@@ -4,11 +4,20 @@ This pass must never load the Qwen model (memory ceiling), so these tests
 only exercise ffprobe/ffmpeg-backed metadata extraction and the sidecar.
 Tests use either the smallest real clip under BRolls/ (found programmatically,
 never hardcoded) or a generated 1-second clip, whichever is available.
+
+The sidecar never registers a file under its MIN_FINGERPRINT_SIZE floor (D6),
+and a generated 320x240 clip is only a few KB, so every clip a test wants
+indexed is padded past the floor (see _pad_mp4); a file a test wants to FAIL
+probing is written as garbage that is also past the floor (see _write_garbage),
+because a tiny file is skipped silently, never failed. Two files that must be
+two assets get distinct bytes (see _write_distinct_copy): byte-identical
+copies are one asset in this model, sharing metadata and done flags.
 """
 
 from __future__ import annotations
 
 import importlib
+import random
 import subprocess
 from pathlib import Path
 from shutil import which
@@ -37,6 +46,88 @@ def _ffmpeg_exe() -> str | None:
     return which("ffmpeg")
 
 
+# Comfortably above sidecar.MIN_FINGERPRINT_SIZE (65536), not exactly at it,
+# so a clip built here is unambiguously registrable.
+_CLIP_TARGET_BYTES = 70000
+
+
+def _pad_mp4(path: Path, target: int = _CLIP_TARGET_BYTES) -> Path:
+    """Grow *path* to *target* bytes by appending one MP4 `free` atom.
+
+    A `free` atom (4-byte big-endian size, the tag, then filler) is a legal
+    top-level box that ffprobe and ffmpeg skip over, so the clip still probes,
+    decodes and extracts exactly as before; only its size and fingerprint
+    change. This is what lifts the few-KB generated fixtures over the
+    sidecar's size floor without making them longer or noisier to encode.
+    """
+    pad = target - path.stat().st_size
+    if pad < 8:
+        return path
+    with open(path, "ab") as handle:
+        handle.write(pad.to_bytes(4, "big") + b"free" + b"\0" * (pad - 8))
+    return path
+
+
+def _generate_clip(out: Path, *, seconds: int, frames: int, pad: bool = True) -> Path:
+    """Generate a solid-colour clip at *out* with a silent audio track.
+
+    The audio track (anullsrc) is what lets run_speech's ffmpeg extraction
+    produce a WAV, so the fake Whisper model is actually reached; a
+    video-only clip collapses into the "no usable audio" path before any
+    transcribe() call. *pad* lifts the result over the sidecar's size floor
+    (see _pad_mp4); pass False to build a valid clip that is deliberately too
+    small to register.
+    """
+    ffmpeg = _ffmpeg_exe()
+    if not ffmpeg:
+        pytest.skip("ffmpeg not available")
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=blue:s=320x240:d={seconds}",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=16000:cl=mono",
+            "-frames:v",
+            str(frames),
+            "-shortest",
+            str(out),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    return _pad_mp4(out) if pad else out
+
+
+def _write_garbage(path: Path, seed: int = 1, size: int = _CLIP_TARGET_BYTES) -> Path:
+    """Write *size* non-video bytes to *path* (a video extension, no video).
+
+    Big enough to pass the sidecar's size floor, so a pass reaches ffprobe
+    and fails there, which is the failure the error-isolation tests are
+    about; a tiny garbage file would instead be skipped silently.
+    """
+    path.write_bytes(random.Random(seed).randbytes(size))
+    return path
+
+
+def _write_distinct_copy(sample: Path, dest: Path, seed: int) -> Path:
+    """Copy *sample* to *dest* with a seed-specific trailing `free` atom.
+
+    The copy plays identically (the atom is skipped) but carries different
+    bytes, so it fingerprints to its own asset. Tests that need two files to
+    complete or fail independently use this; a plain byte-identical copy
+    attaches to the first file's asset and shares its done flags.
+    """
+    filler = random.Random(seed).randbytes(56)
+    dest.write_bytes(sample.read_bytes() + (64).to_bytes(4, "big") + b"free" + filler)
+    return dest
+
+
 @pytest.fixture
 def isolated_data_dir(tmp_path, monkeypatch):
     data_dir = tmp_path / "broll_data"
@@ -53,33 +144,13 @@ def isolated_data_dir(tmp_path, monkeypatch):
 
 @pytest.fixture
 def sample_clip(tmp_path):
-    """A short real video to probe: the smallest BRolls/ clip if present,
-    otherwise a freshly generated 1-second clip (never touches BRolls/)."""
+    """A short real video to probe: the smallest BRolls/ clip if present and
+    over the sidecar's size floor, otherwise a freshly generated 1-second
+    clip (never touches BRolls/) padded past that floor."""
     existing = _smallest_brolls_clip()
-    if existing is not None:
+    if existing is not None and existing.stat().st_size >= _CLIP_TARGET_BYTES:
         return existing
-
-    ffmpeg = _ffmpeg_exe()
-    if not ffmpeg:
-        pytest.skip("ffmpeg not available and no BRolls/ sample clip found")
-
-    out = tmp_path / "generated_sample.mp4"
-    subprocess.run(
-        [
-            ffmpeg,
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=c=blue:s=320x240:d=1",
-            "-frames:v",
-            "25",
-            str(out),
-        ],
-        capture_output=True,
-        check=True,
-    )
-    return out
+    return _generate_clip(tmp_path / "generated_sample.mp4", seconds=1, frames=25)
 
 
 class TestFfprobeBinHelper:
@@ -247,9 +318,11 @@ class TestIterVideoFiles:
 
 class TestRunErrorIsolation:
     """A single unprobeable file (bad extension on a non-video, truncated
-    download, 0-byte file, ...) must not abort the rest of the batch: the
-    valid clips around it still get indexed, and the caller can see how many
-    files failed instead of the whole pass raising uncaught."""
+    download, ...) must not abort the rest of the batch: the valid clips
+    around it still get indexed, and the caller can see how many files
+    failed instead of the whole pass raising uncaught. A 0-byte file is a
+    different case: under the sidecar's size floor it is skipped silently
+    (see TestRunAssetModel), never probed and never counted as failed."""
 
     def test_run_skips_invalid_files_without_aborting_the_valid_clip(
         self, isolated_data_dir, sample_clip, tmp_path
@@ -261,8 +334,7 @@ class TestRunErrorIsolation:
         valid = root / sample_clip.name
         valid.write_bytes(sample_clip.read_bytes())
 
-        broken = root / "broken.mp4"
-        broken.write_text("this is not a video file")
+        broken = _write_garbage(root / "broken.mp4")
 
         empty = root / "empty.mov"
         empty.touch()
@@ -281,8 +353,9 @@ class TestRunErrorIsolation:
         assert not sidecar.has_file(str(broken.resolve()))
         assert not sidecar.has_file(str(empty.resolve()))
 
-        # The failure count reflects both bad files.
-        assert result["failed"] == 2
+        # Only the garbage file failed probing; the empty one was skipped
+        # silently under the size floor. Both still ticked progress.
+        assert result["failed"] == 1
         assert result["total"] == 3
         assert result["done"] == 3
 
@@ -296,8 +369,7 @@ class TestRunErrorIsolation:
         valid = root / sample_clip.name
         valid.write_bytes(sample_clip.read_bytes())
 
-        broken = root / "broken.mp4"
-        broken.write_text("not a real video")
+        _write_garbage(root / "broken.mp4")
 
         events = []
         indexer_extra.run(str(root), progress_cb=lambda **kw: events.append(kw))
@@ -328,26 +400,7 @@ def longer_clip(tmp_path):
     sampled frame at OCR_FRAME_INTERVAL_SEC. Generated fresh (never touches
     BRolls/), since the dedup/multi-segment tests need a known duration
     rather than whatever the smallest real clip happens to be."""
-    ffmpeg = _ffmpeg_exe()
-    if not ffmpeg:
-        pytest.skip("ffmpeg not available")
-    out = tmp_path / "longer_sample.mp4"
-    subprocess.run(
-        [
-            ffmpeg,
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=c=blue:s=320x240:d=6",
-            "-frames:v",
-            "150",
-            str(out),
-        ],
-        capture_output=True,
-        check=True,
-    )
-    return out
+    return _generate_clip(tmp_path / "longer_sample.mp4", seconds=6, frames=150)
 
 
 def _stub_recognize(mapping: dict[int, str], calls: list | None = None):
@@ -611,8 +664,7 @@ class TestRunOcrErrorIsolation:
         valid.write_bytes(sample_clip.read_bytes())
         resolved_valid = str(valid.resolve())
 
-        broken = root / "broken.mp4"
-        broken.write_text("this is not a video file")
+        _write_garbage(root / "broken.mp4")
 
         monkeypatch.setattr(
             indexer_extra, "_recognize_frame_text", _stub_recognize({0: "Still Works"})
@@ -645,8 +697,7 @@ class TestRunOcrErrorIsolation:
 
         first = root / sample_clip.name
         first.write_bytes(sample_clip.read_bytes())
-        second = root / f"second_{sample_clip.name}"
-        second.write_bytes(sample_clip.read_bytes())
+        second = _write_distinct_copy(sample_clip, root / f"second_{sample_clip.name}", seed=2)
         resolved = {str(first.resolve()), str(second.resolve())}
 
         def _fails_once(frame_path):
@@ -968,8 +1019,7 @@ class TestRunSpeech:
         root.mkdir()
         first = root / sample_clip.name
         first.write_bytes(sample_clip.read_bytes())
-        second = root / f"second_{sample_clip.name}"
-        second.write_bytes(sample_clip.read_bytes())
+        _write_distinct_copy(sample_clip, root / f"second_{sample_clip.name}", seed=2)
 
         fake_cls = _install_fake_whisper(monkeypatch, indexer_extra, {0: [], 1: []})
 
@@ -1047,6 +1097,9 @@ class TestRunSpeechNoAudio:
             capture_output=True,
             check=True,
         )
+        # Past the sidecar's size floor, or the pass would skip it before
+        # ever reaching the audio-extraction step under test.
+        _pad_mp4(silent)
         resolved = str(silent.resolve())
 
         # transcribe must never be reached for a clip with no audio: if
@@ -1150,8 +1203,7 @@ class TestRunSpeechErrorIsolation:
 
         first = root / sample_clip.name
         first.write_bytes(sample_clip.read_bytes())
-        second = root / f"second_{sample_clip.name}"
-        second.write_bytes(sample_clip.read_bytes())
+        second = _write_distinct_copy(sample_clip, root / f"second_{sample_clip.name}", seed=2)
         resolved = {str(first.resolve()), str(second.resolve())}
 
         class _FailsOnceModel(_FakeWhisperModel):
@@ -1197,8 +1249,7 @@ class TestRunSpeechErrorIsolation:
         valid.write_bytes(sample_clip.read_bytes())
         resolved_valid = str(valid.resolve())
 
-        broken = root / "broken.mp4"
-        broken.write_text("this is not a video file")
+        broken = _write_garbage(root / "broken.mp4")
         resolved_broken = str(broken.resolve())
 
         _install_fake_whisper(
@@ -1623,7 +1674,7 @@ class TestRunFaces:
         root = tmp_path / "footage"
         root.mkdir()
         (root / "a.mp4").write_bytes(sample_clip.read_bytes())
-        (root / "b.mp4").write_bytes(sample_clip.read_bytes())
+        _write_distinct_copy(sample_clip, root / "b.mp4", seed=2)
         loads: list = []
         _install_fake_faces(monkeypatch, indexer_extra, loads=loads)
 
@@ -1697,9 +1748,8 @@ class TestRunFacesErrorIsolation:
         root = tmp_path / "footage"
         root.mkdir()
         first = root / "a.mp4"
-        second = root / "b.mp4"
         first.write_bytes(sample_clip.read_bytes())
-        second.write_bytes(sample_clip.read_bytes())
+        second = _write_distinct_copy(sample_clip, root / "b.mp4", seed=2)
         _install_fake_faces(monkeypatch, indexer_extra, raise_on_call=0)
 
         result = indexer_extra.run_faces(str(root))
@@ -1937,10 +1987,18 @@ class TestRunFingerprint:
         dest.write_bytes(sample_clip.read_bytes())
         resolved = str(dest.resolve())
 
-        # Simulate a pre-fingerprint row: metadata recorded, fingerprint NULL.
-        # The sentinel phash is a value probe_metadata would never produce, so
+        # Simulate a pre-fingerprint row: metadata and folder recorded,
+        # fingerprint NULL. Registration now fingerprints on the spot, so the
+        # legacy state is reproduced by nulling the column afterwards. The
+        # sentinel phash is a value probe_metadata would never produce, so
         # its survival proves the backfill did not re-probe the clip.
-        sidecar.upsert_file(resolved, duration=5.0, phash="SENTINEL_PHASH")
+        sidecar.upsert_file(resolved, duration=5.0, phash="SENTINEL_PHASH", root=root)
+        con = sidecar.connect()
+        try:
+            con.execute("UPDATE assets SET fingerprint = NULL")
+            con.commit()
+        finally:
+            con.close()
         assert sidecar.get_fingerprint(resolved) is None
 
         indexer_extra.run(str(root))
@@ -2012,11 +2070,339 @@ class TestRunFingerprint:
         sidecar, indexer_extra = isolated_data_dir
         root = tmp_path / "footage"
         root.mkdir()
-        broken = root / "broken.mp4"
-        broken.write_text("this is not a video file")
+        broken = _write_garbage(root / "broken.mp4")
 
         result = indexer_extra.run(str(root))
 
         assert sidecar.has_file(str(broken.resolve())) is False
         assert sidecar.get_fingerprint(str(broken.resolve())) is None
         assert result["failed"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Asset model: registration order, copies, and the eligibility skips
+# ---------------------------------------------------------------------------
+#
+# The sidecar keys metadata and done flags by asset (one set of bytes), not
+# by path. These tests pin the indexer's side of that contract: an asset the
+# vector indexer registered first is probed here, a byte-identical copy is
+# attached and never re-probed, and files the sidecar must never register (a
+# symlink escaping the root, a file under the size floor) are skipped
+# silently by every pass.
+
+
+def _escaping_root(tmp_path: Path, sample_clip: Path) -> Path:
+    """Build a footage root whose only video is a symlink to *sample_clip*,
+    which lives outside it (the fixture writes to tmp_path, the root is
+    tmp_path/footage), so the link resolves outside the root."""
+    root = tmp_path / "footage"
+    root.mkdir()
+    (root / "link.mp4").symlink_to(sample_clip)
+    return root
+
+
+def _spy_probe(monkeypatch, indexer_extra) -> list:
+    """Wrap probe_metadata so a test can count how many clips were fully
+    probed (ffprobe plus the phash frame extraction)."""
+    calls: list = []
+    real = indexer_extra.probe_metadata
+
+    def _spy(path):
+        calls.append(str(path))
+        return real(path)
+
+    monkeypatch.setattr(indexer_extra, "probe_metadata", _spy)
+    return calls
+
+
+class TestRunAssetModel:
+    def test_run_probes_a_cli_first_seen_asset(self, isolated_data_dir, sample_clip, tmp_path):
+        """The vector indexer (sentrysearch index --identity sidecar) registers
+        a clip through ensure_asset with a folder label but no metadata. The
+        metadata pass must treat that asset as unprobed, fill in duration and
+        the rest, and keep the same asset id (its Chroma chunks hash it) and
+        fingerprint."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        sub = root / "day1"
+        sub.mkdir(parents=True)
+        dest = sub / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        resolved = str(dest.resolve())
+
+        asset_id = sidecar.ensure_asset(resolved, root=root)
+        before = sidecar.get_file(resolved)
+        assert before["duration"] is None
+        assert before["folder"] == "day1"
+        assert before["fingerprint"] is not None
+
+        result = indexer_extra.run(str(root))
+
+        after = sidecar.get_file(resolved)
+        assert after["asset_id"] == asset_id
+        assert after["duration"] > 0
+        assert after["width"] > 0
+        assert after["phash"]
+        assert after["folder"] == "day1"
+        assert after["fingerprint"] == before["fingerprint"]
+        assert result == {"done": 1, "total": 1, "failed": 0}
+        assert sidecar.counts()["files"] == 1
+
+    def test_run_probes_a_bare_row_with_no_folder(self, isolated_data_dir, sample_clip, tmp_path):
+        """A bare row (registered with no root, so no folder label, and no
+        metadata) is probed and labelled, whichever pass created it."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        dest = root / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        resolved = str(dest.resolve())
+        sidecar.upsert_file(resolved)
+        assert sidecar.get_file(resolved)["folder"] is None
+
+        indexer_extra.run(str(root))
+
+        row = sidecar.get_file(resolved)
+        assert row["duration"] > 0
+        assert row["folder"] == "."
+
+    def test_run_does_not_reprobe_a_byte_identical_copy(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        """Two byte-identical files in one walk are one asset with two
+        locations: the second registration attaches to the first's asset and
+        inherits its metadata, so only ONE full probe happens, yet both paths
+        read back as fully indexed."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        a = root / "a.mp4"
+        b = root / "b.mp4"
+        a.write_bytes(sample_clip.read_bytes())
+        b.write_bytes(sample_clip.read_bytes())
+        calls = _spy_probe(monkeypatch, indexer_extra)
+
+        result = indexer_extra.run(str(root))
+
+        assert calls == [str(a)]
+        row_a = sidecar.get_file(str(a.resolve()))
+        row_b = sidecar.get_file(str(b.resolve()))
+        assert row_a["asset_id"] == row_b["asset_id"]
+        assert row_b["duration"] > 0
+        assert row_b["folder"] == "."
+        assert sidecar.counts()["files"] == 1
+        assert result == {"done": 2, "total": 2, "failed": 0}
+
+    def test_run_does_not_reprobe_a_copy_added_after_indexing(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        """A copy of an already-indexed clip that appears later costs one
+        fingerprint read on the next run, never a probe."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        a = root / "a.mp4"
+        a.write_bytes(sample_clip.read_bytes())
+        indexer_extra.run(str(root))
+
+        b = root / "copies" / "b.mp4"
+        b.parent.mkdir()
+        b.write_bytes(sample_clip.read_bytes())
+        calls = _spy_probe(monkeypatch, indexer_extra)
+
+        indexer_extra.run(str(root))
+
+        assert calls == []
+        row_b = sidecar.get_file(str(b.resolve()))
+        assert row_b["asset_id"] == sidecar.get_file(str(a.resolve()))["asset_id"]
+        assert row_b["duration"] > 0
+        assert row_b["folder"] == "copies"
+
+    def test_run_skips_a_file_under_the_size_floor_silently(
+        self, isolated_data_dir, tmp_path
+    ):
+        """A valid clip that is nonetheless smaller than the sidecar's floor
+        is never probed, registered or counted as failed; it only ticks
+        progress. (A 0-byte export or a copy in flight looks the same.)"""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        tiny = _generate_clip(root / "tiny.mp4", seconds=1, frames=25, pad=False)
+        assert tiny.stat().st_size < sidecar.MIN_FINGERPRINT_SIZE
+
+        events = []
+        result = indexer_extra.run(str(root), progress_cb=lambda **kw: events.append(kw))
+
+        assert sidecar.has_file(str(tiny.resolve())) is False
+        assert sidecar.counts()["files"] == 0
+        assert result == {"done": 1, "total": 1, "failed": 0}
+        assert [e["done"] for e in events] == [1]
+
+    def test_run_skips_a_symlink_escaping_the_root(self, isolated_data_dir, sample_clip, tmp_path):
+        """A file symlink whose target lies outside the footage root is
+        walked (it is a video file by name) but never indexed: no row under
+        either its link path or its resolved target, and no failure."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = _escaping_root(tmp_path, sample_clip)
+
+        result = indexer_extra.run(str(root))
+
+        assert result == {"done": 1, "total": 1, "failed": 0}
+        assert sidecar.has_file(str(root / "link.mp4")) is False
+        assert sidecar.has_file(str(sample_clip.resolve())) is False
+        assert sidecar.counts()["files"] == 0
+
+    def test_run_skips_a_symlinked_directory_escaping_the_root(
+        self, isolated_data_dir, sample_clip, tmp_path
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "clip.mp4").write_bytes(sample_clip.read_bytes())
+        root = tmp_path / "footage"
+        root.mkdir()
+        (root / "linked").symlink_to(outside, target_is_directory=True)
+
+        indexer_extra.run(str(root))
+
+        assert sidecar.counts()["files"] == 0
+        assert sidecar.list_paths() == []
+
+    def test_run_still_indexes_a_symlink_that_stays_inside_the_root(
+        self, isolated_data_dir, sample_clip, tmp_path
+    ):
+        """The escape rule is about where the bytes resolve, not about
+        symlinks as such: a link to a clip inside the root is a second
+        location of that clip's asset."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        real = root / "real.mp4"
+        real.write_bytes(sample_clip.read_bytes())
+        (root / "alias.mp4").symlink_to(real)
+
+        result = indexer_extra.run(str(root))
+
+        assert result == {"done": 2, "total": 2, "failed": 0}
+        assert sidecar.has_file(str(real.resolve())) is True
+        assert sidecar.counts()["files"] == 1
+
+
+class TestExtraPassesAssetModel:
+    def test_run_ocr_skips_escaping_symlink_and_tiny_file(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = _escaping_root(tmp_path, sample_clip)
+        _generate_clip(root / "tiny.mp4", seconds=1, frames=25, pad=False)
+        calls: list = []
+        monkeypatch.setattr(
+            indexer_extra, "_recognize_frame_text", _stub_recognize({0: "Nope"}, calls)
+        )
+
+        result = indexer_extra.run_ocr(str(root))
+
+        assert calls == []
+        assert result == {"done": 2, "total": 2, "failed": 0}
+        assert sidecar.list_paths() == []
+
+    def test_run_speech_skips_escaping_symlink_and_tiny_file(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = _escaping_root(tmp_path, sample_clip)
+        _generate_clip(root / "tiny.mp4", seconds=1, frames=25, pad=False)
+        fake_cls = _install_fake_whisper(monkeypatch, indexer_extra, {0: [_segment(0, 100, "no")]})
+
+        result = indexer_extra.run_speech(str(root))
+
+        assert fake_cls.instances == []
+        assert result == {"done": 2, "total": 2, "failed": 0}
+        assert sidecar.list_paths() == []
+
+    def test_run_faces_skips_escaping_symlink_and_tiny_file(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        sidecar, indexer_extra = isolated_data_dir
+        root = _escaping_root(tmp_path, sample_clip)
+        _generate_clip(root / "tiny.mp4", seconds=1, frames=25, pad=False)
+        loads: list = []
+        _install_fake_faces(monkeypatch, indexer_extra, loads=loads)
+
+        result = indexer_extra.run_faces(str(root))
+
+        assert loads == []
+        assert result == {"done": 2, "total": 2, "failed": 0}
+        assert sidecar.list_paths() == []
+
+    def test_run_ocr_registers_the_clip_before_storing_text(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        """add_segment refuses an unregistered path, so a clip the metadata
+        pass has not seen must get its asset (with the root's folder label)
+        before recognition, and its text must land on that asset."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        sub = root / "day2"
+        sub.mkdir(parents=True)
+        dest = sub / sample_clip.name
+        dest.write_bytes(sample_clip.read_bytes())
+        resolved = str(dest.resolve())
+        monkeypatch.setattr(indexer_extra, "_recognize_frame_text", _stub_recognize({0: "Aisle 4"}))
+
+        result = indexer_extra.run_ocr(str(root))
+
+        assert result["failed"] == 0
+        row = sidecar.get_file(resolved)
+        assert row["folder"] == "day2"
+        assert row["duration"] is None  # metadata is run()'s job, untouched here
+        assert row["fingerprint"] is not None
+        assert sidecar.search_segments("Aisle", source="ocr")[0]["asset_id"] == row["asset_id"]
+
+    def test_run_ocr_does_not_reocr_a_copy_of_a_done_asset(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        """A byte-identical copy attaches to an asset the OCR pass already
+        finished: the done flag is the asset's, so the copy is not recognised
+        again and its text is not stored twice."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        (root / "a.mp4").write_bytes(sample_clip.read_bytes())
+        calls: list = []
+        monkeypatch.setattr(
+            indexer_extra, "_recognize_frame_text", _stub_recognize({0: "Booth 12"}, calls)
+        )
+        indexer_extra.run_ocr(str(root))
+        first_calls = len(calls)
+
+        b = root / "b.mp4"
+        b.write_bytes(sample_clip.read_bytes())
+        result = indexer_extra.run_ocr(str(root))
+
+        assert len(calls) == first_calls
+        assert sidecar.is_ocr_done(str(b.resolve())) is True
+        assert sidecar.counts()["ocr"] == 1
+        assert result == {"done": 2, "total": 2, "failed": 0}
+
+    def test_bare_registration_never_nulls_a_known_assets_metadata(
+        self, isolated_data_dir, sample_clip, tmp_path, monkeypatch
+    ):
+        """A copy of an indexed clip reaching run_ocr before run() attaches to
+        the known asset; registering it must not wipe that asset's metadata
+        (which an upsert_file with no metadata would)."""
+        sidecar, indexer_extra = isolated_data_dir
+        root = tmp_path / "footage"
+        root.mkdir()
+        a = root / "a.mp4"
+        a.write_bytes(sample_clip.read_bytes())
+        indexer_extra.run(str(root))
+        duration = sidecar.get_file(str(a.resolve()))["duration"]
+        assert duration > 0
+
+        (root / "b.mp4").write_bytes(sample_clip.read_bytes())
+        monkeypatch.setattr(indexer_extra, "_recognize_frame_text", _stub_recognize({}))
+        indexer_extra.run_ocr(str(root))
+
+        assert sidecar.get_file(str(a.resolve()))["duration"] == duration
+        assert sidecar.get_file(str((root / "b.mp4").resolve()))["duration"] == duration

@@ -17,6 +17,31 @@ load_dotenv()  # cwd .env can override
 from .qwen_cloud_embedder import default_dashscope_embedding_model
 
 _BACKEND_CHOICES = ["gemini", "local", "qwen-cloud"]
+_IDENTITY_CHOICES = ["path", "sidecar"]
+
+_IDENTITY_FLAG_HELP = (
+    "How indexed clips are identified. path: the absolute path is the id "
+    "(standalone CLI). sidecar: ids come from the Brolly web UI's sidecar, so "
+    "a moved clip keeps its index."
+)
+
+
+def _identity_option(f):
+    """Attach the shared --identity flag to a store-touching command.
+
+    One decorator rather than a copy of the option per command, so every
+    command spells the flag, its choices and its default identically.
+    """
+    return click.option(
+        "--identity", "identity_name", type=click.Choice(_IDENTITY_CHOICES),
+        default="path", show_default=True, help=_IDENTITY_FLAG_HELP,
+    )(f)
+
+
+def _make_identity(identity_name: str, root: str | None = None):
+    from .identity import get_identity
+
+    return get_identity(identity_name, root)
 
 _MODEL_FLAG_HELP_SUFFIX = (
     " Mutually exclusive with --dashscope-model (do not pass both)."
@@ -41,6 +66,18 @@ def _fmt_time(seconds: float) -> str:
     """Format seconds as MM:SS."""
     m, s = divmod(int(seconds), 60)
     return f"{m:02d}:{s:02d}"
+
+
+def _result_label(result: dict) -> str:
+    """Short human label for a hit: the file's basename, or its asset id.
+
+    Under sidecar identity an asset whose every location is gone resolves to
+    no path at all; showing its id beats crashing on basename(None).
+    """
+    source_file = result.get("source_file")
+    if source_file:
+        return os.path.basename(source_file)
+    return str(result.get("asset_id") or "?")
 
 
 def _cache_last_clip(path: str) -> None:
@@ -393,10 +430,11 @@ def init():
               help="Enable/disable 4-bit quantization for local backend (default: auto-detect).")
 @click.option("--retry-failed", is_flag=True,
               help="Retry chunks that previously failed and were routed to the DLQ.")
+@_identity_option
 @click.option("--verbose", is_flag=True, help="Show debug info.")
 def index(directory, chunk_duration, overlap, max_duration, preprocess, target_resolution,
           target_fps, skip_still, backend, model, dashscope_model, quantize,
-          retry_failed, verbose):
+          retry_failed, identity_name, verbose):
     """Index supported video files in DIRECTORY for searching."""
     from .chunker import (
         SUPPORTED_VIDEO_EXTENSIONS,
@@ -443,16 +481,32 @@ def index(directory, chunk_duration, overlap, max_duration, preprocess, target_r
 
         if os.path.isfile(directory):
             videos = [os.path.abspath(directory)]
+            # The sidecar labels each clip's folder relative to a root; for a
+            # single file that root is the folder holding it.
+            identity_root = os.path.dirname(videos[0])
         else:
             videos = scan_directory(directory)
+            identity_root = os.path.abspath(directory)
 
         if not videos:
             supported = ", ".join(SUPPORTED_VIDEO_EXTENSIONS)
             click.echo(f"No supported video files found ({supported}).")
             return
 
-        store = SentryStore(backend=backend, model=model)
+        identity = _make_identity(identity_name, identity_root)
+        store = SentryStore(backend=backend, model=model, resolver=identity.resolve)
         dlq = DeadLetterQueue()
+
+        if identity_name == "sidecar":
+            # Chunks written before asset ids exist carry a path, not an id.
+            # Re-key them first so the fast-path skip check below finds them
+            # under their asset id instead of re-embedding every old clip.
+            import importlib
+
+            importlib.import_module("webui.sidecar").init_db()
+            migrated = store.migrate_legacy_chunks(identity.key_for)
+            if migrated:
+                click.echo(f"Migrated {migrated} legacy chunks to asset ids.")
         total_files = len(videos)
         new_files = 0
         new_chunks = 0
@@ -468,36 +522,58 @@ def index(directory, chunk_duration, overlap, max_duration, preprocess, target_r
             abs_path = os.path.abspath(video_path)
             basename = os.path.basename(video_path)
 
+            duration = None
+            try:
+                duration = _get_video_duration(abs_path)
+            except Exception:
+                # Duration probe failed: fall through and let chunk_video try
+                # again; if the file is genuinely unreadable the guard below
+                # skips just this file instead of aborting the whole run.
+                pass
+            if duration is not None and max_duration and duration > max_duration:
+                click.echo(
+                    f"  Skipping {basename}: {duration:.0f}s exceeds "
+                    f"max-duration {max_duration:.0f}s",
+                    err=True,
+                )
+                continue
+
+            # The asset key is what chunk ids and metadata hang off. It is
+            # resolved after the length check so a clip that is skipped for
+            # being too long is never registered with the sidecar, and on its
+            # own so a sidecar failure (a file it cannot stat or fingerprint)
+            # skips just this clip like any other unreadable file.
+            try:
+                key = identity.key_for(abs_path)
+            except Exception as exc:  # noqa: BLE001
+                failed_files += 1
+                click.secho(
+                    f"Skipping ({file_idx}/{total_files}): {basename} "
+                    f"(could not register: {type(exc).__name__})",
+                    fg="yellow",
+                )
+                continue
+
             # Fast path: if every expected chunk ID is already in the store,
             # skip ffmpeg splitting entirely. A mismatch (e.g. due to
             # still-frame chunks that were skipped rather than stored) falls
             # through to the normal path.
-            try:
-                duration = _get_video_duration(abs_path)
-                if max_duration and duration > max_duration:
-                    click.echo(
-                        f"  Skipping {basename}: {duration:.0f}s exceeds "
-                        f"max-duration {max_duration:.0f}s",
-                        err=True,
+            if duration is not None:
+                try:
+                    expected_spans = expected_chunk_spans(
+                        duration, chunk_duration=chunk_duration, overlap=overlap,
                     )
-                    continue
-                expected_spans = expected_chunk_spans(
-                    duration, chunk_duration=chunk_duration, overlap=overlap,
-                )
-                if expected_spans and all(
-                    store.has_chunk(store.make_chunk_id(abs_path, s))
-                    for s, _ in expected_spans
-                ):
-                    click.echo(
-                        f"Skipping ({file_idx}/{total_files}): {basename} "
-                        f"(already indexed)"
-                    )
-                    continue
-            except Exception:
-                # Duration probe failed — fall through and let chunk_video try
-                # again; if the file is genuinely unreadable the guard below
-                # skips just this file instead of aborting the whole run.
-                pass
+                    if expected_spans and all(
+                        store.has_chunk(store.make_chunk_id(key, s))
+                        for s, _ in expected_spans
+                    ):
+                        click.echo(
+                            f"Skipping ({file_idx}/{total_files}): {basename} "
+                            f"(already indexed)"
+                        )
+                        continue
+                except Exception:
+                    pass
 
             try:
                 chunks = chunk_video(abs_path, chunk_duration=chunk_duration, overlap=overlap)
@@ -524,7 +600,7 @@ def index(directory, chunk_duration, overlap, max_duration, preprocess, target_r
             files_to_cleanup = []
 
             for chunk_idx, chunk in enumerate(chunks, 1):
-                chunk_id = store.make_chunk_id(abs_path, chunk["start_time"])
+                chunk_id = store.make_chunk_id(key, chunk["start_time"])
 
                 if store.has_chunk(chunk_id):
                     if verbose:
@@ -585,6 +661,8 @@ def index(directory, chunk_duration, overlap, max_duration, preprocess, target_r
                     if embed_path != chunk["chunk_path"]:
                         files_to_cleanup.append(embed_path)
 
+                # The DLQ keeps the path: it is a human-facing list of clips
+                # to retry, and `dlq list` prints the basename.
                 embedding = _embed_with_retry(
                     embedder, embed_path,
                     {
@@ -600,7 +678,7 @@ def index(directory, chunk_duration, overlap, max_duration, preprocess, target_r
                     dlq_chunks += 1
                     continue
                 store.add_chunk(chunk_id, embedding, {
-                    "source_file": abs_path,
+                    "asset_id": key,
                     "start_time": chunk["start_time"],
                     "end_time": chunk["end_time"],
                 })
@@ -682,8 +760,10 @@ def index(directory, chunk_duration, overlap, max_duration, preprocess, target_r
 @click.option("--dedupe", "dedupe_threshold", default=None, type=float,
               help="Drop results whose cosine similarity to a higher-ranked "
                    "result exceeds this (e.g. 0.9).")
+@_identity_option
 @click.option("--verbose", is_flag=True, help="Show debug info.")
-def search(query, n_results, output_dir, trim, save_top, threshold, overlay, backend, model, dashscope_model, quantize, dedupe_threshold, verbose):
+def search(query, n_results, output_dir, trim, save_top, threshold, overlay, backend, model,
+           dashscope_model, quantize, dedupe_threshold, identity_name, verbose):
     """Search indexed footage with a natural language QUERY."""
     from .embedder import get_embedder, reset_embedder
     from .local_embedder import normalize_model_key
@@ -719,7 +799,8 @@ def search(query, n_results, output_dir, trim, save_top, threshold, overlay, bac
                 _, detected_model = detect_index()
                 model = detected_model or default_dashscope_embedding_model()
 
-        store = SentryStore(backend=backend, model=model)
+        identity = _make_identity(identity_name)
+        store = SentryStore(backend=backend, model=model, resolver=identity.resolve)
 
         if store.get_stats()["total_chunks"] == 0:
             # Check if data exists under a different model
@@ -790,7 +871,7 @@ def _present_results(results, threshold, trim, save_top, output_dir, overlay, ve
         )
 
     for i, r in enumerate(results, 1):
-        basename = os.path.basename(r["source_file"])
+        basename = _result_label(r)
         start_str = _fmt_time(r["start_time"])
         end_str = _fmt_time(r["end_time"])
         score = r["similarity_score"]
@@ -854,9 +935,10 @@ def _present_results(results, threshold, trim, save_top, output_dir, overlay, ve
 @click.option("--dedupe", "dedupe_threshold", default=None, type=float,
               help="Drop results whose cosine similarity to a higher-ranked "
                    "result exceeds this (e.g. 0.9).")
+@_identity_option
 @click.option("--verbose", is_flag=True, help="Show debug info.")
 def img(image, n_results, output_dir, trim, save_top, threshold, overlay,
-        backend, model, dashscope_model, quantize, dedupe_threshold, verbose):
+        backend, model, dashscope_model, quantize, dedupe_threshold, identity_name, verbose):
     """Search indexed footage using an IMAGE as the query."""
     from .embedder import get_embedder, reset_embedder
     from .local_embedder import normalize_model_key
@@ -887,7 +969,8 @@ def img(image, n_results, output_dir, trim, save_top, threshold, overlay,
                 _, detected_model = detect_index()
                 model = detected_model or default_dashscope_embedding_model()
 
-        store = SentryStore(backend=backend, model=model)
+        identity = _make_identity(identity_name)
+        store = SentryStore(backend=backend, model=model, resolver=identity.resolve)
 
         if store.get_stats()["total_chunks"] == 0:
             click.echo(
@@ -955,10 +1038,11 @@ def img(image, n_results, output_dir, trim, save_top, threshold, overlay,
               help="Model for local backend (default: auto-detect from index).")
 @click.option("--quantize/--no-quantize", default=None,
               help="Enable/disable 4-bit quantization for local backend.")
+@_identity_option
 @click.option("--verbose", is_flag=True, help="Show debug info.")
 def highlights(count, method, neighbors, against, against_mode, dedupe_threshold,
                exclude_baseline, trim, output_dir, overlay, backend, model,
-               quantize, verbose):
+               quantize, identity_name, verbose):
     """Surface the most anomalous clips in the indexed footage.
 
     Useful when you don't know what to search for — finds chunks whose
@@ -986,7 +1070,8 @@ def highlights(count, method, neighbors, against, against_mode, dedupe_threshold
         elif backend == "local" and model is None:
             _, model = detect_index()
 
-        store = SentryStore(backend=backend, model=model)
+        identity = _make_identity(identity_name)
+        store = SentryStore(backend=backend, model=model, resolver=identity.resolve)
         if store.get_stats()["total_chunks"] == 0:
             click.echo(
                 "No indexed footage found. "
@@ -1024,7 +1109,7 @@ def highlights(count, method, neighbors, against, against_mode, dedupe_threshold
             return
 
         for i, r in enumerate(results, 1):
-            basename = os.path.basename(r["source_file"])
+            basename = _result_label(r)
             start_str = _fmt_time(r["start_time"])
             end_str = _fmt_time(r["end_time"])
             score = r["similarity_score"]
@@ -1069,7 +1154,7 @@ def _print_shell_results(results, threshold):
     if best < threshold:
         click.secho(f"  (low confidence — best score: {best:.2f})", fg="yellow")
     for i, r in enumerate(results, 1):
-        basename = os.path.basename(r["source_file"])
+        basename = _result_label(r)
         click.echo(
             f"  #{i} [{r['similarity_score']:.2f}] {basename} "
             f"@ {_fmt_time(r['start_time'])}-{_fmt_time(r['end_time'])}"
@@ -1091,8 +1176,9 @@ def _print_shell_results(results, threshold):
               help="Number of results per query.")
 @click.option("--threshold", default=0.41, show_default=True, type=float,
               help="Minimum similarity score to consider a confident match.")
+@_identity_option
 @click.option("--verbose", is_flag=True, help="Show debug info.")
-def shell(backend, model, dashscope_model, quantize, n_results, threshold, verbose):
+def shell(backend, model, dashscope_model, quantize, n_results, threshold, identity_name, verbose):
     """Start an interactive search session that keeps the model loaded.
 
     Useful for running multiple queries back-to-back with the local
@@ -1132,7 +1218,8 @@ def shell(backend, model, dashscope_model, quantize, n_results, threshold, verbo
                 _, detected_model = detect_index()
                 model = detected_model or default_dashscope_embedding_model()
 
-        store = SentryStore(backend=backend, model=model)
+        identity = _make_identity(identity_name)
+        store = SentryStore(backend=backend, model=model, resolver=identity.resolve)
         stats = store.get_stats()
         if stats["total_chunks"] == 0:
             click.echo("No indexed footage. Run `sentrysearch index <dir>` first.")
@@ -1262,14 +1349,16 @@ def overlay(video, output):
 # -----------------------------------------------------------------------
 
 @cli.command()
-def stats():
+@_identity_option
+def stats(identity_name):
     """Print index statistics."""
     from .store import SentryStore, detect_index
 
     backend, model = detect_index()
     if backend is None:
         backend = "gemini"
-    store = SentryStore(backend=backend, model=model)
+    identity = _make_identity(identity_name)
+    store = SentryStore(backend=backend, model=model, resolver=identity.resolve)
     s = store.get_stats()
 
     if s["total_chunks"] == 0:
@@ -1298,8 +1387,9 @@ def stats():
               help="Backend to reset (auto-detected if omitted).")
 @click.option("--model", default=None,
               help="Model to reset (auto-detected if omitted). Implies --backend local.")
+@_identity_option
 @click.confirmation_option(prompt="This will delete all indexed data. Continue?")
-def reset(backend, model):
+def reset(backend, model, identity_name):
     """Delete all indexed data."""
     from .store import SentryStore, detect_index
 
@@ -1316,17 +1406,20 @@ def reset(backend, model):
         _, model = detect_index()
         model = model or default_dashscope_embedding_model()
 
-    store = SentryStore(backend=backend, model=model)
+    identity = _make_identity(identity_name)
+    store = SentryStore(backend=backend, model=model, resolver=identity.resolve)
     s = store.get_stats()
 
     if s["total_chunks"] == 0:
         click.echo("Index is already empty.")
         return
 
-    for f in s["source_files"]:
-        store.remove_file(f)
+    # Iterate ids, not resolved paths: an asset the identity cannot resolve
+    # to a path (a moved clip) must still be cleared.
+    for asset_id in s["assets"]:
+        store.remove_asset(asset_id)
 
-    click.echo(f"Removed {s['total_chunks']} chunks from {s['unique_source_files']} files.")
+    click.echo(f"Removed {s['total_chunks']} chunks from {s['unique_assets']} files.")
 
 
 # -----------------------------------------------------------------------
@@ -1339,10 +1432,12 @@ def reset(backend, model):
               help="Backend to remove from (auto-detected if omitted).")
 @click.option("--model", default=None,
               help="Model to remove from (auto-detected if omitted). Implies --backend local.")
-def remove(files, backend, model):
+@_identity_option
+def remove(files, backend, model, identity_name):
     """Remove specific files from the index.
 
-    Accepts full paths or substrings that match indexed file paths.
+    Accepts full paths or substrings that match indexed file paths (or, with
+    --identity sidecar, asset ids).
     """
     from .store import SentryStore, detect_index
 
@@ -1359,23 +1454,33 @@ def remove(files, backend, model):
         _, model = detect_index()
         model = model or default_dashscope_embedding_model()
 
-    store = SentryStore(backend=backend, model=model)
+    identity = _make_identity(identity_name)
+    store = SentryStore(backend=backend, model=model, resolver=identity.resolve)
     s = store.get_stats()
 
     if s["total_chunks"] == 0:
         click.echo("Index is empty.")
         return
 
+    # Each asset is shown by its path when the identity can resolve one, and
+    # by its id otherwise, so a moved clip can still be named and removed.
+    labels = {
+        asset_id: store.resolve(asset_id) or asset_id for asset_id in s["assets"]
+    }
+
     total_removed = 0
     for pattern in files:
-        # Match against indexed source files (substring match)
-        matches = [f for f in s["source_files"] if pattern in f]
+        # Substring match against the path or the id.
+        matches = [
+            asset_id for asset_id, label in labels.items()
+            if pattern in label or pattern in asset_id
+        ]
         if not matches:
             click.echo(f"No indexed files matching '{pattern}'")
             continue
-        for source_file in matches:
-            removed = store.remove_file(source_file)
-            click.echo(f"Removed {removed} chunks from {source_file}")
+        for asset_id in matches:
+            removed = store.remove_asset(asset_id)
+            click.echo(f"Removed {removed} chunks from {labels[asset_id]}")
             total_removed += removed
 
     if total_removed:
@@ -1430,3 +1535,7 @@ def dlq_clear():
     q = DeadLetterQueue()
     count = q.clear()
     click.echo(f"Cleared {count} DLQ entries.")
+
+
+if __name__ == "__main__":
+    cli()

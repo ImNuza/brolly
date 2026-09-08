@@ -1,36 +1,41 @@
-"""Reconnect indexed clips to files that were renamed or moved on disk.
+"""Reconnect legacy clips (no content fingerprint) to files that moved.
 
-Everything Brolly derives -- scene vectors, OCR/speech segments, face
-detections, favorites, collection memberships -- is keyed by a clip's
-absolute file path. Renaming a folder (or a file) therefore used to orphan
-every clip inside it: the old paths became prunable ghosts and the new paths
-were re-processed from scratch, hours of embedding work redone and every
-favorite lost. This module fixes that by matching the vanished paths to
-not-yet-indexed files on disk and re-pointing the records instead.
+Under the asset model a move is normally proven by content fingerprint and
+handled by webui.reconcile: the moved file turns up with a fingerprint the
+sidecar already knows, so its location row is re-pointed and nothing else
+changes. That proof needs a fingerprint on the asset, and some assets have
+none: rows migrated from an index built before fingerprints existed, and
+clips registered while their drive was unplugged. When such a clip's file
+vanishes, reconcile can flag the location missing but has nothing to match
+the new file against. This module is the fallback for exactly those rows.
+It matches on the metadata the original index DID record (duration, frame
+size, perceptual hash, capture date) by probing the unindexed files on disk,
+and on a match re-points the location with sidecar.relocate. Assets, their
+derived data, and the vector store are never touched: a location is a path,
+and only the path changes.
 
-Matching is deliberately conservative -- a wrong relink (attaching one clip's
+Matching is deliberately conservative. A wrong relink (attaching one clip's
 embeddings to a different clip) is worse than falling back to a re-index, so
-anything ambiguous is skipped and left to the existing prune + re-index:
+anything ambiguous is skipped and the row stays flagged missing:
 
-1. Case pass: a path that differs only by letter case AND provably names the
-   same file on disk (os.path.samefile) is a Finder case-rename; relink
-   directly. On the case-insensitive filesystems Macs ship with, the old
-   path still resolves, so these never look "missing" and would otherwise
-   quietly index twice.
-2. Same name elsewhere (folder renamed/moved): candidates share the missing
-   file's basename; content must agree -- duration within tolerance, same
+1. Same name elsewhere (folder renamed or moved): candidates share the
+   missing file's basename; content must agree on duration within tolerance,
    frame dimensions, and matching perceptual hash (or, when either side has
    no hash, matching capture date).
-3. Renamed in place (single file renamed): candidates sit in the missing
+2. Renamed in place (single file renamed): candidates sit in the missing
    file's own folder under a different name; content must agree on the
-   strict rule only (duration + dimensions + non-empty perceptual hash) --
-   without the name anchoring the match, the weaker capture-date fallback
+   strict rule only (duration, dimensions, and a non-empty perceptual hash).
+   Without the name anchoring the match, the weaker capture-date fallback
    could pair two takes shot in the same second.
 
 A candidate may satisfy at most one missing clip and vice versa, checked
 globally across every root; any many-to-one crowd is dropped whole. Probing
-a candidate uses the exact probe the indexer used to fingerprint the clip
-originally, so equal inputs produce equal fingerprints.
+a candidate uses the exact probe the indexer used originally, so equal
+inputs produce equal metadata.
+
+Case-only renames are no longer handled here: reconcile's discovery step
+folds a re-spelled path onto its existing location (D10) once step 1 has
+backfilled the fingerprint, which it does for any present file.
 """
 
 from __future__ import annotations
@@ -50,21 +55,30 @@ _DURATION_TOLERANCE = 0.05
 
 
 def find_unindexed_files(roots: list[Path]) -> list[Path]:
-    """On-disk video files under *roots* that have no library row yet.
+    """On-disk video files under *roots* that have no location row yet.
 
     These are the only legal relink targets: a file already in the library
-    belongs to some other clip. Deliberately ignores the skip-long-videos
-    limit -- a force-added long clip that was renamed must still be findable,
-    and merely *matching* a long file costs nothing."""
+    belongs to some other clip. A file whose resolved path escapes every
+    root (a symlink pointing out of the tree) is skipped, as reconcile's
+    walk skips it (D25). Deliberately ignores the skip-long-videos limit: a
+    force-added long clip that was renamed must still be findable, and
+    merely matching a long file costs nothing."""
     out: list[Path] = []
+    resolved_roots = [Path(r).resolve() for r in roots]
     for root in roots:
         try:
             for p in _iter_video_files(root):
+                try:
+                    real = p.resolve()
+                except OSError:
+                    continue
+                if _covering_root(real, resolved_roots) is None:
+                    continue
                 if not sidecar.has_file(str(p)):
                     out.append(p)
         except OSError:
-            # An unreadable root contributes no candidates; the prune side
-            # has its own guards for that state.
+            # An unreadable root contributes no candidates; reconcile's
+            # offline-drive rule keeps its rows untouched too.
             continue
     return out
 
@@ -83,7 +97,7 @@ def _fingerprints_match(row: dict, meta: dict, *, allow_date_fallback: bool) -> 
     """Whether a library row and a probed candidate describe the same file.
 
     Duration and frame size must always agree. Identity then needs the
-    perceptual hash equal -- and non-empty on BOTH sides, since the probe
+    perceptual hash equal, and non-empty on BOTH sides, since the probe
     returns "" when it cannot extract a frame and ""=="" would match any two
     unprobeable files. With a hash missing on either side, the capture date
     stands in (when *allow_date_fallback*), which a rename never changes.
@@ -107,26 +121,38 @@ def _fingerprints_match(row: dict, meta: dict, *, allow_date_fallback: bool) -> 
     return bool(row_date) and row_date == meta_date
 
 
-def _relink_one(store, missing: str, target: Path, roots: list[Path]) -> str | None:
-    """Re-point one clip and return its new folder label (None on failure)."""
+def _relink_one(missing: str, target: Path, roots: list[Path]) -> tuple[bool, str | None]:
+    """Re-point one location; return (moved, new folder label).
+
+    moved is False, with nothing written, when the target already belongs
+    to a different asset (relocate refuses to fuse two identities) or when
+    the missing row vanished meanwhile; the caller then leaves the clip
+    alone. On success the row's stat columns are refreshed and its missing
+    flag cleared, since the file is demonstrably here.
+    """
     root = _covering_root(target, roots)
     folder = _folder_for(target, root) if root is not None else None
-    sidecar.rename_file(missing, str(target), folder)
-    if store is not None:
-        try:
-            store.rename_file(missing, str(target))
-        except Exception:  # noqa: BLE001 - vectors best-effort; sidecar moved
-            pass
-    return folder
+    try:
+        moved = sidecar.relocate(missing, str(target), folder)
+    except ValueError:
+        return False, None
+    if not moved:
+        return False, None
+    st = sidecar.stat_location(str(target))
+    if st is not None:
+        sidecar.mark_present(str(target), **st)
+    return True, folder
 
 
 def _log_relinked(pairs: list[tuple[str, str]]) -> None:
     """Append old -> new lines to relink.log next to the sidecar DB, so a
-    wrong match is diagnosable and reversible by hand. Best-effort."""
+    wrong match is diagnosable and reversible by hand. The file is created
+    owner-only (D25): it lists the user's footage paths. Best-effort."""
     try:
         log = sidecar.data_dir() / "relink.log"
         stamp = datetime.now().isoformat(timespec="seconds")
-        with log.open("a", encoding="utf-8") as fh:
+        fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
             for old, new in pairs:
                 fh.write(f"{stamp}\t{old}\t->\t{new}\n")
     except Exception:  # noqa: BLE001 - logging must never block the relink
@@ -140,22 +166,28 @@ def relink_moved_files(
     file_gone,
     progress_cb=None,
 ) -> int:
-    """Match library clips whose file vanished to unindexed files on disk and
-    re-point every record, preserving all derived data. Returns how many
+    """Match legacy clips (asset without a fingerprint) whose file vanished
+    to unindexed files on disk and re-point their location. Returns how many
     clips were reconnected.
 
-    *file_gone* is the caller's proof-of-absence predicate (the same one the
-    prune uses), so relink and prune can never disagree about what counts as
-    missing. *progress_cb(done, total)* reports matching progress.
+    *store* is accepted for call-site compatibility and ignored: a move
+    never touches the vector store under the asset model (chunk ids derive
+    from the asset id, not the path). *file_gone* is the caller's
+    proof-of-absence predicate (the same one reconcile uses), so relink and
+    reconcile can never disagree about what counts as missing.
+    *progress_cb(done, total)* reports matching progress.
 
-    Only clips under one of *roots* may relink -- callers pass the connected,
+    Only clips under one of *roots* may relink; callers pass the connected,
     provably readable roots. A clip on an unplugged or unreadable drive looks
     exactly like a missing file, and "relinking" it onto a same-content copy
     under another root would strand the real file's records when the drive
-    returns; those clips are left strictly alone, like the prune leaves them.
+    returns; those clips are left strictly alone. Clips whose asset HAS a
+    fingerprint are left alone too: reconcile proves their moves by content,
+    and a metadata guess must never override that.
     """
+    del store  # see docstring: kept only so existing call sites need no edit
     missing = [
-        p for p in sidecar.list_paths()
+        p for p in sidecar.files_missing_fingerprint()
         if _covering_root(Path(p), roots) is not None and file_gone(p)
     ]
     candidates = find_unindexed_files(roots)
@@ -181,41 +213,9 @@ def relink_moved_files(
                 folder_map.pop(old_row_folder, None)
                 poisoned_labels.add(old_row_folder)
 
-    # --- Case pass: same file, different letter case ----------------------
-    # A case-only rename never shows up in *missing*: on the case-insensitive
-    # volumes Macs ship with, the old spelling still resolves. It shows up on
-    # the OTHER side instead -- the on-disk spelling is a "new" unindexed
-    # file. So walk the candidates, and when one casefolds onto a library
-    # path AND provably names the same file on disk (same inode), adopt the
-    # on-disk spelling. On a case-sensitive volume two genuinely different
-    # files fail the samefile proof and are left alone.
-    db_by_casefold: dict[str, str] = {}
-    for p in sidecar.list_paths():
-        db_by_casefold.setdefault(p.casefold(), p)
-    taken: set[str] = set()
-    for cand in candidates:
-        db_path = db_by_casefold.get(str(cand).casefold())
-        if db_path is None or db_path == str(cand):
-            continue
-        try:
-            same = os.path.samefile(db_path, str(cand))
-        except OSError:
-            same = False
-        if not same:
-            continue
-        row = sidecar.get_file(db_path) or {}
-        folder_map_rows[db_path] = row.get("folder") or ""
-        new_folder = _relink_one(store, db_path, cand, roots)
-        _note(db_path, cand, new_folder)
-        taken.add(str(cand))
-
-    still_missing = [m for m in missing if not any(m == old for old, _ in relinked)]
-
-    # --- Content passes ----------------------------------------------------
-    pool = [c for c in candidates if str(c) not in taken]
     by_basename: dict[str, list[Path]] = {}
     by_parent: dict[str, list[Path]] = {}
-    for c in pool:
+    for c in candidates:
         by_basename.setdefault(c.name.casefold(), []).append(c)
         by_parent.setdefault(str(c.parent), []).append(c)
 
@@ -231,8 +231,8 @@ def relink_moved_files(
         return probes[key]
 
     proposals: dict[str, list[Path]] = {}
-    total = len(still_missing)
-    for done, m in enumerate(still_missing, 1):
+    total = len(missing)
+    for done, m in enumerate(missing, 1):
         if progress_cb is not None:
             progress_cb(done, total)
         row = sidecar.get_file(m)
@@ -256,7 +256,7 @@ def relink_moved_files(
             proposals[m] = matched
 
     # Global 1:1 uniqueness: a candidate claimed by two missing clips (or a
-    # clip matching two candidates) is ambiguous -- relinking a guess would
+    # clip matching two candidates) is ambiguous. Relinking a guess would
     # attach one clip's history to another's file, so drop the whole crowd.
     claims: dict[str, int] = {}
     for matched in proposals.values():
@@ -266,8 +266,9 @@ def relink_moved_files(
         if len(matched) != 1 or claims[str(matched[0])] != 1:
             continue
         target = matched[0]
-        new_folder = _relink_one(store, m, target, roots)
-        _note(m, target, new_folder)
+        moved, new_folder = _relink_one(m, target, roots)
+        if moved:
+            _note(m, target, new_folder)
 
     if folder_map:
         try:
