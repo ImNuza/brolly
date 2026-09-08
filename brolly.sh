@@ -10,7 +10,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE"
 
 # Load config if present (defines BROLL_FOOTAGE, BROLL_MODEL, BROLL_PORT).
-if [ -f "$HERE/brolly.conf" ]; then . "$HERE/brolly.conf"; fi
+CONF="${BROLL_CONF:-$HERE/brolly.conf}"
+if [ -f "$CONF" ]; then . "$CONF"; fi
 
 MODEL="${BROLL_MODEL:-qwen2b}"
 PORT="${BROLL_PORT:-8756}"
@@ -78,17 +79,22 @@ case "${1:-help}" in
       exit 1
     fi
     echo "Indexing $FOOTAGE with model $MODEL (first run downloads the model)..."
-    "$UV" run --extra local --extra webui sentrysearch index "$FOOTAGE" --model "$MODEL"
+    # --identity sidecar: chunks are keyed by the asset id the web UI's SQLite
+    # sidecar issues for each clip's bytes (not by path), so a clip that is
+    # later renamed or moved keeps its vectors and never re-embeds.
+    "$UV" run --extra local --extra webui sentrysearch index "$FOOTAGE" --model "$MODEL" --identity sidecar
     echo "Recording clip metadata, on-screen text, transcripts, and faces..."
     "$UV" run --extra local --extra webui python -m webui.indexer_extra "$FOOTAGE"
     ;;
-  start)
+  start|serve)
     ensure_uv
     export_model_cache
     export BROLL_MODEL="$MODEL"
     if [ -n "${BROLL_FOOTAGE:-}" ]; then export BROLL_FOOTAGE; fi
     echo "Starting Brolly at http://localhost:$PORT (Ctrl+C to stop)..."
-    ( until curl -sf "http://127.0.0.1:$PORT/api/status" >/dev/null 2>&1; do sleep 1; done; open "http://localhost:$PORT" ) &
+    if [ "$1" = "start" ]; then
+      ( until curl -sf "http://127.0.0.1:$PORT/api/status" >/dev/null 2>&1; do sleep 1; done; open "http://localhost:$PORT" ) &
+    fi
     # `python -m uvicorn` (not the bare `uvicorn` script): uv guarantees
     # `python` is this project's venv interpreter, so a venv that is missing
     # uvicorn fails loudly instead of silently falling back to a system
@@ -102,5 +108,6 @@ case "${1:-help}" in
     echo "  ./brolly.sh setup            One-time: install uv, Python 3.12, ffmpeg, and dependencies"
     echo "  ./brolly.sh index [FOLDER]   Index footage (uses brolly.conf if FOLDER is omitted)"
     echo "  ./brolly.sh start            Launch the web UI and open the browser"
+    echo "  ./brolly.sh serve            Run the local engine without opening a browser"
     ;;
 esac

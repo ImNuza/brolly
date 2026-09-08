@@ -79,7 +79,16 @@ class FakeStore:
         self.renamed_files: list[tuple[str, str]] = []
 
     def search(self, query_embedding: list[float], n_results: int = 5) -> list[dict]:
-        return self._hits[:n_results]
+        from webui import sidecar
+        return [dict(h, asset_id=sidecar.asset_for_path(h["source_file"]) or h["source_file"])
+                for h in self._hits[:n_results]]
+
+    def remove_asset(self, asset_id: str) -> int:
+        self.removed_files.append(asset_id)
+        return 1
+
+    def migrate_legacy_chunks(self, key_for) -> int:
+        return 0
 
     def remove_file(self, source_file: str) -> int:
         self.removed_files.append(source_file)
@@ -92,10 +101,14 @@ class FakeStore:
         return 1
 
     def get_chunk_embedding(self, source_file: str, start_time: float) -> list[float] | None:
-        return self._chunk_embeddings.get((source_file, start_time))
+        from webui import sidecar
+        path = sidecar.primary_path(source_file) or source_file
+        return self._chunk_embeddings.get((path, start_time))
 
     def get_stats(self) -> dict:
+        from webui import sidecar
         return {
+            "asset_ids": [sidecar.asset_for_path(p) or p for p in self._source_files],
             "total_chunks": len(self._source_files),
             "unique_source_files": len(self._source_files),
             "source_files": self._source_files,
@@ -129,6 +142,16 @@ def isolated_data_dir(tmp_path, monkeypatch):
 
     importlib.reload(sidecar)
     sidecar.init_db()
+    # Legacy API tests seed analysis directly. Under asset identity every
+    # analysis row needs a registered owner; registering alone deliberately
+    # does NOT supply duration/resolution metadata to the filter tests.
+    for name in ("add_segment", "add_face"):
+        original = getattr(sidecar, name)
+        def seed_analysis(file, *args, _original=original, **kwargs):
+            if sidecar.asset_for_path(file) is None:
+                sidecar.ensure_asset(file)
+            return _original(file, *args, **kwargs)
+        monkeypatch.setattr(sidecar, name, seed_analysis)
     return sidecar
 
 
@@ -189,7 +212,7 @@ def config_file(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def app_module(isolated_data_dir, footage_root, export_root, cache_root, config_file):
+def app_module(isolated_data_dir, footage_root, export_root, cache_root, config_file, monkeypatch):
     """Reload webui.app after sidecar is reloaded, so app's own `from webui
     import sidecar` binding points at the same reloaded module instance.
     Also depends on footage_root, export_root, cache_root, and config_file so
@@ -200,6 +223,10 @@ def app_module(isolated_data_dir, footage_root, export_root, cache_root, config_
     from webui import app as app_module
 
     importlib.reload(app_module)
+    # /videos is a synthetic OFFLINE drive used by the pre-identity contract
+    # tests. Real filesystem availability tests use footage_root instead.
+    original_rank = app_module._location_rank
+    monkeypatch.setattr(app_module, "_location_rank", lambda p: 1 if p.startswith("/videos/") else original_rank(p))
     return app_module
 
 
@@ -767,6 +794,7 @@ class TestApiFootageRemove:
         store = FakeStore([])
         monkeypatch.setattr(app_module.state, "store", store)
 
+        removed_ids = {sidecar.asset_for_path(str(p)) for p in (gone1, gone2)}
         resp = client.post("/api/footage/remove", json={"path": str(footage_root)})
 
         assert resp.status_code == 200
@@ -782,7 +810,7 @@ class TestApiFootageRemove:
         assert sidecar.get_file(str(gone2)) is None
         assert sidecar.get_file(str(kept)) is not None
         # The store was asked to drop exactly the removed folder's vectors.
-        assert set(store.removed_files) == {str(gone1), str(gone2)}
+        assert set(store.removed_files) == removed_ids
 
     def test_remove_returns_zero_when_folder_has_no_clips(
         self, app_module, isolated_data_dir, footage_root, tmp_path, client, monkeypatch
@@ -912,9 +940,8 @@ class TestApiSearchAvailability:
 
         resp = client.get("/api/search", params={"q": "q"})
 
-        result = resp.json()["results"][0]
-        assert result["file"] == str(missing)
-        assert result["available"] is False
+        assert resp.json()["results"] == []  # moved assets hide, analysis is retained
+        assert sidecar.asset_for_path(str(missing)) is not None
 
     def test_missing_reason_moved_when_root_connected(
         self, app_module, isolated_data_dir, footage_root, client, monkeypatch
@@ -927,10 +954,8 @@ class TestApiSearchAvailability:
         sidecar.upsert_file(str(gone), folder=".", duration=3.0)
         _install_fakes(app_module, monkeypatch, [_hit(str(gone), 0.0, 3.0, 0.9)])
 
-        result = client.get("/api/search", params={"q": "q"}).json()["results"][0]
-
-        assert result["available"] is False
-        assert result["missing"] == "moved"
+        assert client.get("/api/search", params={"q": "q"}).json()["results"] == []
+        assert sidecar.asset_for_path(str(gone)) is not None
 
     def test_missing_reason_offline_when_root_disconnected(
         self, app_module, isolated_data_dir, tmp_path, client, monkeypatch
@@ -951,8 +976,8 @@ class TestApiSearchAvailability:
         assert result["missing"] == "offline"
 
 
-class TestPruneMissingFiles:
-    def test_prunes_moved_clip_under_connected_root(
+class TestStartupRetention:
+    def test_marks_moved_clip_without_deleting_index(
         self, app_module, isolated_data_dir, footage_root, monkeypatch
     ):
         """A clip whose file is gone while its folder is connected is dropped
@@ -969,13 +994,13 @@ class TestPruneMissingFiles:
         store = FakeStore([])
         monkeypatch.setattr(app_module.state, "store", store)
 
-        pruned = app_module._prune_missing_files()
+        app_module._reconcile_at_startup()
 
-        assert pruned == 1
-        assert store.removed_files == [str(ghost)]
+        assert store.removed_files == []
+        assert sidecar.missing_locations()[0]["path"] == str(ghost)
         remaining = set(sidecar.list_paths())
         assert str(real) in remaining
-        assert str(ghost) not in remaining
+        assert str(ghost) in remaining
 
     def test_keeps_clips_on_a_disconnected_drive(
         self, app_module, isolated_data_dir, tmp_path, monkeypatch
@@ -993,9 +1018,8 @@ class TestPruneMissingFiles:
         store = FakeStore([])
         monkeypatch.setattr(app_module.state, "store", store)
 
-        pruned = app_module._prune_missing_files()
+        app_module._reconcile_at_startup()
 
-        assert pruned == 0
         assert store.removed_files == []
         assert str(clip) in set(sidecar.list_paths())
 
@@ -1019,9 +1043,8 @@ class TestPruneMissingFiles:
         store = FakeStore([])
         monkeypatch.setattr(app_module.state, "store", store)
 
-        pruned = app_module._prune_missing_files()
+        app_module._reconcile_at_startup()
 
-        assert pruned == 0
         assert store.removed_files == []
         assert len(set(sidecar.list_paths())) == 4  # nothing dropped
 
@@ -1041,9 +1064,8 @@ class TestPruneMissingFiles:
         store = FakeStore([])
         monkeypatch.setattr(app_module.state, "store", store)
 
-        pruned = app_module._prune_missing_files()
+        app_module._reconcile_at_startup()
 
-        assert pruned == 0
         assert store.removed_files == []
         assert str(ghost) in set(sidecar.list_paths())
 
@@ -1062,9 +1084,8 @@ class TestPruneMissingFiles:
         store = FakeStore([])
         monkeypatch.setattr(app_module.state, "store", store)
 
-        pruned = app_module._prune_missing_files()
+        app_module._reconcile_at_startup()
 
-        assert pruned == 0
         assert store.removed_files == []
         assert str(link) in set(sidecar.list_paths())
 
@@ -1183,7 +1204,7 @@ class TestApiSearchDefaultBehaviorUnchanged:
         result = data["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
-            "ranges", "available", "missing",
+            "ranges", "available", "missing", "asset_id", "locations",
         }
         assert result["file"] == "/videos/a.mp4"
         assert result["filename"] == "a.mp4"
@@ -2081,7 +2102,7 @@ class TestApiSearchImage:
         result = data["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
-            "ranges", "available", "missing",
+            "ranges", "available", "missing", "asset_id", "locations",
         }
         assert result["file"] == "/videos/a.mp4"
         assert result["score"] == 0.77
@@ -2302,7 +2323,7 @@ class TestApiSimilar:
         result = resp.json()["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
-            "ranges", "available", "missing",
+            "ranges", "available", "missing", "asset_id", "locations",
         }
 
     def test_query_field_notes_it_is_a_similarity_search(
@@ -2436,7 +2457,7 @@ class TestApiHighlights:
         result = data["results"][0]
         assert set(result.keys()) == {
             "file", "filename", "start", "end", "duration", "score", "thumb", "preview",
-            "ranges", "available", "missing",
+            "ranges", "available", "missing", "asset_id", "locations",
         }
         assert result["file"] == "/videos/a.mp4"
         assert result["filename"] == "a.mp4"
@@ -2514,7 +2535,7 @@ class TestApiHighlights:
         resp = client.get("/api/highlights")
 
         assert resp.status_code == 200
-        assert fake_rank.calls[0]["source_files"] is None
+        assert fake_rank.calls[0]["asset_ids"] is None
 
     def test_empty_folder_param_treated_as_whole_library(
         self, app_module, isolated_data_dir, client, monkeypatch
@@ -2529,7 +2550,7 @@ class TestApiHighlights:
         resp = client.get("/api/highlights", params={"folder": ""})
 
         assert resp.status_code == 200
-        assert fake_rank.calls[0]["source_files"] is None
+        assert fake_rank.calls[0]["asset_ids"] is None
 
     def test_folder_scope_restricts_source_files_to_in_scope_clips(
         self, app_module, isolated_data_dir, client, monkeypatch
@@ -2556,8 +2577,8 @@ class TestApiHighlights:
         resp = client.get("/api/highlights", params={"folder": "shoot-a"})
 
         assert resp.status_code == 200
-        passed = fake_rank.calls[0]["source_files"]
-        assert passed == {"/videos/shoot-a/a1.mp4", "/videos/shoot-a/day1/a2.mp4"}
+        passed = fake_rank.calls[0]["asset_ids"]
+        assert passed == {sidecar.asset_for_path(p) for p in ("/videos/shoot-a/a1.mp4", "/videos/shoot-a/day1/a2.mp4")}
 
     def test_folder_scope_ignores_source_file_missing_sidecar_row(
         self, app_module, isolated_data_dir, client, monkeypatch
@@ -2582,7 +2603,7 @@ class TestApiHighlights:
         resp = client.get("/api/highlights", params={"folder": "shoot-a"})
 
         assert resp.status_code == 200
-        assert fake_rank.calls[0]["source_files"] == {"/videos/shoot-a/known.mp4"}
+        assert fake_rank.calls[0]["asset_ids"] == {sidecar.asset_for_path("/videos/shoot-a/known.mp4")}
 
     def test_folder_with_no_matches_returns_empty(
         self, app_module, isolated_data_dir, client, monkeypatch
@@ -2601,7 +2622,7 @@ class TestApiHighlights:
 
         assert resp.status_code == 200
         assert resp.json() == {"results": []}
-        assert fake_rank.calls[0]["source_files"] == set()
+        assert fake_rank.calls[0]["asset_ids"] == set()
 
     def test_invalid_method_returns_422_and_does_not_call_rank_highlights(
         self, app_module, isolated_data_dir, client, monkeypatch
@@ -3808,6 +3829,7 @@ class TestApiCollectionsCreateAndList:
     def test_list_includes_member_count(self, app_module, isolated_data_dir, client):
         sidecar = isolated_data_dir
         collection_id = sidecar.create_collection("My Picks")
+        sidecar.ensure_asset("/videos/a.mp4")
         sidecar.add_to_collection(collection_id, "/videos/a.mp4")
 
         resp = client.get("/api/collections")
@@ -3836,6 +3858,7 @@ class TestApiCollectionsDelete:
     def test_delete_removes_its_members(self, app_module, isolated_data_dir, client):
         sidecar = isolated_data_dir
         collection_id = sidecar.create_collection("My Picks")
+        sidecar.ensure_asset("/videos/a.mp4")
         sidecar.add_to_collection(collection_id, "/videos/a.mp4")
 
         client.delete(f"/api/collections/{collection_id}")
@@ -5468,7 +5491,7 @@ class TestApiFacesOverview:
 
         client.get("/api/faces_overview")
 
-        assert sidecar.counts()["files"] == 0
+        assert sidecar.counts()["files"] == 1  # registered by the analysis fixture, not browsing
         assert sidecar.face_counts() == {"faces": 1, "persons": 0}
 
 
@@ -6361,7 +6384,7 @@ def test_run_reindex_unloads_resident_model_before_indexing(monkeypatch, tmp_pat
     monkeypatch.setattr(webui_app, "SentryStore", lambda *a, **k: MagicMock())
     # The heal stage is covered by its own tests below; stub it so this reindex
     # test never scans the real footage roots or reads the real sidecar.
-    monkeypatch.setattr(webui_app.heal, "heal_moves", _stub_heal_moves)
+    monkeypatch.setattr(webui_app, "_reconcile_library", _stub_heal_moves)
 
     # A subprocess that exits nonzero so the metadata/ocr/speech/faces stages
     # are skipped, keeping the test fast and offline.
@@ -6397,7 +6420,7 @@ def test_run_reindex_reopens_store_so_new_vectors_are_visible(monkeypatch, tmp_p
     # The heal stage is covered by its own tests below; stub it (state.store is
     # a live mock here, so the real heal would otherwise run) to keep this test
     # hermetic.
-    monkeypatch.setattr(webui_app.heal, "heal_moves", _stub_heal_moves)
+    monkeypatch.setattr(webui_app, "_reconcile_library", _stub_heal_moves)
 
     fake_proc = MagicMock()
     fake_proc.stdout = iter([])
@@ -6430,7 +6453,7 @@ def test_run_reindex_runs_enrichment_when_one_folder_fails(monkeypatch, tmp_path
     monkeypatch.setattr(webui_app, "SentryStore", lambda *a, **k: MagicMock())
     # Heal has its own tests below; stub it so this one only exercises the
     # enrichment-gating behavior it is about.
-    monkeypatch.setattr(webui_app.heal, "heal_moves", _stub_heal_moves)
+    monkeypatch.setattr(webui_app, "_reconcile_library", _stub_heal_moves)
 
     # First folder succeeds, second fails.
     returncodes = iter([0, 1])
@@ -6476,7 +6499,7 @@ def test_run_reindex_reports_error_when_no_folder_connected(monkeypatch, tmp_pat
     monkeypatch.setattr(webui_app, "SentryStore", lambda *a, **k: MagicMock())
     # Heal has its own tests below; stub it here (it is not what this test is
     # about, and with no connected folders it would no-op anyway).
-    monkeypatch.setattr(webui_app.heal, "heal_moves", _stub_heal_moves)
+    monkeypatch.setattr(webui_app, "_reconcile_library", _stub_heal_moves)
 
     def boom(*a, **k):
         raise AssertionError("the indexer must not run with no connected folders")
@@ -6510,139 +6533,34 @@ def _reindex_heal_harness(monkeypatch, webui_app, tmp_path, *, store):
         monkeypatch.setattr(webui_app, stage, lambda: None)
 
 
-def test_run_reindex_heals_moves_before_the_vector_stage(monkeypatch, tmp_path):
-    """The heal stage runs BEFORE the vector pass, so a moved clip is re-keyed
-    in place instead of re-embedded as new; its summary counts land in
-    reindex_status["heal"] in the agreed shape for /api/status to carry."""
+@pytest.mark.parametrize("failure,with_store", [(False, True), (True, True), (False, False), (True, False)])
+def test_reindex_reconciles_before_vectors_and_refreshes_summary(monkeypatch, tmp_path, failure, with_store):
+    """Reconciliation replaced heal, and must run even before vectors exist."""
     from unittest.mock import MagicMock
     from webui import app as webui_app
 
-    _reindex_heal_harness(monkeypatch, webui_app, tmp_path, store=MagicMock())
-
+    _reindex_heal_harness(monkeypatch, webui_app, tmp_path, store=MagicMock() if with_store else None)
     order = []
-
-    def fake_heal(store, sidecar, roots, progress_cb=None):
-        order.append("heal")
-        return {
-            "healed": [{"old": "/a.mp4", "new": "/b.mp4"}, {"old": "/c.mp4", "new": "/d.mp4"}],
-            "ambiguous": [{"old": "/e.mp4", "candidates": ["/f.mp4", "/g.mp4"]}],
-            "vanished_unmatched": ["/h.mp4"],
-            "scanned_candidates": 7,
-            "errors": [],
-        }
-    monkeypatch.setattr(webui_app.heal, "heal_moves", fake_heal)
-
-    def fake_popen(*a, **k):
+    def reconcile(**kwargs):
+        order.append("reconcile")
+        if failure:
+            raise RuntimeError("simulated unreadable folder")
+        return {"rediscovered": [{"old": "/old", "new": "/new"}]}
+    monkeypatch.setattr(webui_app, "_reconcile_library", reconcile)
+    monkeypatch.setattr(webui_app.relink, "relink_moved_files", lambda *a, **kw: 0)
+    def popen(*args, **kw):
         order.append("vectors")
         proc = MagicMock()
         proc.stdout = iter([])
         proc.returncode = 0
         return proc
-    monkeypatch.setattr(webui_app.subprocess, "Popen", fake_popen)
-
-    try:
-        webui_app._run_reindex()
-
-        # Heal ran first, then the vector pass (the whole point of the ordering).
-        assert order and order[0] == "heal"
-        assert "vectors" in order
-        assert order.index("heal") < order.index("vectors")
-        # Counts are stored in the agreed shape (list lengths, not the lists).
-        assert webui_app.state.reindex_status["heal"] == {
-            "healed": 2, "ambiguous": 1, "vanished_unmatched": 1, "errors": 0,
-        }
-    finally:
-        webui_app.state.reindex_status.pop("heal", None)
-
-
-def test_run_reindex_survives_a_heal_failure(monkeypatch, tmp_path):
-    """A heal exception must not abort the reindex: the vector and enrichment
-    passes still run, the run finishes "done", and no heal summary is left."""
-    from unittest.mock import MagicMock
-    from webui import app as webui_app
-
-    # Isolate the sidecar the relocate/relink/prune passes read, so an empty tmp
-    # library stands in for ~/.sentrysearch and those passes stay no-ops.
-    monkeypatch.setenv("BROLL_DATA", str(tmp_path / "data"))
-    root = tmp_path / "footage"; root.mkdir()
-    monkeypatch.setattr(webui_app, "FOOTAGE_ROOTS", [root])
-    monkeypatch.setattr(webui_app.state, "embedder", MagicMock())
-    monkeypatch.setattr(webui_app.state, "store", MagicMock())
-    monkeypatch.setattr(webui_app, "SentryStore", lambda *a, **k: MagicMock())
-    ran = []
-    for stage in ("_run_metadata_stage", "_run_ocr_stage", "_run_speech_stage", "_run_faces_stage"):
-        monkeypatch.setattr(webui_app, stage, lambda s=stage: ran.append(s))
-
-    def boom_heal(*a, **k):
-        raise RuntimeError("heal blew up")
-    monkeypatch.setattr(webui_app.heal, "heal_moves", boom_heal)
-
-    fake_proc = MagicMock(); fake_proc.stdout = iter([]); fake_proc.returncode = 0
-    monkeypatch.setattr(webui_app.subprocess, "Popen", lambda *a, **k: fake_proc)
-
-    try:
-        webui_app._run_reindex()
-
-        assert webui_app.state.reindex_status["message"] == "done"
-        assert ran == [
-            "_run_metadata_stage", "_run_ocr_stage", "_run_speech_stage", "_run_faces_stage",
-        ]
-        # A failed heal records no summary (the key was cleared at start).
-        assert "heal" not in webui_app.state.reindex_status
-    finally:
-        webui_app.state.reindex_status.pop("heal", None)
-
-
-def test_run_reindex_clears_a_stale_heal_summary_at_start(monkeypatch, tmp_path):
-    """A heal summary from a previous run must not linger. Reindex clears it at
-    the start, so this run's (empty) heal replaces the stale count rather than
-    /api/status showing yesterday's numbers."""
-    from unittest.mock import MagicMock
-    from webui import app as webui_app
-
-    _reindex_heal_harness(monkeypatch, webui_app, tmp_path, store=MagicMock())
-    monkeypatch.setattr(webui_app.heal, "heal_moves", _stub_heal_moves)
-
-    fake_proc = MagicMock(); fake_proc.stdout = iter([]); fake_proc.returncode = 0
-    monkeypatch.setattr(webui_app.subprocess, "Popen", lambda *a, **k: fake_proc)
-
-    # Seed a stale summary as if a previous run had healed 99 moves.
-    webui_app.state.reindex_status["heal"] = {
-        "healed": 99, "ambiguous": 5, "vanished_unmatched": 3, "errors": 1,
-    }
-
-    try:
-        webui_app._run_reindex()
-
-        assert webui_app.state.reindex_status["heal"] == {
-            "healed": 0, "ambiguous": 0, "vanished_unmatched": 0, "errors": 0,
-        }
-    finally:
-        webui_app.state.reindex_status.pop("heal", None)
-
-
-def test_run_reindex_skips_heal_when_store_is_none(monkeypatch, tmp_path):
-    """With no open store there is nothing to re-key against, so the heal stage
-    is skipped silently: heal_moves is never called and no summary is recorded,
-    while the rest of the reindex proceeds."""
-    from unittest.mock import MagicMock
-    from webui import app as webui_app
-
-    _reindex_heal_harness(monkeypatch, webui_app, tmp_path, store=None)
-
-    called = []
-    monkeypatch.setattr(webui_app.heal, "heal_moves", lambda *a, **k: called.append(1))
-
-    fake_proc = MagicMock(); fake_proc.stdout = iter([]); fake_proc.returncode = 0
-    monkeypatch.setattr(webui_app.subprocess, "Popen", lambda *a, **k: fake_proc)
-
-    try:
-        webui_app._run_reindex()
-
-        assert called == []  # skipped: no store to heal against
-        assert "heal" not in webui_app.state.reindex_status
-    finally:
-        webui_app.state.reindex_status.pop("heal", None)
+    monkeypatch.setattr(webui_app.subprocess, "Popen", popen)
+    webui_app.state.reindex_status["reconcile"] = {"moved": 99}
+    webui_app._run_reindex()
+    assert order.index("reconcile") < order.index("vectors")
+    assert webui_app.state.reindex_status["message"] == "done"
+    assert webui_app.state.reindex_status["reconcile"]["moved"] == (0 if failure else 1)
+    assert webui_app.state.reindex_status["running"] is False
 
 
 def test_reindex_endpoint_refuses_a_second_concurrent_run(app_module, client, monkeypatch):
@@ -6900,10 +6818,7 @@ class TestRelocateMissingRoots:
         assert isolated_data_dir.has_file(str(new / "day1" / "C1.MP4"))
         assert not isolated_data_dir.has_file(str(shoot / "day1" / "C1.MP4"))
         assert isolated_data_dir.get_file(str(new / "day1" / "C1.MP4"))["folder"] == "day1"
-        assert sorted(store.renamed_files) == [
-            (str(shoot / "C2.MP4"), str(new / "C2.MP4")),
-            (str(shoot / "day1" / "C1.MP4"), str(new / "day1" / "C1.MP4")),
-        ]
+        assert store.renamed_files == []  # vectors are now asset-keyed
         # The follow is persisted and reported for the one-time page notice.
         assert app_module.RENAMED_ROOTS[-1] == {"from": str(shoot), "to": str(new)}
         saved = json.loads(app_module.ROOTS_FILE.read_text())
@@ -6992,7 +6907,7 @@ class TestRelocateMissingRoots:
         assert shoot not in app_module.FOOTAGE_ROOTS
 
 
-class TestPruneHoldsProbableRenames:
+class TestStartupRetainsRenamesAndDeletedClips:
     def test_startup_prune_spares_renamed_looking_clips(
         self, app_module, isolated_data_dir, footage_root, monkeypatch
     ):
@@ -7003,10 +6918,10 @@ class TestPruneHoldsProbableRenames:
         moved.parent.mkdir(parents=True)
         moved.write_bytes(b"")
 
-        assert app_module._prune_missing_files(hold_probable_renames=True) == 0
+        assert app_module._reconcile_at_startup() is None
         assert isolated_data_dir.has_file(str(old))
 
-    def test_reindex_prune_still_clears_them(
+    def test_unmatched_renames_are_retained(
         self, app_module, isolated_data_dir, footage_root, monkeypatch
     ):
         """The re-index runs the reconnect first, so its prune pass (the
@@ -7019,16 +6934,16 @@ class TestPruneHoldsProbableRenames:
         moved.parent.mkdir(parents=True)
         moved.write_bytes(b"")
 
-        assert app_module._prune_missing_files() == 1
-        assert not isolated_data_dir.has_file(str(old))
-        assert store.removed_files == [str(old)]
+        app_module._reconcile_at_startup()
+        assert isolated_data_dir.has_file(str(old))
+        assert store.removed_files == []
 
-    def test_truly_deleted_clips_still_prune_at_startup(
+    def test_truly_deleted_clips_are_retained_at_startup(
         self, app_module, isolated_data_dir, footage_root, monkeypatch
     ):
         monkeypatch.setattr(app_module.state, "store", FakeStore([]))
         gone = footage_root / "day 4" / "C1.MP4"
         _seed_indexed(isolated_data_dir, gone, "day 4")
 
-        assert app_module._prune_missing_files(hold_probable_renames=True) == 1
-        assert not isolated_data_dir.has_file(str(gone))
+        app_module._reconcile_at_startup()
+        assert isolated_data_dir.has_file(str(gone))

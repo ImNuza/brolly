@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,7 +10,7 @@ from pathlib import Path
 import chromadb
 
 
-DEFAULT_DB_PATH = Path.home() / ".sentrysearch" / "db"
+DEFAULT_DB_PATH = Path(os.environ.get("BROLL_DB", str(Path.home() / ".sentrysearch" / "db")))
 
 # Chroma collection names allow [a-zA-Z0-9._-] only.
 _CHROMA_NAME_UNSAFE = re.compile(r"[^a-zA-Z0-9._-]+")
@@ -97,9 +98,15 @@ def detect_backend(db_path: str | Path | None = None) -> str | None:
     return backend
 
 
-def _make_chunk_id(source_file: str, start_time: float) -> str:
-    """Deterministic chunk ID from source file + start time."""
-    raw = f"{source_file}:{start_time}"
+def _make_chunk_id(asset_id: str, start_time: float) -> str:
+    """Deterministic chunk ID from asset id + start time.
+
+    start_time is canonicalised with float() first so "30", 30 and 30.0 all
+    hash the same: the indexer derives ids from chunker floats while readers
+    (find-similar, the fast-path skip check) may arrive with an int parsed
+    from a query string, and a mismatch there would re-embed a whole clip.
+    """
+    raw = f"{asset_id}:{float(start_time)}"
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
@@ -117,16 +124,58 @@ def _finite_embedding(embedding) -> bool:
     return all(math.isfinite(x) for x in embedding)
 
 
+def _asset_id_of(metadata: dict) -> str:
+    """Return the asset id a caller's chunk metadata names.
+
+    `asset_id` is the real key. `source_file` is accepted as an alias so
+    callers written before asset identity existed (where the path WAS the
+    identity) keep working unchanged: under the default path identity the two
+    are the same string anyway.
+    """
+    asset_id = metadata.get("asset_id")
+    if asset_id is None:
+        asset_id = metadata.get("source_file")
+    if asset_id is None:
+        raise KeyError("chunk metadata needs asset_id (or legacy source_file)")
+    return str(asset_id)
+
+
+def _stored_asset_id(meta: dict) -> str | None:
+    """Asset id of a chunk already in Chroma, tolerating unmigrated rows.
+
+    A chunk written before the asset_id migration carries only source_file.
+    Reads fall back to it so a not-yet-migrated index still lists and searches
+    (under path identity that value IS the asset id); writes never do.
+    """
+    asset_id = meta.get("asset_id")
+    if asset_id is None:
+        asset_id = meta.get("source_file")
+    return None if asset_id is None else str(asset_id)
+
+
+def _as_float_list(embedding) -> list[float]:
+    """Plain floats for upsert; Chroma hands embeddings back as numpy arrays."""
+    return embedding.tolist() if hasattr(embedding, "tolist") else list(embedding)
+
+
 class SentryStore:
-    """Persistent vector store backed by ChromaDB."""
+    """Persistent vector store backed by ChromaDB.
+
+    Chunks are keyed by an opaque asset id, never by path: a clip that moves
+    on disk keeps its id, so a move never touches this store. The optional
+    *resolver* maps an asset id back to a playable path for readers; the
+    default is the identity function, which is exactly the standalone CLI
+    behaviour where the absolute path is the asset id.
+    """
 
     def __init__(self, db_path: str | Path | None = None, backend: str = "gemini",
-                 model: str | None = None):
+                 model: str | None = None, *, resolver=None):
         db_path = str(db_path or DEFAULT_DB_PATH)
         Path(db_path).mkdir(parents=True, exist_ok=True)
         self._client = chromadb.PersistentClient(path=db_path)
         self._backend = backend
         self._model = model
+        self._resolver = resolver if resolver is not None else (lambda asset_id: asset_id)
         # Separate collection per backend+model so incompatible vectors never mix.
         col_name = _collection_name(backend, model)
         metadata = {"hnsw:space": "cosine", "embedding_backend": backend}
@@ -140,6 +189,15 @@ class SentryStore:
     @property
     def collection(self) -> chromadb.Collection:
         return self._collection
+
+    @property
+    def resolver(self):
+        """The asset_id -> path callable this store resolves hits with."""
+        return self._resolver
+
+    def resolve(self, asset_id: str) -> str | None:
+        """Map *asset_id* to a path via the resolver (None when it has none)."""
+        return self._resolver(asset_id)
 
     def reset(self) -> None:
         """Drop every vector in this collection and recreate it empty.
@@ -189,23 +247,26 @@ class SentryStore:
     ) -> None:
         """Store a single chunk embedding with metadata.
 
-        Required metadata keys: source_file, start_time, end_time.
-        An indexed_at ISO timestamp is added automatically.
+        Required metadata keys: asset_id (or legacy source_file), start_time,
+        end_time. An indexed_at ISO timestamp is added automatically. A path
+        is never written: source_file is folded into asset_id so the store
+        holds no location that a later move could invalidate.
         """
+        asset_id = _asset_id_of(metadata)
         meta = {
-            "source_file": metadata["source_file"],
+            "asset_id": asset_id,
             "start_time": float(metadata["start_time"]),
             "end_time": float(metadata["end_time"]),
             "indexed_at": datetime.now(timezone.utc).isoformat(),
         }
         # Carry over any extra metadata the caller provides
         for key in metadata:
-            if key not in meta and key != "embedding":
+            if key not in meta and key not in ("embedding", "source_file"):
                 meta[key] = metadata[key]
 
         if not _finite_embedding(embedding):
             print(f"[store] skipped non-finite embedding for "
-                  f"{meta['source_file']} @ {meta['start_time']}s")
+                  f"{asset_id} @ {meta['start_time']}s")
             return
 
         self._collection.upsert(
@@ -222,15 +283,16 @@ class SentryStore:
         metadatas = []
 
         for chunk in chunks:
+            asset_id = _asset_id_of(chunk)
             if not _finite_embedding(chunk["embedding"]):
                 print(f"[store] skipped non-finite embedding for "
-                      f"{chunk['source_file']} @ {chunk['start_time']}s")
+                      f"{asset_id} @ {chunk['start_time']}s")
                 continue
-            chunk_id = _make_chunk_id(chunk["source_file"], chunk["start_time"])
+            chunk_id = _make_chunk_id(asset_id, chunk["start_time"])
             ids.append(chunk_id)
             embeddings.append(chunk["embedding"])
             metadatas.append({
-                "source_file": chunk["source_file"],
+                "asset_id": asset_id,
                 "start_time": float(chunk["start_time"]),
                 "end_time": float(chunk["end_time"]),
                 "indexed_at": now,
@@ -257,7 +319,12 @@ class SentryStore:
         n_results: int = 5,
         include_embeddings: bool = False,
     ) -> list[dict]:
-        """Return top N results with distances and metadata."""
+        """Return top N results with distances and metadata.
+
+        Each hit carries both `asset_id` (the stored key) and `source_file`
+        (that id passed through the resolver, None when the resolver has no
+        path for it) so callers that only ever knew paths keep working.
+        """
         count = self._collection.count()
         if count == 0:
             return []
@@ -276,11 +343,13 @@ class SentryStore:
         for i in range(len(results["ids"][0])):
             meta = results["metadatas"][0][i]
             distance = results["distances"][0][i]
+            asset_id = _stored_asset_id(meta)
             hit = {
-                "source_file": meta["source_file"],
+                "asset_id": asset_id,
+                "source_file": self._resolver(asset_id) if asset_id is not None else None,
                 "start_time": meta["start_time"],
                 "end_time": meta["end_time"],
-                "score": 1.0 - distance,  # cosine distance → similarity
+                "score": 1.0 - distance,  # cosine distance -> similarity
                 "distance": distance,
             }
             if include_embeddings:
@@ -288,10 +357,10 @@ class SentryStore:
             hits.append(hit)
         return hits
 
-    def is_indexed(self, source_file: str) -> bool:
-        """Check whether any chunks from source_file are already stored."""
+    def is_indexed(self, asset_id: str) -> bool:
+        """Check whether any chunks of *asset_id* are already stored."""
         results = self._collection.get(
-            where={"source_file": source_file},
+            where={"asset_id": asset_id},
             limit=1,
         )
         return len(results["ids"]) > 0
@@ -301,12 +370,12 @@ class SentryStore:
         results = self._collection.get(ids=[chunk_id], limit=1)
         return len(results["ids"]) > 0
 
-    def make_chunk_id(self, source_file: str, start_time: float) -> str:
+    def make_chunk_id(self, asset_id: str, start_time: float) -> str:
         """Return the deterministic chunk ID used by this store."""
-        return _make_chunk_id(source_file, start_time)
+        return _make_chunk_id(asset_id, start_time)
 
-    def get_chunk_embedding(self, source_file: str, start_time: float) -> list[float] | None:
-        """Return the stored embedding for the chunk at (source_file,
+    def get_chunk_embedding(self, asset_id: str, start_time: float) -> list[float] | None:
+        """Return the stored embedding for the chunk at (asset_id,
         start_time), or None if no chunk matches.
 
         Used by find-similar: the caller already knows which chunk a result
@@ -315,7 +384,7 @@ class SentryStore:
         """
         results = self._collection.get(
             where={"$and": [
-                {"source_file": source_file},
+                {"asset_id": asset_id},
                 {"start_time": float(start_time)},
             ]},
             include=["embeddings"],
@@ -324,42 +393,49 @@ class SentryStore:
         embeddings = results.get("embeddings")
         if embeddings is None or len(embeddings) == 0:
             return None
-        embedding = embeddings[0]
-        return embedding.tolist() if hasattr(embedding, "tolist") else list(embedding)
+        return _as_float_list(embeddings[0])
 
-    def remove_file(self, source_file: str) -> int:
-        """Remove all chunks for a given source file. Returns count removed."""
-        results = self._collection.get(where={"source_file": source_file})
+    def remove_asset(self, asset_id: str) -> int:
+        """Remove all chunks of *asset_id*. Returns count removed."""
+        results = self._collection.get(where={"asset_id": asset_id})
         ids = results["ids"]
         if ids:
             self._collection.delete(ids=ids)
         return len(ids)
 
-    def rename_file(self, old_path: str, new_path: str) -> int:
-        """Re-key every chunk of a moved clip from old_path to new_path.
+    def remove_file(self, source_file: str) -> int:
+        """Alias of remove_asset for path-keyed callers (the standalone CLI).
 
-        A clip that moves on disk is byte-for-byte the same footage, so its
-        embeddings are still valid; only its identity changed. Chunk ids are
-        derived from path plus start time (_make_chunk_id), so a move means
-        re-deriving ids and rewriting the source_file metadata, never paying to
-        re-embed. Returns the number of chunks re-keyed (0 when old_path holds
-        no chunks).
+        Under path identity the path is the asset id, so this is the same
+        operation; the name survives only so old call sites need no edit.
+        """
+        return self.remove_asset(source_file)
 
-        Raises ValueError if new_path is already indexed: folding a move onto a
-        path that owns chunks would silently mix two clips' embeddings under one
-        source_file with no way to tell them apart afterward.
+    def rekey_asset(self, old_id: str, new_id: str) -> int:
+        """Move every chunk of *old_id* under *new_id* without re-embedding.
+
+        Used only when two assets turn out to be the same bytes and get
+        merged in the sidecar (a plain move never calls this: ids survive
+        moves). Chunk ids derive from asset id plus start time, so a merge
+        means re-deriving ids and rewriting asset_id, never paying to embed
+        again. Returns the number of chunks re-keyed (0 when old_id holds
+        none).
+
+        Raises ValueError if new_id is already indexed: folding onto an id
+        that owns chunks would silently mix two clips' embeddings under one
+        asset with no way to tell them apart afterward.
         """
         old = self._collection.get(
-            where={"source_file": old_path},
+            where={"asset_id": old_id},
             include=["embeddings", "metadatas", "documents"],
         )
         old_ids = old["ids"]
         if not old_ids:
             return 0
 
-        # Guard before any write so a rejected rename leaves both paths intact.
-        if self.is_indexed(new_path):
-            raise ValueError(f"{new_path} is already indexed")
+        # Guard before any write so a rejected rekey leaves both assets intact.
+        if self.is_indexed(new_id):
+            raise ValueError(f"{new_id} is already indexed")
 
         metadatas = old["metadatas"]
         embeddings = old["embeddings"]
@@ -371,20 +447,16 @@ class SentryStore:
         for i in range(len(old_ids)):
             meta = metadatas[i]
             # Copy every key (start_time, end_time, indexed_at, plus any extras)
-            # and swap only the path. start_time drives the id, so keeping it
-            # exact is what makes make_chunk_id(new_path, start) reproducible.
+            # and swap only the asset id. start_time drives the id, so keeping
+            # it exact is what makes make_chunk_id(new_id, start) reproducible.
             new_meta = dict(meta)
-            new_meta["source_file"] = new_path
+            new_meta["asset_id"] = new_id
             new_metadatas.append(new_meta)
-            new_ids.append(_make_chunk_id(new_path, meta["start_time"]))
-            # Chroma hands embeddings back as numpy arrays; tolist() gives the
-            # plain floats upsert wants. The vector is carried over verbatim: it
-            # already cleared the NaN guard on the way in, so re-filtering or
-            # renormalizing here would only risk corrupting a good embedding.
-            emb = embeddings[i]
-            new_embeddings.append(
-                emb.tolist() if hasattr(emb, "tolist") else list(emb)
-            )
+            new_ids.append(_make_chunk_id(new_id, meta["start_time"]))
+            # The vector is carried over verbatim: it already cleared the NaN
+            # guard on the way in, so re-filtering or renormalizing here would
+            # only risk corrupting a good embedding.
+            new_embeddings.append(_as_float_list(embeddings[i]))
 
         # get() returns documents as a list of None when none were ever stored
         # (this store never sets them), and upsert rejects a None mixed among
@@ -404,17 +476,130 @@ class SentryStore:
         self._collection.delete(ids=old_ids)
         return len(old_ids)
 
+    def count_chunks(self) -> int:
+        """Number of stored chunks, read from the collection count alone.
+
+        get_stats() also resolves every asset id through the resolver (one
+        sidecar lookup and a stat per asset), which is far too heavy for the
+        UI's one-second status poll; callers that only need the total use this.
+        """
+        return int(self._collection.count())
+
     def get_stats(self) -> dict:
-        """Return store statistics."""
+        """Return store statistics.
+
+        `assets` / `unique_assets` are the truth (stored ids). `source_files`
+        / `unique_source_files` are kept for callers that predate asset ids:
+        the ids passed through the resolver, with unresolvable ones dropped,
+        so the list only ever holds paths.
+        """
         total = self._collection.count()
         if total == 0:
-            return {"total_chunks": 0, "unique_source_files": 0, "source_files": []}
+            return {
+                "total_chunks": 0,
+                "unique_assets": 0,
+                "assets": [],
+                "unique_source_files": 0,
+                "source_files": [],
+            }
 
         # Fetch all metadata (only the fields we need)
         all_meta = self._collection.get(include=["metadatas"])
-        source_files = sorted({m["source_file"] for m in all_meta["metadatas"]})
+        assets = sorted({
+            aid for aid in (_stored_asset_id(m) for m in all_meta["metadatas"])
+            if aid is not None
+        })
+        source_files = sorted({
+            path for path in (self._resolver(aid) for aid in assets)
+            if path is not None
+        })
         return {
             "total_chunks": total,
-            "unique_source_files": len(source_files),
+            "unique_assets": len(assets),
+            "assets": assets,
+            "unique_source_files": len(assets),
             "source_files": source_files,
         }
+
+    # ------------------------------------------------------------------
+    # Migration
+    # ------------------------------------------------------------------
+
+    def migrate_legacy_chunks(self, key_for, batch_size: int = 500) -> int:
+        """Re-key chunks written before asset ids existed. Returns how many.
+
+        A legacy chunk has `source_file` metadata and no `asset_id`. For each
+        one, key_for(source_file) names its asset. When that key is the path
+        itself (path identity) only the metadata changes, in place. Otherwise
+        the chunk is upserted under its new id with the embedding copied
+        verbatim, then the old id is deleted; upsert-before-delete means a
+        crash can leave a duplicate for the next run to finish, never a lost
+        embedding. Chunks that already carry asset_id are skipped, so the
+        method is idempotent and resumable: re-running after a crash picks
+        up exactly where it stopped.
+
+        A key_for that raises for one path (a clip the sidecar cannot stat or
+        fingerprint) skips only that chunk; the rest of the index still
+        migrates, and the stragglers are retried on the next run.
+        """
+        migrated = 0
+        offset = 0
+        while True:
+            page = self._collection.get(
+                limit=batch_size,
+                offset=offset,
+                include=["metadatas", "embeddings"],
+            )
+            ids = page["ids"]
+            if not ids:
+                break
+            metadatas = page["metadatas"] or []
+            embeddings = page["embeddings"]
+
+            update_ids: list[str] = []
+            update_metas: list[dict] = []
+            new_ids: list[str] = []
+            new_embeddings: list[list[float]] = []
+            new_metas: list[dict] = []
+            old_ids: list[str] = []
+
+            for i, chunk_id in enumerate(ids):
+                meta = metadatas[i] or {}
+                if meta.get("asset_id") is not None or "source_file" not in meta:
+                    continue
+                source_file = meta["source_file"]
+                try:
+                    key = str(key_for(source_file))
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[store] migrate: skipped {source_file}: "
+                          f"{type(exc).__name__}: {exc}")
+                    continue
+                # Setting source_file to None is how Chroma's update deletes
+                # a metadata key; leaving it would keep a path in the store.
+                new_meta = {k: v for k, v in meta.items() if k != "source_file"}
+                new_meta["asset_id"] = key
+                if key == source_file:
+                    update_ids.append(chunk_id)
+                    update_metas.append({**new_meta, "source_file": None})
+                else:
+                    new_ids.append(_make_chunk_id(key, meta["start_time"]))
+                    new_embeddings.append(_as_float_list(embeddings[i]))
+                    new_metas.append(new_meta)
+                    old_ids.append(chunk_id)
+
+            if update_ids:
+                self._collection.update(ids=update_ids, metadatas=update_metas)
+            if new_ids:
+                self._collection.upsert(
+                    ids=new_ids, embeddings=new_embeddings, metadatas=new_metas,
+                )
+                self._collection.delete(ids=old_ids)
+            migrated += len(update_ids) + len(new_ids)
+
+            # Chroma pages in insertion order. Deleting rows from this page
+            # shifts everything after it back by that many, so the offset only
+            # advances past the rows that are still there; the re-upserted
+            # rows land at the end and are skipped when reached because they
+            # now carry asset_id.
+            offset += len(ids) - len(old_ids)
+        return migrated

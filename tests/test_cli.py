@@ -1,7 +1,9 @@
 """Tests for sentrysearch.cli (Click CLI)."""
 
 import os
-from unittest.mock import MagicMock, patch
+import sys
+import types
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 from click.testing import CliRunner
@@ -676,7 +678,7 @@ class TestIndexLocalFlags:
             mock_inst.is_indexed.return_value = True
             MockStore.return_value = mock_inst
             runner.invoke(cli, ["index", str(d), "--backend", "local"])
-            MockStore.assert_called_once_with(backend="local", model="qwen8b")
+            MockStore.assert_called_once_with(backend="local", model="qwen8b", resolver=ANY)
 
 
 class TestSearchShellTip:
@@ -760,7 +762,7 @@ class TestSearchLocalFlags:
             result = runner.invoke(cli, ["search", "test query"])
             assert result.exit_code == 0
             mock_get.assert_called_with("local", model="qwen2b", quantize=None)
-            MockStore.assert_called_once_with(backend="local", model="qwen2b")
+            MockStore.assert_called_once_with(backend="local", model="qwen2b", resolver=ANY)
 
     def test_search_wrong_model_shows_suggestion(self, runner):
         with patch("sentrysearch.store.SentryStore") as MockStore, \
@@ -1034,15 +1036,17 @@ class TestResetCommand:
              patch("sentrysearch.store.detect_index", return_value=("gemini", None)):
             inst = MagicMock()
             inst.get_stats.return_value = {
-                "total_chunks": 10, "unique_source_files": 2,
+                "total_chunks": 10, "unique_assets": 2,
+                "assets": ["/a/v1.mp4", "/b/v2.mp4"],
+                "unique_source_files": 2,
                 "source_files": ["/a/v1.mp4", "/b/v2.mp4"],
             }
-            inst.remove_file.return_value = 5
+            inst.remove_asset.return_value = 5
             MockStore.return_value = inst
             result = runner.invoke(cli, ["reset", "--yes"])
             assert result.exit_code == 0
             assert "10" in result.output
-            assert inst.remove_file.call_count == 2
+            assert inst.remove_asset.call_count == 2
 
 
 class TestRemoveCommand:
@@ -1051,24 +1055,28 @@ class TestRemoveCommand:
              patch("sentrysearch.store.detect_index", return_value=("gemini", None)):
             inst = MagicMock()
             inst.get_stats.return_value = {
-                "total_chunks": 10, "unique_source_files": 2,
+                "total_chunks": 10, "unique_assets": 2,
+                "assets": ["/a/video1.mp4", "/b/video2.mp4"],
+                "unique_source_files": 2,
                 "source_files": ["/a/video1.mp4", "/b/video2.mp4"],
             }
-            inst.remove_file.return_value = 5
+            inst.resolve.side_effect = lambda asset_id: asset_id
+            inst.remove_asset.return_value = 5
             MockStore.return_value = inst
             result = runner.invoke(cli, ["remove", "video1"])
             assert result.exit_code == 0
-            assert "Removed 5 chunks" in result.output
-            inst.remove_file.assert_called_once_with("/a/video1.mp4")
+            assert "Removed 5 chunks from /a/video1.mp4" in result.output
+            inst.remove_asset.assert_called_once_with("/a/video1.mp4")
 
     def test_remove_no_match(self, runner):
         with patch("sentrysearch.store.SentryStore") as MockStore, \
              patch("sentrysearch.store.detect_index", return_value=("gemini", None)):
             inst = MagicMock()
             inst.get_stats.return_value = {
-                "total_chunks": 10, "unique_source_files": 1,
-                "source_files": ["/a/video1.mp4"],
+                "total_chunks": 10, "unique_assets": 1, "assets": ["/a/video1.mp4"],
+                "unique_source_files": 1, "source_files": ["/a/video1.mp4"],
             }
+            inst.resolve.side_effect = lambda asset_id: asset_id
             MockStore.return_value = inst
             result = runner.invoke(cli, ["remove", "nonexistent"])
             assert result.exit_code == 0
@@ -1085,3 +1093,374 @@ class TestRemoveCommand:
             result = runner.invoke(cli, ["remove", "anything"])
             assert result.exit_code == 0
             assert "empty" in result.output.lower()
+
+
+class _FakeSidecar(types.ModuleType):
+    """Stand-in for webui.sidecar: hands out sequential asset ids per path and
+    remembers them, so tests can check what the CLI registered and resolve
+    ids back to paths without the real SQLite sidecar."""
+
+    def __init__(self):
+        super().__init__("webui.sidecar")
+        self.assets: dict[str, str] = {}
+        self.roots: dict[str, str | None] = {}
+        self.init_calls = 0
+
+    def init_db(self):
+        self.init_calls += 1
+
+    def ensure_asset(self, path, *, root=None):
+        self.roots[path] = root
+        return self.assets.setdefault(path, f"asset-{len(self.assets)}")
+
+    def primary_path(self, asset_id):
+        for path, aid in self.assets.items():
+            if aid == asset_id:
+                return path
+        return None
+
+
+@pytest.fixture
+def fake_sidecar(monkeypatch):
+    """Inject a fake webui.sidecar so --identity sidecar never touches the
+    real ~/.sentrysearch data and the tests do not need the webui extra."""
+    fake = _FakeSidecar()
+    monkeypatch.setitem(sys.modules, "webui.sidecar", fake)
+    return fake
+
+
+class TestIdentityFlag:
+    def _chunked_source(self, tmp_path):
+        d = tmp_path / "vids"
+        d.mkdir()
+        source = d / "video.mp4"
+        source.write_bytes(b"fake")
+        chunk_dir = tmp_path / "chunks"
+        chunk_dir.mkdir()
+        chunk_path = chunk_dir / "chunk_000.mp4"
+        chunk_path.write_bytes(b"chunk")
+        chunks = [{
+            "chunk_path": str(chunk_path),
+            "source_file": str(source.resolve()),
+            "start_time": 0.0,
+            "end_time": 30.0,
+        }]
+        return d, source, chunks
+
+    def test_index_rejects_unknown_identity(self, runner, tmp_path):
+        d = tmp_path / "vids"
+        d.mkdir()
+        result = runner.invoke(cli, ["index", str(d), "--identity", "bogus"])
+        assert result.exit_code == 2
+
+    def test_index_default_identity_keys_chunks_by_path(self, runner, tmp_path):
+        """Without the flag the CLI behaves as before assets existed: the
+        absolute path is the asset id, and nothing sidecar-related runs."""
+        d, source, chunks = self._chunked_source(tmp_path)
+        abs_path = os.path.abspath(str(source))
+
+        mock_store = MagicMock()
+        mock_store.has_chunk.return_value = False
+        mock_store.make_chunk_id.side_effect = lambda key, start: f"{key}:{start}"
+        mock_store.get_stats.return_value = {"total_chunks": 1, "unique_source_files": 1}
+        mock_embedder = MagicMock()
+        mock_embedder.embed_video_chunk.return_value = [0.1] * 768
+
+        with patch("sentrysearch.store.SentryStore", return_value=mock_store), \
+             patch("sentrysearch.embedder.get_embedder", return_value=mock_embedder), \
+             patch("sentrysearch.chunker.chunk_video", return_value=chunks), \
+             patch("sentrysearch.chunker.is_still_frame_chunk", return_value=False):
+            result = runner.invoke(cli, ["index", str(d), "--no-preprocess"])
+
+        assert result.exit_code == 0, result.output
+        mock_store.migrate_legacy_chunks.assert_not_called()
+        chunk_id, _embedding, metadata = mock_store.add_chunk.call_args.args
+        assert chunk_id == f"{abs_path}:0.0"
+        assert metadata["asset_id"] == abs_path
+        assert "source_file" not in metadata
+
+    def test_index_sidecar_identity_keys_chunks_by_asset_id(self, runner, tmp_path, fake_sidecar):
+        d, source, chunks = self._chunked_source(tmp_path)
+        abs_path = os.path.abspath(str(source))
+
+        mock_store = MagicMock()
+        mock_store.has_chunk.return_value = False
+        mock_store.make_chunk_id.side_effect = lambda key, start: f"{key}:{start}"
+        mock_store.migrate_legacy_chunks.return_value = 0
+        mock_store.get_stats.return_value = {"total_chunks": 1, "unique_source_files": 1}
+        mock_embedder = MagicMock()
+        mock_embedder.embed_video_chunk.return_value = [0.1] * 768
+
+        with patch("sentrysearch.store.SentryStore", return_value=mock_store) as MockStore, \
+             patch("sentrysearch.embedder.get_embedder", return_value=mock_embedder), \
+             patch("sentrysearch.chunker.chunk_video", return_value=chunks), \
+             patch("sentrysearch.chunker.is_still_frame_chunk", return_value=False):
+            result = runner.invoke(cli, [
+                "index", str(d), "--no-preprocess", "--identity", "sidecar",
+            ])
+
+        assert result.exit_code == 0, result.output
+        # The sidecar was initialised and legacy chunks migrated before the loop.
+        assert fake_sidecar.init_calls == 1
+        mock_store.migrate_legacy_chunks.assert_called_once()
+        # The clip was registered under the indexed root, and its chunk is
+        # keyed by the asset id the sidecar issued, with no path in metadata.
+        assert fake_sidecar.assets == {abs_path: "asset-0"}
+        assert fake_sidecar.roots[abs_path] == os.path.abspath(str(d))
+        chunk_id, _embedding, metadata = mock_store.add_chunk.call_args.args
+        assert chunk_id == "asset-0:0.0"
+        assert metadata == {"asset_id": "asset-0", "start_time": 0.0, "end_time": 30.0}
+        # The store resolves ids back through the sidecar.
+        resolver = MockStore.call_args.kwargs["resolver"]
+        assert resolver("asset-0") == abs_path
+        assert resolver("unknown") is None
+
+    def test_index_sidecar_reports_migrated_chunks(self, runner, tmp_path, fake_sidecar):
+        d = tmp_path / "vids"
+        d.mkdir()
+        (d / "video.mp4").write_bytes(b"fake")
+        mock_store = MagicMock()
+        mock_store.has_chunk.return_value = True
+        mock_store.make_chunk_id.side_effect = lambda key, start: f"{key}:{start}"
+        mock_store.migrate_legacy_chunks.return_value = 7
+        mock_store.get_stats.return_value = {"total_chunks": 7, "unique_source_files": 1}
+
+        with patch("sentrysearch.store.SentryStore", return_value=mock_store), \
+             patch("sentrysearch.embedder.get_embedder", return_value=MagicMock()), \
+             patch("sentrysearch.chunker._get_video_duration", return_value=30.0):
+            result = runner.invoke(cli, ["index", str(d), "--identity", "sidecar"])
+
+        assert result.exit_code == 0, result.output
+        assert "Migrated 7 legacy chunks" in result.output
+        # migrate_legacy_chunks received the identity's key function: feeding
+        # it a path must register that path with the sidecar.
+        key_for = mock_store.migrate_legacy_chunks.call_args.args[0]
+        assert key_for("/elsewhere/old.mp4") == fake_sidecar.assets["/elsewhere/old.mp4"]
+
+    def test_index_sidecar_fast_path_uses_asset_key(self, runner, tmp_path, fake_sidecar):
+        """The already-indexed skip check must derive ids from the asset id,
+        not the path, or every clip would be re-embedded after migration."""
+        d = tmp_path / "vids"
+        d.mkdir()
+        source = d / "video.mp4"
+        source.write_bytes(b"fake")
+        abs_path = os.path.abspath(str(source))
+
+        mock_store = MagicMock()
+        mock_store.has_chunk.return_value = True
+        mock_store.make_chunk_id.side_effect = lambda key, start: f"{key}:{start}"
+        mock_store.migrate_legacy_chunks.return_value = 0
+        mock_store.get_stats.return_value = {"total_chunks": 3, "unique_source_files": 1}
+
+        with patch("sentrysearch.store.SentryStore", return_value=mock_store), \
+             patch("sentrysearch.embedder.get_embedder", return_value=MagicMock()), \
+             patch("sentrysearch.chunker._get_video_duration", return_value=90.0), \
+             patch("sentrysearch.chunker.chunk_video") as mock_chunk_video:
+            result = runner.invoke(cli, ["index", str(d), "--identity", "sidecar"])
+
+        assert result.exit_code == 0, result.output
+        mock_chunk_video.assert_not_called()
+        assert "already indexed" in result.output
+        keys = {call.args[0] for call in mock_store.make_chunk_id.call_args_list}
+        assert keys == {fake_sidecar.assets[abs_path]}
+
+    def test_index_sidecar_registration_failure_skips_only_that_clip(self, runner, tmp_path, fake_sidecar):
+        d = tmp_path / "vids"
+        d.mkdir()
+        bad = d / "a_bad.mp4"
+        bad.write_bytes(b"fake")
+        good = d / "b_good.mp4"
+        good.write_bytes(b"fake")
+        chunk_dir = tmp_path / "chunks"
+        chunk_dir.mkdir()
+        chunk_path = chunk_dir / "chunk_000.mp4"
+        chunk_path.write_bytes(b"chunk")
+
+        real_ensure = fake_sidecar.ensure_asset
+
+        def flaky_ensure(path, *, root=None):
+            if path.endswith("a_bad.mp4"):
+                raise OSError("cannot fingerprint")
+            return real_ensure(path, root=root)
+
+        fake_sidecar.ensure_asset = flaky_ensure
+
+        mock_store = MagicMock()
+        mock_store.has_chunk.return_value = False
+        mock_store.make_chunk_id.side_effect = lambda key, start: f"{key}:{start}"
+        mock_store.migrate_legacy_chunks.return_value = 0
+        mock_store.get_stats.return_value = {"total_chunks": 1, "unique_source_files": 1}
+        mock_embedder = MagicMock()
+        mock_embedder.embed_video_chunk.return_value = [0.1] * 768
+
+        with patch("sentrysearch.store.SentryStore", return_value=mock_store), \
+             patch("sentrysearch.embedder.get_embedder", return_value=mock_embedder), \
+             patch("sentrysearch.chunker.chunk_video", return_value=[{
+                 "chunk_path": str(chunk_path),
+                 "source_file": str(good.resolve()),
+                 "start_time": 0.0,
+                 "end_time": 30.0,
+             }]), \
+             patch("sentrysearch.chunker.is_still_frame_chunk", return_value=False):
+            result = runner.invoke(cli, [
+                "index", str(d), "--no-preprocess", "--identity", "sidecar",
+            ])
+
+        assert result.exit_code == 0, result.output
+        assert "could not register" in result.output
+        assert "1 unreadable file skipped" in result.output
+        mock_store.add_chunk.assert_called_once()
+        assert mock_store.add_chunk.call_args.args[2]["asset_id"] == "asset-0"
+
+    def test_index_too_long_clip_is_not_registered(self, runner, tmp_path, fake_sidecar):
+        """A clip skipped for exceeding --max-duration must not be handed to
+        the sidecar: registering it would surface a clip that was never
+        indexed."""
+        d = tmp_path / "vids"
+        d.mkdir()
+        (d / "long.mp4").write_bytes(b"fake")
+        mock_store = MagicMock()
+        mock_store.migrate_legacy_chunks.return_value = 0
+        mock_store.get_stats.return_value = {"total_chunks": 0, "unique_source_files": 0}
+
+        with patch("sentrysearch.store.SentryStore", return_value=mock_store), \
+             patch("sentrysearch.embedder.get_embedder", return_value=MagicMock()), \
+             patch("sentrysearch.chunker._get_video_duration", return_value=600.0):
+            result = runner.invoke(cli, [
+                "index", str(d), "--identity", "sidecar", "--max-duration", "60",
+            ])
+
+        assert result.exit_code == 0, result.output
+        assert fake_sidecar.assets == {}
+
+    @pytest.mark.parametrize("command", ["search", "img", "highlights", "shell", "stats", "reset", "remove"])
+    def test_read_commands_accept_identity_flag(self, runner, command):
+        result = runner.invoke(cli, [command, "--help"])
+        assert result.exit_code == 0
+        assert "--identity" in result.output
+        assert "sidecar" in result.output
+
+    def test_search_sidecar_identity_resolves_hits_to_paths(self, runner, fake_sidecar):
+        fake_sidecar.ensure_asset("/vids/clip.mp4")
+        with patch("sentrysearch.store.SentryStore") as MockStore, \
+             patch("sentrysearch.embedder.get_embedder", return_value=MagicMock()), \
+             patch("sentrysearch.store.detect_index", return_value=("gemini", None)), \
+             patch("sentrysearch.search.search_footage", return_value=[]):
+            inst = MagicMock()
+            inst.get_stats.return_value = {"total_chunks": 5}
+            MockStore.return_value = inst
+            result = runner.invoke(cli, ["search", "test", "--identity", "sidecar"])
+        assert result.exit_code == 0, result.output
+        resolver = MockStore.call_args.kwargs["resolver"]
+        assert resolver("asset-0") == "/vids/clip.mp4"
+        assert resolver("nope") is None
+
+    def test_stats_sidecar_identity_prints_resolved_paths(self, runner, fake_sidecar):
+        """stats reads the store's resolved source_files, so with sidecar
+        identity the human sees paths, never opaque ids."""
+        with patch("sentrysearch.store.SentryStore") as MockStore, \
+             patch("sentrysearch.store.detect_index", return_value=("local", "qwen2b")):
+            inst = MagicMock()
+            inst.get_stats.return_value = {
+                "total_chunks": 4, "unique_assets": 1, "assets": ["asset-0"],
+                "unique_source_files": 1, "source_files": ["/vids/clip.mp4"],
+            }
+            inst.get_backend.return_value = "local"
+            MockStore.return_value = inst
+            result = runner.invoke(cli, ["stats", "--identity", "sidecar"])
+        assert result.exit_code == 0, result.output
+        assert "/vids/clip.mp4" in result.output
+        assert "asset-0" not in result.output
+
+    def test_remove_sidecar_identity_matches_path_and_removes_asset(self, runner, fake_sidecar):
+        fake_sidecar.ensure_asset("/vids/keep.mp4")
+        fake_sidecar.ensure_asset("/vids/drop.mp4")
+        with patch("sentrysearch.store.SentryStore") as MockStore, \
+             patch("sentrysearch.store.detect_index", return_value=("gemini", None)):
+            inst = MagicMock()
+            inst.get_stats.return_value = {
+                "total_chunks": 4, "unique_assets": 2, "assets": ["asset-0", "asset-1"],
+                "unique_source_files": 2,
+                "source_files": ["/vids/drop.mp4", "/vids/keep.mp4"],
+            }
+            inst.resolve.side_effect = fake_sidecar.primary_path
+            inst.remove_asset.return_value = 2
+            MockStore.return_value = inst
+            result = runner.invoke(cli, ["remove", "drop", "--identity", "sidecar"])
+        assert result.exit_code == 0, result.output
+        inst.remove_asset.assert_called_once_with("asset-1")
+        assert "Removed 2 chunks from /vids/drop.mp4" in result.output
+
+    def test_remove_matches_bare_asset_id_when_unresolvable(self, runner, fake_sidecar):
+        """An asset the sidecar cannot place (every location gone) has no
+        path to match on; its id must still be accepted so it can be cleared."""
+        with patch("sentrysearch.store.SentryStore") as MockStore, \
+             patch("sentrysearch.store.detect_index", return_value=("gemini", None)):
+            inst = MagicMock()
+            inst.get_stats.return_value = {
+                "total_chunks": 2, "unique_assets": 1, "assets": ["deadbeef"],
+                "unique_source_files": 1, "source_files": [],
+            }
+            inst.resolve.return_value = None
+            inst.remove_asset.return_value = 2
+            MockStore.return_value = inst
+            result = runner.invoke(cli, ["remove", "deadbeef", "--identity", "sidecar"])
+        assert result.exit_code == 0, result.output
+        inst.remove_asset.assert_called_once_with("deadbeef")
+        assert "Removed 2 chunks from deadbeef" in result.output
+
+
+class TestIndexRoundTripRealStore:
+    """Drive index -> stats -> search through a REAL Chroma store in a temp
+    dir. Every other CLI test mocks the store, so only this one proves the
+    CLI writes the chunk shape the store expects (asset_id, no path) and that
+    the store's resolver hands a path back to the printer."""
+
+    def test_index_stats_search_with_path_identity(self, runner, tmp_path, tiny_video,
+                                                   monkeypatch):
+        from sentrysearch import store as store_mod
+
+        # Keep the real ~/.sentrysearch index out of reach.
+        monkeypatch.setattr(store_mod, "DEFAULT_DB_PATH", tmp_path / "db")
+        fake_vec = [0.1] * 768
+        mock_embedder = MagicMock()
+        mock_embedder.embed_video_chunk.return_value = fake_vec
+        abs_path = os.path.abspath(tiny_video)
+
+        with patch("sentrysearch.embedder.get_embedder", return_value=mock_embedder), \
+             patch("sentrysearch.chunker.is_still_frame_chunk", return_value=False):
+            result = runner.invoke(cli, [
+                "index", tiny_video, "--no-preprocess", "--backend", "local",
+                "--model", "qwen2b",
+            ])
+        assert result.exit_code == 0, result.output
+        assert "Indexed 1 new chunks from 1 files" in result.output
+
+        real = store_mod.SentryStore(db_path=tmp_path / "db", backend="local", model="qwen2b")
+        metas = real.collection.get(include=["metadatas"])["metadatas"]
+        assert len(metas) == 1
+        assert metas[0]["asset_id"] == abs_path
+        assert "source_file" not in metas[0]
+        assert real.has_chunk(real.make_chunk_id(abs_path, 0.0))
+
+        # Second run: the fast path recognises the clip under the same key.
+        with patch("sentrysearch.embedder.get_embedder", return_value=mock_embedder), \
+             patch("sentrysearch.chunker.chunk_video") as mock_chunk_video:
+            result = runner.invoke(cli, [
+                "index", tiny_video, "--no-preprocess", "--backend", "local",
+                "--model", "qwen2b",
+            ])
+        assert result.exit_code == 0, result.output
+        mock_chunk_video.assert_not_called()
+        assert "already indexed" in result.output
+
+        result = runner.invoke(cli, ["stats"])
+        assert result.exit_code == 0, result.output
+        assert abs_path in result.output
+        assert "[missing]" not in result.output
+
+        with patch("sentrysearch.embedder.get_embedder", return_value=mock_embedder), \
+             patch("sentrysearch.search.embed_query", return_value=fake_vec):
+            result = runner.invoke(cli, ["search", "anything", "--no-trim"])
+        assert result.exit_code == 0, result.output
+        assert os.path.basename(tiny_video) in result.output

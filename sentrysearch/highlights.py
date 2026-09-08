@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .store import SentryStore
+from .store import SentryStore, _stored_asset_id
 
 
 SCORING_METHODS = ("centroid", "knn", "lof")
@@ -120,18 +120,21 @@ def rank_highlights(
     against_embedding: np.ndarray | None = None,
     against_mode: str = "within",
     against_pool: int = 50,
-    source_files: set[str] | None = None,
+    asset_ids: set[str] | None = None,
 ) -> list[dict]:
-    """Return up to *count* result dicts (source_file/start_time/end_time/score).
+    """Return up to *count* result dicts.
+
+    Each dict has asset_id, source_file (the id passed through the store's
+    resolver, None when it has no path), start_time, end_time and
+    similarity_score.
 
     When *against_embedding* is given:
       - "within": restrict scoring to the top-*against_pool* matches of the query.
       - "global": score over the full index, then weight by query similarity.
 
-    When *source_files* is given, restrict candidates to chunks whose
-    source_file is in that set (e.g. a folder scope). When None (the
-    default), every indexed chunk is eligible, unchanged from before this
-    parameter existed.
+    When *asset_ids* is given, restrict candidates to chunks whose asset_id
+    is in that set (e.g. a folder scope resolved by the caller). When None
+    (the default), every indexed chunk is eligible.
     """
     if method not in SCORING_METHODS:
         raise ValueError(f"method must be one of {SCORING_METHODS}")
@@ -146,9 +149,9 @@ def rank_highlights(
     Xn = _normalize(X)
     candidate_mask = np.ones(n, dtype=bool)
 
-    if source_files is not None:
+    if asset_ids is not None:
         candidate_mask &= np.array(
-            [m["source_file"] in source_files for m in metas], dtype=bool
+            [_stored_asset_id(m) in asset_ids for m in metas], dtype=bool
         )
 
     query_sim: np.ndarray | None = None
@@ -193,8 +196,10 @@ def rank_highlights(
         m = metas[i]
         # Recover this point's score from scores_sub via position in cand_idx
         local = int(np.where(cand_idx == i)[0][0])
+        asset_id = _stored_asset_id(m)
         results.append({
-            "source_file": m["source_file"],
+            "asset_id": asset_id,
+            "source_file": store.resolve(asset_id) if asset_id is not None else None,
             "start_time": float(m["start_time"]),
             "end_time": float(m["end_time"]),
             "similarity_score": float(scores_sub[local]),

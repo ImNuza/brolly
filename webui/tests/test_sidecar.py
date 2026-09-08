@@ -27,6 +27,17 @@ def isolated_data_dir(tmp_path, monkeypatch):
     return sidecar, data_dir
 
 
+def _register(sidecar, *paths):
+    """Give each path a location row. Under the assets model the writers that
+    attach derived data (add_segment, add_face, add_favorite,
+    add_to_collection) refuse an unregistered path, so tests that used to
+    write straight to a bare path register it first, as the metadata pass
+    (upsert_file) does in production."""
+    for path in paths:
+        if not sidecar.has_file(path):
+            sidecar.upsert_file(path)
+
+
 class TestDataDir:
     def test_default_data_dir_under_home_when_env_unset(self, monkeypatch):
         monkeypatch.delenv("BROLL_DATA", raising=False)
@@ -78,7 +89,7 @@ class TestPerPassTrackingMigration:
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
         con = sidecar.connect()
-        columns = {row["name"] for row in con.execute("PRAGMA table_info(files)").fetchall()}
+        columns = {row["name"] for row in con.execute("PRAGMA table_info(assets)").fetchall()}
         con.close()
         assert "ocr_done" in columns
         assert "speech_done" in columns
@@ -87,11 +98,7 @@ class TestPerPassTrackingMigration:
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
         sidecar.upsert_file("/videos/a.mp4")
-        con = sidecar.connect()
-        row = con.execute(
-            "SELECT ocr_done, speech_done FROM files WHERE path = ?", ("/videos/a.mp4",)
-        ).fetchone()
-        con.close()
+        row = sidecar.get_file("/videos/a.mp4")
         assert row["ocr_done"] == 0
         assert row["speech_done"] == 0
 
@@ -138,7 +145,7 @@ class TestPerPassTrackingMigration:
         sidecar.init_db()
         sidecar.init_db()  # must not raise on an already-migrated table
         con = sidecar.connect()
-        columns = [row["name"] for row in con.execute("PRAGMA table_info(files)").fetchall()]
+        columns = [row["name"] for row in con.execute("PRAGMA table_info(assets)").fetchall()]
         con.close()
         # Exactly one ocr_done column, not duplicated by a second ALTER.
         assert columns.count("ocr_done") == 1
@@ -271,6 +278,7 @@ class TestCounts:
     def test_counts_segments_split_by_source(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         sidecar.add_segment("/videos/a.mp4", start=0.0, end=1.0, source="ocr", text="Booth 12")
         sidecar.add_segment("/videos/a.mp4", start=1.0, end=2.0, source="ocr", text="Sale Today")
         sidecar.add_segment(
@@ -286,6 +294,7 @@ class TestSegmentsSearch:
     def test_search_segments_matches_text(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4", "/videos/b.mp4")
         sidecar.add_segment(
             "/videos/a.mp4", start=0.0, end=2.0, source="ocr", text="Grand Opening Sale"
         )
@@ -301,6 +310,7 @@ class TestSegmentsSearch:
     def test_search_segments_can_filter_by_source(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4", "/videos/b.mp4")
         sidecar.add_segment(
             "/videos/a.mp4", start=0.0, end=2.0, source="ocr", text="pineapple pizza"
         )
@@ -314,6 +324,7 @@ class TestSegmentsSearch:
     def test_search_segments_no_match_returns_empty(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         sidecar.add_segment("/videos/a.mp4", start=0.0, end=2.0, source="ocr", text="hello world")
         assert sidecar.search_segments("nonexistentword") == []
 
@@ -322,6 +333,7 @@ class TestSegmentsSearch:
         not match a segment containing only one of them."""
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4", "/videos/b.mp4")
         sidecar.add_segment(
             "/videos/a.mp4", start=0.0, end=2.0, source="ocr", text="Grand Opening Sale"
         )
@@ -335,6 +347,7 @@ class TestSegmentsSearch:
     def test_search_segments_source_filter_composes_with_query(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4", "/videos/b.mp4", "/videos/c.mp4")
         sidecar.add_segment(
             "/videos/a.mp4", start=0.0, end=2.0, source="ocr", text="pineapple pizza"
         )
@@ -354,6 +367,7 @@ class TestSegmentsSearch:
     ):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         sidecar.add_segment("/videos/a.mp4", start=0.0, end=2.0, source="ocr", text="hello world")
         assert sidecar.search_segments("   ") == []
 
@@ -405,6 +419,7 @@ class TestSegmentsSearchHostileInput:
     def test_no_crash_on_hostile_input(self, isolated_data_dir, query):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         sidecar.add_segment(
             "/videos/a.mp4", start=0.0, end=2.0, source="ocr", text="Booth 12 grand opening"
         )
@@ -421,10 +436,10 @@ class TestConnectTolerance:
         con1 = sidecar.connect()
         con2 = sidecar.connect()
         con1.execute(
-            "INSERT INTO files(path, indexed_at) VALUES (?, ?)", ("/videos/x.mp4", "now")
+            "INSERT INTO assets(id, indexed_at) VALUES (?, ?)", ("a" * 32, "now")
         )
         con1.commit()
-        row = con2.execute("SELECT path FROM files WHERE path = ?", ("/videos/x.mp4",)).fetchone()
+        row = con2.execute("SELECT id FROM assets WHERE id = ?", ("a" * 32,)).fetchone()
         assert row is not None
         con1.close()
         con2.close()
@@ -457,27 +472,33 @@ class TestCollectionsAndFavoritesSchema:
         collection_id = con.execute(
             "SELECT id FROM collections WHERE name = ?", ("My Picks",)
         ).fetchone()[0]
+        con.close()
+        sidecar.upsert_file("/videos/a.mp4")
+        asset_id = sidecar.asset_for_path("/videos/a.mp4")
+        con = sidecar.connect()
         con.execute(
-            "INSERT INTO collection_members(collection_id, file, timecode, added_at) "
+            "INSERT INTO collection_members(collection_id, asset_id, timecode, added_at) "
             "VALUES (?, ?, ?, ?)",
-            (collection_id, "/videos/a.mp4", 3.5, "now"),
+            (collection_id, asset_id, 3.5, "now"),
         )
         con.commit()
         row = con.execute(
-            "SELECT file, timecode FROM collection_members WHERE collection_id = ?",
+            "SELECT asset_id, timecode FROM collection_members WHERE collection_id = ?",
             (collection_id,),
         ).fetchone()
-        assert tuple(row) == ("/videos/a.mp4", 3.5)
+        assert tuple(row) == (asset_id, 3.5)
         con.close()
 
     def test_favorites_table_usable(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        sidecar.upsert_file("/videos/a.mp4")
+        asset_id = sidecar.asset_for_path("/videos/a.mp4")
         con = sidecar.connect()
-        con.execute("INSERT INTO favorites(file, added_at) VALUES (?, ?)", ("/videos/a.mp4", "now"))
+        con.execute("INSERT INTO favorites(asset_id, added_at) VALUES (?, ?)", (asset_id, "now"))
         con.commit()
         row = con.execute(
-            "SELECT file FROM favorites WHERE file = ?", ("/videos/a.mp4",)
+            "SELECT asset_id FROM favorites WHERE asset_id = ?", (asset_id,)
         ).fetchone()
         assert row is not None
         con.close()
@@ -514,6 +535,7 @@ class TestCreateAndListCollections:
     def test_list_collections_includes_member_count(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4", "/videos/b.mp4")
         collection_id = sidecar.create_collection("My Picks")
         sidecar.add_to_collection(collection_id, "/videos/a.mp4")
         sidecar.add_to_collection(collection_id, "/videos/b.mp4")
@@ -552,6 +574,7 @@ class TestDeleteCollection:
     def test_delete_collection_removes_its_members(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         collection_id = sidecar.create_collection("My Picks")
         sidecar.add_to_collection(collection_id, "/videos/a.mp4")
         sidecar.delete_collection(collection_id)
@@ -560,6 +583,7 @@ class TestDeleteCollection:
     def test_delete_collection_does_not_affect_other_collections(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         keep_id = sidecar.create_collection("Keep")
         delete_id = sidecar.create_collection("Delete")
         sidecar.add_to_collection(keep_id, "/videos/a.mp4")
@@ -582,6 +606,7 @@ class TestCollectionMembers:
     def test_add_to_collection_appears_in_members(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         collection_id = sidecar.create_collection("My Picks")
         sidecar.add_to_collection(collection_id, "/videos/a.mp4", timecode=3.5)
         members = sidecar.get_collection_members(collection_id)
@@ -593,6 +618,7 @@ class TestCollectionMembers:
     def test_add_to_collection_timecode_defaults_to_none(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         collection_id = sidecar.create_collection("My Picks")
         sidecar.add_to_collection(collection_id, "/videos/a.mp4")
         members = sidecar.get_collection_members(collection_id)
@@ -603,6 +629,7 @@ class TestCollectionMembers:
         a duplicate row."""
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         collection_id = sidecar.create_collection("My Picks")
         sidecar.add_to_collection(collection_id, "/videos/a.mp4", timecode=1.0)
         sidecar.add_to_collection(collection_id, "/videos/a.mp4", timecode=1.0)
@@ -612,6 +639,7 @@ class TestCollectionMembers:
     def test_same_file_can_belong_to_different_collections(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         first_id = sidecar.create_collection("First")
         second_id = sidecar.create_collection("Second")
         sidecar.add_to_collection(first_id, "/videos/a.mp4")
@@ -622,6 +650,7 @@ class TestCollectionMembers:
     def test_remove_from_collection_deletes_member(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         collection_id = sidecar.create_collection("My Picks")
         sidecar.add_to_collection(collection_id, "/videos/a.mp4")
         sidecar.remove_from_collection(collection_id, "/videos/a.mp4")
@@ -630,6 +659,7 @@ class TestCollectionMembers:
     def test_remove_from_collection_only_removes_matching_file(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4", "/videos/b.mp4")
         collection_id = sidecar.create_collection("My Picks")
         sidecar.add_to_collection(collection_id, "/videos/a.mp4")
         sidecar.add_to_collection(collection_id, "/videos/b.mp4")
@@ -647,16 +677,19 @@ class TestCollectionMembers:
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
         collection_id = sidecar.create_collection("My Picks")
+        _register(sidecar, "/videos/later.mp4", "/videos/earlier.mp4")
+        later = sidecar.asset_for_path("/videos/later.mp4")
+        earlier = sidecar.asset_for_path("/videos/earlier.mp4")
         con = sidecar.connect()
         con.execute(
-            "INSERT INTO collection_members(collection_id, file, timecode, added_at) "
+            "INSERT INTO collection_members(collection_id, asset_id, timecode, added_at) "
             "VALUES (?, ?, ?, ?)",
-            (collection_id, "/videos/later.mp4", None, "2026-01-02T00:00:00+00:00"),
+            (collection_id, later, None, "2026-01-02T00:00:00+00:00"),
         )
         con.execute(
-            "INSERT INTO collection_members(collection_id, file, timecode, added_at) "
+            "INSERT INTO collection_members(collection_id, asset_id, timecode, added_at) "
             "VALUES (?, ?, ?, ?)",
-            (collection_id, "/videos/earlier.mp4", None, "2026-01-01T00:00:00+00:00"),
+            (collection_id, earlier, None, "2026-01-01T00:00:00+00:00"),
         )
         con.commit()
         con.close()
@@ -675,6 +708,7 @@ class TestFavorites:
     def test_add_favorite_then_is_favorite_true(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         sidecar.add_favorite("/videos/a.mp4")
         assert sidecar.is_favorite("/videos/a.mp4") is True
 
@@ -686,6 +720,7 @@ class TestFavorites:
     def test_add_favorite_sets_server_side_timestamp(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         sidecar.add_favorite("/videos/a.mp4")
         favorites = sidecar.list_favorites()
         assert favorites[0]["added_at"]  # non-empty, server-generated
@@ -693,6 +728,7 @@ class TestFavorites:
     def test_add_favorite_twice_does_not_duplicate(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         sidecar.add_favorite("/videos/a.mp4")
         sidecar.add_favorite("/videos/a.mp4")
         assert len(sidecar.list_favorites()) == 1
@@ -700,6 +736,7 @@ class TestFavorites:
     def test_remove_favorite_then_is_favorite_false(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         sidecar.add_favorite("/videos/a.mp4")
         sidecar.remove_favorite("/videos/a.mp4")
         assert sidecar.is_favorite("/videos/a.mp4") is False
@@ -712,6 +749,7 @@ class TestFavorites:
     def test_list_favorites_returns_all(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4", "/videos/b.mp4")
         sidecar.add_favorite("/videos/a.mp4")
         sidecar.add_favorite("/videos/b.mp4")
         files = {row["file"] for row in sidecar.list_favorites()}
@@ -731,6 +769,7 @@ class TestCollectionsAndFavoritesPersistAcrossReconnect:
     def test_collection_and_member_survive_reconnect(self, isolated_data_dir):
         sidecar, data_dir = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         collection_id = sidecar.create_collection("My Picks")
         sidecar.add_to_collection(collection_id, "/videos/a.mp4", timecode=2.0)
 
@@ -748,6 +787,7 @@ class TestCollectionsAndFavoritesPersistAcrossReconnect:
     def test_favorite_survives_reconnect(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         sidecar.add_favorite("/videos/a.mp4")
 
         import importlib
@@ -806,7 +846,7 @@ class TestFacesSchemaMigration:
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
         con = sidecar.connect()
-        columns = {row["name"] for row in con.execute("PRAGMA table_info(files)").fetchall()}
+        columns = {row["name"] for row in con.execute("PRAGMA table_info(assets)").fetchall()}
         con.close()
         assert "faces_done" in columns
 
@@ -814,11 +854,7 @@ class TestFacesSchemaMigration:
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
         sidecar.upsert_file("/videos/a.mp4")
-        con = sidecar.connect()
-        row = con.execute(
-            "SELECT faces_done FROM files WHERE path = ?", ("/videos/a.mp4",)
-        ).fetchone()
-        con.close()
+        row = sidecar.get_file("/videos/a.mp4")
         assert row["faces_done"] == 0
 
     def test_migration_adds_faces_done_to_tier2_db_without_losing_rows(self, isolated_data_dir):
@@ -866,7 +902,7 @@ class TestFacesSchemaMigration:
         sidecar.init_db()
         sidecar.init_db()
         con = sidecar.connect()
-        columns = [row["name"] for row in con.execute("PRAGMA table_info(files)").fetchall()]
+        columns = [row["name"] for row in con.execute("PRAGMA table_info(assets)").fetchall()]
         con.close()
         assert columns.count("faces_done") == 1
 
@@ -917,6 +953,7 @@ class TestAddAndListFaces:
     def test_add_face_roundtrips_all_fields_and_exact_embedding_bytes(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         embedding = bytes(range(64))
         sidecar.add_face(
             "/videos/a.mp4",
@@ -943,6 +980,7 @@ class TestAddAndListFaces:
     def test_all_faces_returns_every_stored_detection(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4", "/videos/b.mp4")
         for t in (0.0, 2.0):
             sidecar.add_face(
                 "/videos/a.mp4", t=t, x=0.1, y=0.1, w=0.2, h=0.2,
@@ -959,6 +997,7 @@ class TestAddAndListFaces:
     def test_face_counts(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         assert sidecar.face_counts() == {"faces": 0, "persons": 0}
         sidecar.add_face(
             "/videos/a.mp4", t=0.0, x=0.1, y=0.1, w=0.2, h=0.2,
@@ -1056,6 +1095,7 @@ class TestPersons:
         deleting a person must never delete footage detections."""
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         sidecar.add_face(
             "/videos/a.mp4", t=0.0, x=0.1, y=0.1, w=0.2, h=0.2,
             det_score=0.9, embedding=b"\x01",
@@ -1290,6 +1330,7 @@ class TestMergePersons:
     def test_merge_never_touches_faces_table(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         sidecar.add_face(
             "/videos/a.mp4", t=0.0, x=0.1, y=0.1, w=0.2, h=0.2,
             det_score=0.9, embedding=b"\x01",
@@ -1378,6 +1419,7 @@ class TestListPersonsFolderScope:
 
 
 def _add_face_at(sidecar, file: str, t: float, emb: bytes = b"\x01") -> None:
+    _register(sidecar, file)
     sidecar.add_face(file, t=t, x=0.1, y=0.1, w=0.2, h=0.2, det_score=0.9, embedding=emb)
 
 
@@ -1408,6 +1450,7 @@ class TestFacesForFiles:
     def test_rows_carry_all_detection_fields(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
+        _register(sidecar, "/videos/a.mp4")
         sidecar.add_face(
             "/videos/a.mp4", t=4.0, x=0.25, y=0.1, w=0.2, h=0.3,
             det_score=0.87, embedding=b"emb-bytes",
@@ -1432,7 +1475,7 @@ class TestFacesForFiles:
         sidecar.init_db()
         paths = [f"/videos/clip{i:04d}.mp4" for i in range(1200)]
         for path in paths[:3]:
-            _add_face_at(sidecar, path, 0.0)
+            _add_face_at(sidecar, path, 0.0)  # registers the path too
         faces = sidecar.faces_for_files(paths)
         assert len(faces) == 3
         assert [f["id"] for f in faces] == sorted(f["id"] for f in faces)
@@ -1607,17 +1650,18 @@ class TestFingerprintMigration:
         sidecar.init_db()
         con = sidecar.connect()
         try:
-            columns = {row["name"] for row in con.execute("PRAGMA table_info(files)").fetchall()}
-            indexes = {
-                row["name"]
-                for row in con.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'index'"
-                ).fetchall()
-            }
+            columns = {row["name"] for row in con.execute("PRAGMA table_info(assets)").fetchall()}
+            unique_columns = set()
+            for idx in con.execute("PRAGMA index_list(assets)").fetchall():
+                if idx["unique"]:
+                    for col in con.execute(f"PRAGMA index_info({idx['name']})").fetchall():
+                        unique_columns.add(col["name"])
         finally:
             con.close()
         assert "fingerprint" in columns
-        assert "idx_files_fingerprint" in indexes
+        # One asset per set of bytes: the fingerprint is UNIQUE, which is
+        # what lets ensure_asset find-or-create with ON CONFLICT DO NOTHING.
+        assert "fingerprint" in unique_columns
 
     def test_new_rows_default_fingerprint_to_null(self, isolated_data_dir):
         sidecar, _ = isolated_data_dir
@@ -1674,7 +1718,7 @@ class TestFingerprintMigration:
         sidecar.init_db()
         sidecar.init_db()
         con = sidecar.connect()
-        columns = [row["name"] for row in con.execute("PRAGMA table_info(files)").fetchall()]
+        columns = [row["name"] for row in con.execute("PRAGMA table_info(assets)").fetchall()]
         con.close()
         assert columns.count("fingerprint") == 1
 
@@ -1775,11 +1819,11 @@ class TestFingerprintAccessors:
 
 
 class TestRenameFile:
-    """rename_file re-keys a moved clip across every path-keyed table (files,
-    segments for both OCR and transcript, favorites, collection_members, faces)
-    in one transaction, so the whole index follows the clip and nothing is left
-    pointing at the old path. It returns False for an unknown source and
-    refuses (ValueError) to fold a move onto an already-indexed target."""
+    """rename_file moves a clip's location row from the old path to the new
+    one; segments, favorites, collection_members and faces are keyed by asset
+    and follow without being touched, so every reader shows the new path.
+    It returns False for an unknown source and refuses (ValueError) to fold a
+    move onto a path that is already a location of a different asset."""
 
     def _populate_all_tables(self, sidecar, path):
         """Give *path* a row in every path-keyed table, returning the id of the
@@ -1893,37 +1937,37 @@ class TestRenameFile:
         assert moved[0]["t"] == 2.0
 
     def test_rename_leaves_no_table_referencing_the_old_path(self, isolated_data_dir):
-        """The atomic guarantee, checked directly: after a successful rename,
-        not one path-keyed table still holds a row under the old path."""
+        """The atomic guarantee, checked directly: after a successful rename
+        the only path-keyed table (locations) has no row under the old path,
+        and every derived table still hangs off the SAME asset id: a rename
+        no longer re-keys segments/faces/favorites/members at all, because
+        they are keyed by asset, not path."""
         sidecar, _ = isolated_data_dir
         sidecar.init_db()
         old, new = "/videos/old_name.mp4", "/videos/new_name.mp4"
         self._populate_all_tables(sidecar, old)
+        asset_id = sidecar.asset_for_path(old)
 
         sidecar.rename_file(old, new)
 
+        assert sidecar.asset_for_path(old) is None
+        assert sidecar.asset_for_path(new) == asset_id
         con = sidecar.connect()
         try:
-            leftovers = {
+            keyed_to_asset = {
                 table: con.execute(
-                    f"SELECT COUNT(*) FROM {table} WHERE {column} = ?", (old,)
+                    f"SELECT COUNT(*) FROM {table} WHERE asset_id = ?", (asset_id,)
                 ).fetchone()[0]
-                for table, column in (
-                    ("files", "path"),
-                    ("segments", "file"),
-                    ("favorites", "file"),
-                    ("collection_members", "file"),
-                    ("faces", "file"),
-                )
+                for table in ("locations", "segments", "favorites", "collection_members", "faces")
             }
         finally:
             con.close()
-        assert leftovers == {
-            "files": 0,
-            "segments": 0,
-            "favorites": 0,
-            "collection_members": 0,
-            "faces": 0,
+        assert keyed_to_asset == {
+            "locations": 1,
+            "segments": 2,
+            "favorites": 1,
+            "collection_members": 1,
+            "faces": 1,
         }
 
     def test_rename_returns_false_when_source_absent(self, isolated_data_dir):
@@ -2321,3 +2365,1267 @@ class TestRenameCollisionMerging:
         assert changed == 2
         assert sidecar.get_person(p1)["folder"] == "day2"
         assert sidecar.get_person(p2)["folder"] == "day3"
+
+
+# ---------------------------------------------------------------------------
+# Assets and locations (identity model)
+# ---------------------------------------------------------------------------
+#
+# A clip's identity is its bytes (assets, keyed by uuid + fingerprint), a path
+# is only a location. These suites cover the migration from the path-keyed
+# schema, the registration rules ensure_asset applies, the identity API the
+# reconcile pass builds on, and the D-rules that changed a compatibility
+# function's semantics. Fingerprint tests use real files under tmp_path, at
+# least MIN_FINGERPRINT_SIZE bytes of distinct content each.
+
+import os
+import random
+import shutil
+import sqlite3
+import threading
+
+
+def _write_clip(directory, name: str, seed: int, size: int = 70000) -> str:
+    """Write *size* deterministic pseudo-random bytes (distinct per *seed*)
+    and return the resolved path string, the form the indexer stores."""
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / name
+    target.write_bytes(random.Random(seed).randbytes(size))
+    return str(target.resolve())
+
+
+# The pre-assets schema, copied verbatim from the last path-keyed sidecar
+# (git show HEAD:webui/sidecar.py), so the migration is exercised against the
+# exact tables a real user's database holds.
+_LEGACY_SCHEMA = [
+    """
+    CREATE TABLE files (
+        path TEXT PRIMARY KEY,
+        folder TEXT,
+        duration REAL,
+        captured_at TEXT,
+        captured_approx INTEGER,
+        width INTEGER,
+        height INTEGER,
+        phash TEXT,
+        indexed_at TEXT,
+        fingerprint TEXT,
+        ocr_done INTEGER DEFAULT 0,
+        speech_done INTEGER DEFAULT 0,
+        faces_done INTEGER DEFAULT 0
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_files_fingerprint ON files(fingerprint)",
+    """
+    CREATE VIRTUAL TABLE IF NOT EXISTS segments USING fts5(
+        file, start, "end", source, text
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS collections (
+        id INTEGER PRIMARY KEY,
+        name TEXT UNIQUE,
+        created_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS collection_members (
+        collection_id INTEGER,
+        file TEXT,
+        timecode REAL,
+        added_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS favorites (
+        file TEXT PRIMARY KEY,
+        added_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS faces (
+        id INTEGER PRIMARY KEY,
+        file TEXT,
+        t REAL,
+        x REAL,
+        y REAL,
+        w REAL,
+        h REAL,
+        det_score REAL,
+        embedding BLOB
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_faces_file ON faces(file)",
+    """
+    CREATE TABLE IF NOT EXISTS persons (
+        id INTEGER PRIMARY KEY,
+        name TEXT UNIQUE,
+        created_at TEXT,
+        embedding BLOB,
+        crop BLOB,
+        folder TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS skipped_files (
+        path TEXT PRIMARY KEY,
+        folder TEXT,
+        duration REAL,
+        updated_at TEXT
+    )
+    """,
+]
+
+_F1 = "v1:1000:1111111111111111"
+_F2 = "v1:2000:2222222222222222"
+
+
+def _build_legacy_db(sidecar, data_dir) -> None:
+    """Create a path-keyed database the way the old sidecar left it, with a
+    duplicate-fingerprint pair (a + a_copy), a NULL-fingerprint row (b), a
+    fingerprint pair whose durations disagree (c + c_other, D4), and
+    favorites/members for paths that have no files row (orphans, D5)."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(data_dir / "broll.sqlite3"))
+    for statement in _LEGACY_SCHEMA:
+        con.execute(statement)
+    con.executemany(
+        "INSERT INTO files(path, folder, duration, width, phash, indexed_at, fingerprint, "
+        "ocr_done, speech_done, faces_done) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("/v/a.mp4", "shoot", 10.0, 1920, "ph-a", "2026-01-01", _F1, 1, 0, 0),
+            ("/v/a_copy.mp4", "backup", 10.02, 1280, "ph-copy", "2026-01-02", _F1, 0, 1, 1),
+            ("/v/b.mp4", "shoot", 5.0, None, None, None, None, 0, 0, 0),
+            ("/v/c.mp4", "shoot", 20.0, None, None, None, _F2, 1, 1, 1),
+            ("/v/c_other.mp4", "shoot", 30.0, None, None, None, _F2, 0, 0, 0),
+        ],
+    )
+    con.executemany(
+        'INSERT INTO segments(file, start, "end", source, text) VALUES (?, ?, ?, ?, ?)',
+        [
+            ("/v/a.mp4", 0.0, 1.0, "ocr", "A OCR"),
+            ("/v/a_copy.mp4", 0.0, 1.0, "ocr", "COPY OCR"),
+            ("/v/a_copy.mp4", 2.0, 3.0, "speech", "COPY SPEECH"),
+            ("/v/b.mp4", 0.0, 1.0, "ocr", "B OCR"),
+            ("/v/ghost.mp4", 0.0, 1.0, "ocr", "GHOST OCR"),
+        ],
+    )
+    con.executemany(
+        "INSERT INTO faces(file, t, x, y, w, h, det_score, embedding) "
+        "VALUES (?, ?, 0.1, 0.1, 0.2, 0.2, 0.9, ?)",
+        [("/v/a.mp4", 1.0, b"\x01"), ("/v/a_copy.mp4", 1.0, b"\x02")],
+    )
+    con.executemany(
+        "INSERT INTO favorites(file, added_at) VALUES (?, ?)",
+        [
+            ("/v/a.mp4", "2026-02-02T00:00:00+00:00"),
+            ("/v/a_copy.mp4", "2026-02-01T00:00:00+00:00"),
+            ("/v/orphan.mp4", "2026-02-03T00:00:00+00:00"),
+        ],
+    )
+    con.execute("INSERT INTO collections(id, name, created_at) VALUES (1, 'picks', 'now')")
+    con.executemany(
+        "INSERT INTO collection_members(collection_id, file, timecode, added_at) "
+        "VALUES (?, ?, ?, ?)",
+        [
+            (1, "/v/a.mp4", 1.0, "2026-03-01"),
+            (1, "/v/a_copy.mp4", 2.0, "2026-03-02"),
+            (1, "/v/orphan2.mp4", 3.0, "2026-03-03"),
+        ],
+    )
+    con.execute(
+        "INSERT INTO persons(name, created_at, folder) VALUES ('Keep Me', 'now', NULL)"
+    )
+    con.execute(
+        "INSERT INTO skipped_files(path, folder, duration, updated_at) "
+        "VALUES ('/v/long.mp4', 'shoot', 999.0, 'now')"
+    )
+    con.commit()
+    con.close()
+
+
+def _table_names(sidecar) -> set:
+    con = sidecar.connect()
+    try:
+        return {
+            r["name"]
+            for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        }
+    finally:
+        con.close()
+
+
+class TestLegacyMigration:
+    """_migrate_to_assets converts the path-keyed schema into assets and
+    locations in one transaction, keyed on the schema_meta row (D1), with
+    duplicate fingerprints collapsed (D4) and orphan selections kept (D5)."""
+
+    def test_every_legacy_table_renamed_and_new_tables_created(self, isolated_data_dir):
+        sidecar, data_dir = isolated_data_dir
+        _build_legacy_db(sidecar, data_dir)
+        sidecar.init_db()
+        names = _table_names(sidecar)
+        assert {
+            "assets", "locations", "schema_meta", "segments", "faces",
+            "favorites", "collection_members",
+        } <= names
+        assert {
+            "legacy_files", "legacy_segments", "legacy_faces",
+            "legacy_favorites", "legacy_collection_members",
+        } <= names
+        assert "files" not in names
+        con = sidecar.connect()
+        try:
+            version = con.execute(
+                "SELECT value FROM schema_meta WHERE key = 'assets_version'"
+            ).fetchone()["value"]
+            # Legacy rows are kept, not dropped (a later release drops them).
+            legacy_n = con.execute("SELECT COUNT(*) FROM legacy_files").fetchone()[0]
+        finally:
+            con.close()
+        assert version == sidecar.SCHEMA_VERSION
+        assert legacy_n == 5
+
+    def test_duplicate_fingerprint_rows_collapse_into_one_asset_with_two_locations(
+        self, isolated_data_dir
+    ):
+        sidecar, data_dir = isolated_data_dir
+        _build_legacy_db(sidecar, data_dir)
+        sidecar.init_db()
+        a = sidecar.asset_for_path("/v/a.mp4")
+        assert a is not None
+        assert sidecar.asset_for_path("/v/a_copy.mp4") == a
+        asset = sidecar.get_asset(a)
+        assert asset["fingerprint"] == _F1
+        assert [loc["path"] for loc in asset["locations"]] == ["/v/a.mp4", "/v/a_copy.mp4"]
+        # Each location keeps its own folder label.
+        assert [loc["folder"] for loc in asset["locations"]] == ["shoot", "backup"]
+        # Metadata comes from the first path by sort order.
+        assert asset["duration"] == 10.0
+        assert asset["width"] == 1920
+        assert asset["phash"] == "ph-a"
+        # Nothing was on disk at migration time: stat columns NULL, and
+        # missing_since stays NULL (an absent file may be an offline drive).
+        assert asset["locations"][0]["size"] is None
+        assert all(loc["missing_since"] is None for loc in asset["locations"])
+
+    def test_per_pass_flags_are_ored_across_the_group(self, isolated_data_dir):
+        sidecar, data_dir = isolated_data_dir
+        _build_legacy_db(sidecar, data_dir)
+        sidecar.init_db()
+        asset = sidecar.get_asset(sidecar.asset_for_path("/v/a.mp4"))
+        assert (asset["ocr_done"], asset["speech_done"], asset["faces_done"]) == (1, 1, 1)
+        assert sidecar.is_ocr_done("/v/a_copy.mp4") is True
+
+    def test_segments_come_from_the_row_whose_pass_finished_per_source(
+        self, isolated_data_dir
+    ):
+        """D4: OCR from a (ocr_done=1 there), speech from a_copy (speech_done=1
+        there); a_copy's OCR text is dropped so nothing is doubled."""
+        sidecar, data_dir = isolated_data_dir
+        _build_legacy_db(sidecar, data_dir)
+        sidecar.init_db()
+        a = sidecar.asset_for_path("/v/a.mp4")
+        ocr = [s for s in sidecar.search_segments("OCR", source="ocr") if s["asset_id"] == a]
+        assert [s["text"] for s in ocr] == ["A OCR"]
+        speech = sidecar.search_segments("SPEECH", source="speech")
+        assert [(s["asset_id"], s["text"]) for s in speech] == [(a, "COPY SPEECH")]
+
+    def test_faces_come_from_the_row_whose_faces_pass_finished(self, isolated_data_dir):
+        sidecar, data_dir = isolated_data_dir
+        _build_legacy_db(sidecar, data_dir)
+        sidecar.init_db()
+        faces = sidecar.faces_for_files(["/v/a.mp4"])
+        assert [f["embedding"] for f in faces] == [b"\x02"]
+        assert faces[0]["asset_id"] == sidecar.asset_for_path("/v/a.mp4")
+
+    def test_favorites_and_members_are_unioned_and_deduped(self, isolated_data_dir):
+        sidecar, data_dir = isolated_data_dir
+        _build_legacy_db(sidecar, data_dir)
+        sidecar.init_db()
+        a = sidecar.asset_for_path("/v/a.mp4")
+        favorites = {f["asset_id"]: f for f in sidecar.list_favorites()}
+        assert len(favorites) == 2  # the pair collapsed, plus the orphan
+        assert favorites[a]["added_at"] == "2026-02-01T00:00:00+00:00"  # earliest kept
+        members = sidecar.get_collection_members(1)
+        assert len(members) == 2
+        assert [m["asset_id"] for m in members][0] == a
+        assert members[0]["timecode"] == 1.0
+
+    def test_orphan_selection_paths_get_a_null_fingerprint_asset(self, isolated_data_dir):
+        """D5: a favorite or member whose path has no files row is kept on a
+        new asset with NULL fingerprint and a location row, never dropped."""
+        sidecar, data_dir = isolated_data_dir
+        _build_legacy_db(sidecar, data_dir)
+        sidecar.init_db()
+        for path in ("/v/orphan.mp4", "/v/orphan2.mp4", "/v/ghost.mp4"):
+            asset_id = sidecar.asset_for_path(path)
+            assert asset_id is not None, path
+            asset = sidecar.get_asset(asset_id)
+            assert asset["fingerprint"] is None
+            assert [loc["path"] for loc in asset["locations"]] == [path]
+            assert asset["locations"][0]["missing_since"] is None
+        assert sidecar.is_favorite("/v/orphan.mp4") is True
+        assert any(m["file"] == "/v/orphan2.mp4" for m in sidecar.get_collection_members(1))
+        assert [s["file"] for s in sidecar.search_segments("GHOST")] == ["/v/ghost.mp4"]
+
+    def test_null_fingerprint_row_is_its_own_asset(self, isolated_data_dir):
+        sidecar, data_dir = isolated_data_dir
+        _build_legacy_db(sidecar, data_dir)
+        sidecar.init_db()
+        b = sidecar.get_file("/v/b.mp4")
+        assert b["fingerprint"] is None
+        assert b["duration"] == 5.0
+        assert [s["file"] for s in sidecar.search_segments("B OCR")] == ["/v/b.mp4"]
+
+    def test_disagreeing_durations_are_not_merged(self, isolated_data_dir):
+        """D4: same fingerprint but durations 20 s vs 30 s cannot be one clip,
+        so the later row gets its own asset with fingerprint NULL."""
+        sidecar, data_dir = isolated_data_dir
+        _build_legacy_db(sidecar, data_dir)
+        sidecar.init_db()
+        c = sidecar.get_file("/v/c.mp4")
+        other = sidecar.get_file("/v/c_other.mp4")
+        assert c["asset_id"] != other["asset_id"]
+        assert c["fingerprint"] == _F2
+        assert other["fingerprint"] is None
+        assert other["duration"] == 30.0
+
+    def test_untouched_tables_survive_and_counts_reflect_assets(self, isolated_data_dir):
+        sidecar, data_dir = isolated_data_dir
+        _build_legacy_db(sidecar, data_dir)
+        sidecar.init_db()
+        assert [p["name"] for p in sidecar.list_persons()] == ["Keep Me"]
+        assert [s["path"] for s in sidecar.list_skipped()] == ["/v/long.mp4"]
+        # a+a_copy, b, c, c_other, orphan, orphan2, ghost
+        assert sidecar.counts()["files"] == 7
+        assert len(sidecar.list_paths()) == 8
+
+    def test_second_init_db_is_a_noop(self, isolated_data_dir):
+        sidecar, data_dir = isolated_data_dir
+        _build_legacy_db(sidecar, data_dir)
+        sidecar.init_db()
+        before = {p: sidecar.asset_for_path(p) for p in sidecar.list_paths()}
+        counts_before = sidecar.counts()
+        favorites_before = sidecar.list_favorites()
+        sidecar.init_db()
+        assert {p: sidecar.asset_for_path(p) for p in sidecar.list_paths()} == before
+        assert sidecar.counts() == counts_before
+        assert sidecar.list_favorites() == favorites_before
+        assert "files" not in _table_names(sidecar)
+
+    def test_failure_before_schema_meta_write_rolls_everything_back(
+        self, isolated_data_dir, monkeypatch
+    ):
+        """D1 crash safety: the migration is one BEGIN IMMEDIATE transaction
+        whose last write is the schema_meta row. A failure right before it
+        must leave the legacy tables byte-for-byte as they were (still under
+        their original names) and a rerun must complete."""
+        sidecar, data_dir = isolated_data_dir
+        _build_legacy_db(sidecar, data_dir)
+
+        def boom(con):
+            raise RuntimeError("simulated crash before schema_meta")
+
+        # A scoped context: monkeypatch.undo() would also undo the fixture's
+        # BROLL_DATA and point the rerun at the real ~/.sentrysearch data dir.
+        with monkeypatch.context() as patched:
+            patched.setattr(sidecar, "_write_schema_version", boom)
+            with pytest.raises(RuntimeError, match="simulated crash"):
+                sidecar.init_db()
+
+        names = _table_names(sidecar)
+        assert "files" in names
+        assert "legacy_files" not in names
+        assert "assets" not in names
+        con = sidecar.connect()
+        try:
+            assert con.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 5
+            assert con.execute("SELECT COUNT(*) FROM favorites").fetchone()[0] == 3
+            assert con.execute("SELECT COUNT(*) FROM segments").fetchone()[0] == 5
+        finally:
+            con.close()
+
+        assert sidecar.data_dir() == data_dir
+        sidecar.init_db()
+        assert sidecar.asset_for_path("/v/a.mp4") is not None
+        assert sidecar.asset_for_path("/v/a_copy.mp4") == sidecar.asset_for_path("/v/a.mp4")
+        assert sidecar.counts()["files"] == 7
+
+    def test_stale_legacy_writes_raise_instead_of_losing_rows(self, isolated_data_dir):
+        """D1 guard: an older checkout run after the migration recreates a
+        path-keyed files table and writes into it; init_db must refuse
+        rather than migrate over or ignore those rows. An empty stale table
+        is harmless and ignored."""
+        sidecar, data_dir = isolated_data_dir
+        _build_legacy_db(sidecar, data_dir)
+        sidecar.init_db()
+        con = sidecar.connect()
+        con.execute(_LEGACY_SCHEMA[0])
+        con.commit()
+        con.close()
+        sidecar.init_db()  # empty stale table: no raise
+        con = sidecar.connect()
+        con.execute("INSERT INTO files(path, duration) VALUES ('/v/new.mp4', 1.0)")
+        con.commit()
+        con.close()
+        with pytest.raises(RuntimeError, match="legacy 'files' table"):
+            sidecar.init_db()
+
+    def test_fresh_db_writes_schema_meta_and_never_migrates(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        names = _table_names(sidecar)
+        assert "schema_meta" in names
+        assert not any(n.startswith("legacy_") for n in names)
+        assert "files" not in names
+
+
+class TestConnectPragmas:
+    def test_wal_journal_mode_and_busy_timeout(self, isolated_data_dir):
+        """D2: WAL lets the index subprocess and the server interleave; the
+        busy timeout makes a writer wait for another writer's transaction
+        instead of raising 'database is locked'."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        con = sidecar.connect()
+        try:
+            assert con.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+            assert con.execute("PRAGMA busy_timeout").fetchone()[0] == 10000
+            assert con.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        finally:
+            con.close()
+
+
+class TestEnsureAsset:
+    def test_readable_file_gets_fingerprint_stat_columns_and_folder(
+        self, isolated_data_dir, tmp_path
+    ):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        root = tmp_path / "footage"
+        path = _write_clip(root / "day1", "clip.mp4", seed=1)
+        asset_id = sidecar.ensure_asset(path, root=root)
+        assert len(asset_id) == 32
+        asset = sidecar.get_asset(asset_id)
+        from webui import fingerprint
+
+        assert asset["fingerprint"] == fingerprint.compute_fingerprint(path)
+        loc = asset["locations"][0]
+        st = os.stat(path)
+        assert loc["path"] == path
+        assert loc["folder"] == "day1"
+        assert (loc["size"], loc["mtime_ns"], loc["inode"], loc["dev"]) == (
+            st.st_size, st.st_mtime_ns, st.st_ino, st.st_dev,
+        )
+        assert loc["first_seen_at"] and loc["last_seen_at"]
+        assert loc["missing_since"] is None
+        # A file directly under the root is labelled "." like the indexer does.
+        top = _write_clip(root, "top.mp4", seed=2)
+        sidecar.ensure_asset(top, root=root)
+        assert sidecar.get_file(top)["folder"] == "."
+
+    def test_identical_copy_attaches_as_second_location_of_same_asset(
+        self, isolated_data_dir, tmp_path
+    ):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        a = _write_clip(tmp_path, "a.mp4", seed=1)
+        b = str((tmp_path / "b.mp4").resolve())
+        shutil.copyfile(a, b)
+        assert sidecar.ensure_asset(a) == sidecar.ensure_asset(b)
+        assert [loc["path"] for loc in sidecar.locations_for(sidecar.asset_for_path(a))] == [a, b]
+        assert sidecar.counts()["files"] == 1
+
+    def test_different_bytes_are_different_assets(self, isolated_data_dir, tmp_path):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        a = _write_clip(tmp_path, "a.mp4", seed=1)
+        b = _write_clip(tmp_path, "b.mp4", seed=2)
+        assert sidecar.ensure_asset(a) != sidecar.ensure_asset(b)
+
+    def test_unreadable_path_gets_null_fingerprint_asset_and_null_stat(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        asset_id = sidecar.ensure_asset("/Volumes/Offline/clip.mp4")
+        asset = sidecar.get_asset(asset_id)
+        assert asset["fingerprint"] is None
+        loc = asset["locations"][0]
+        assert (loc["size"], loc["mtime_ns"], loc["inode"], loc["dev"]) == (None,) * 4
+        assert loc["missing_since"] is None
+        # Calling again returns the same id without creating anything.
+        assert sidecar.ensure_asset("/Volumes/Offline/clip.mp4") == asset_id
+        assert sidecar.counts()["files"] == 1
+
+    def test_file_under_size_floor_is_never_fingerprinted(self, isolated_data_dir, tmp_path):
+        """D6: a 0-byte export or a copy in its first instant looks like a
+        tiny file; fingerprinting it would identify the wrong bytes."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        tiny = _write_clip(tmp_path, "tiny.mp4", seed=1, size=65535)
+        asset = sidecar.get_asset(sidecar.ensure_asset(tiny))
+        assert asset["fingerprint"] is None
+        assert asset["locations"][0]["size"] is None
+        exact = _write_clip(tmp_path, "exact.mp4", seed=2, size=65536)
+        assert sidecar.get_asset(sidecar.ensure_asset(exact))["fingerprint"] is not None
+
+    def test_existing_unchanged_location_does_no_fingerprint_io(
+        self, isolated_data_dir, tmp_path, monkeypatch
+    ):
+        """D8: with a location row whose (size, mtime_ns) match the live
+        stat, ensure_asset returns the id without reading the file."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        a = _write_clip(tmp_path, "a.mp4", seed=1)
+        asset_id = sidecar.ensure_asset(a)
+
+        def boom(_path):
+            raise AssertionError("fingerprint must not be recomputed")
+
+        monkeypatch.setattr(sidecar._fingerprint, "compute_fingerprint", boom)
+        assert sidecar.ensure_asset_ex(a) == (asset_id, None)
+
+    def test_changed_mtime_same_bytes_refreshes_stat_columns(self, isolated_data_dir, tmp_path):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        a = _write_clip(tmp_path, "a.mp4", seed=1)
+        asset_id = sidecar.ensure_asset(a)
+        old_mtime = sidecar.locations_for(asset_id)[0]["mtime_ns"]
+        os.utime(a, ns=(old_mtime + 5_000_000_000, old_mtime + 5_000_000_000))
+        assert sidecar.ensure_asset_ex(a) == (asset_id, None)
+        loc = sidecar.locations_for(asset_id)[0]
+        assert loc["mtime_ns"] == old_mtime + 5_000_000_000
+        assert sidecar.counts()["files"] == 1
+
+    def test_replaced_in_place_repoints_location_and_carries_selections(
+        self, isolated_data_dir, tmp_path
+    ):
+        """D8: different bytes at the same path. The location re-points to
+        the asset for the new bytes; the old asset, left with no location,
+        hands its favorite and membership over and is deleted, and its id is
+        reported so the caller can remove its chunks."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        a = _write_clip(tmp_path, "a.mp4", seed=1)
+        old_id = sidecar.ensure_asset(a)
+        sidecar.add_favorite(a)
+        cid = sidecar.create_collection("picks")
+        sidecar.add_to_collection(cid, a, timecode=4.0)
+        sidecar.add_segment(a, start=0.0, end=1.0, source="ocr", text="old bytes")
+
+        _write_clip(tmp_path, "a.mp4", seed=99)
+        os.utime(a, ns=(1, 1))  # make sure the mtime differs even on a coarse FS
+        new_id, replaced = sidecar.ensure_asset_ex(a)
+
+        assert replaced == old_id
+        assert new_id != old_id
+        assert sidecar.get_asset(old_id) is None
+        assert sidecar.asset_for_path(a) == new_id
+        assert sidecar.is_favorite(a) is True
+        assert [m["asset_id"] for m in sidecar.get_collection_members(cid)] == [new_id]
+        assert sidecar.get_collection_members(cid)[0]["timecode"] == 4.0
+        # Derived text described the OLD bytes and goes with the old asset.
+        assert sidecar.search_segments("old") == []
+        from webui import fingerprint
+
+        assert sidecar.get_asset(new_id)["fingerprint"] == fingerprint.compute_fingerprint(a)
+
+    def test_replaced_in_place_keeps_old_asset_when_a_copy_remains(
+        self, isolated_data_dir, tmp_path
+    ):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        a = _write_clip(tmp_path, "a.mp4", seed=1)
+        copy = str((tmp_path / "copy.mp4").resolve())
+        shutil.copyfile(a, copy)
+        old_id = sidecar.ensure_asset(a)
+        sidecar.ensure_asset(copy)
+        sidecar.add_favorite(a)
+
+        _write_clip(tmp_path, "a.mp4", seed=42)
+        os.utime(a, ns=(1, 1))
+        new_id, replaced = sidecar.ensure_asset_ex(a)
+
+        assert replaced is None
+        assert new_id != old_id
+        assert [loc["path"] for loc in sidecar.locations_for(old_id)] == [copy]
+        assert sidecar.is_favorite(copy) is True
+        assert sidecar.is_favorite(a) is False
+
+    def test_null_fingerprint_asset_claims_fingerprint_when_file_appears(
+        self, isolated_data_dir, tmp_path
+    ):
+        """A path registered while unreadable (offline drive) keeps its asset
+        and simply gains the fingerprint once the bytes can be read."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        path = str((tmp_path / "later.mp4").resolve())
+        asset_id = sidecar.ensure_asset(path)
+        assert sidecar.get_asset(asset_id)["fingerprint"] is None
+        _write_clip(tmp_path, "later.mp4", seed=7)
+        assert sidecar.ensure_asset_ex(path) == (asset_id, None)
+        asset = sidecar.get_asset(asset_id)
+        assert asset["fingerprint"] is not None
+        assert asset["locations"][0]["size"] == 70000
+
+    def test_null_fingerprint_duplicate_merges_into_the_owner_of_the_bytes(
+        self, isolated_data_dir, tmp_path
+    ):
+        """The offline registration turns out to be a copy of an asset we
+        already know: the D11 rule, the duplicate merges and its id is
+        reported as replaced so its chunks can be re-keyed."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        a = _write_clip(tmp_path, "a.mp4", seed=1)
+        owner = sidecar.ensure_asset(a)
+        late = str((tmp_path / "late.mp4").resolve())
+        dup = sidecar.ensure_asset(late)
+        sidecar.add_favorite(late)
+        shutil.copyfile(a, late)
+        assert sidecar.ensure_asset_ex(late) == (owner, dup)
+        assert sidecar.get_asset(dup) is None
+        assert [loc["path"] for loc in sidecar.locations_for(owner)] == [a, late]
+        assert sidecar.is_favorite(a) is True
+
+    def test_moved_file_drops_the_missing_location_it_left_behind(
+        self, isolated_data_dir, tmp_path
+    ):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        a = _write_clip(tmp_path, "a.mp4", seed=1)
+        asset_id = sidecar.ensure_asset(a)
+        b = str((tmp_path / "moved" / "a.mp4").resolve())
+        os.makedirs(os.path.dirname(b))
+        os.rename(a, b)
+        sidecar.mark_missing([a], at="2026-09-01T00:00:00+00:00")
+        assert sidecar.ensure_asset(b) == asset_id
+        assert [loc["path"] for loc in sidecar.locations_for(asset_id)] == [b]
+        assert sidecar.missing_locations() == []
+
+    def test_present_locations_are_kept_when_a_copy_appears(self, isolated_data_dir, tmp_path):
+        """Only locations flagged missing are dropped on a new sighting: a
+        present copy elsewhere is a legitimate second location."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        a = _write_clip(tmp_path, "a.mp4", seed=1)
+        asset_id = sidecar.ensure_asset(a)
+        b = str((tmp_path / "b.mp4").resolve())
+        shutil.copyfile(a, b)
+        sidecar.ensure_asset(b)
+        assert len(sidecar.locations_for(asset_id)) == 2
+
+    def test_case_only_rename_respells_the_existing_location(self, isolated_data_dir, tmp_path):
+        """D10: on a case-insensitive filesystem the same file under a new
+        case is one location, re-spelled, not a second row."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        original = _write_clip(tmp_path, "Clip.MP4", seed=1)
+        respelled = str(tmp_path.resolve() / "clip.mp4")
+        try:
+            same = os.path.samefile(original, respelled)
+        except OSError:
+            same = False
+        if not same:
+            pytest.skip("case-sensitive filesystem: no case-only alias to test")
+        asset_id = sidecar.ensure_asset(original)
+        assert sidecar.ensure_asset(respelled) == asset_id
+        assert [loc["path"] for loc in sidecar.locations_for(asset_id)] == [respelled]
+
+    def test_hard_link_is_a_legitimate_second_location(self, isolated_data_dir, tmp_path):
+        """D10: never dedupe on inode alone. A hard link shares the inode
+        but is a distinct path the user can see, so it stays its own row."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        a = _write_clip(tmp_path, "a.mp4", seed=1)
+        link = str((tmp_path / "link.mp4").resolve())
+        os.link(a, link)
+        asset_id = sidecar.ensure_asset(a)
+        assert sidecar.ensure_asset(link) == asset_id
+        assert len(sidecar.locations_for(asset_id)) == 2
+
+    def test_upsert_file_registers_via_ensure_asset_and_labels_folder_from_root(
+        self, isolated_data_dir, tmp_path
+    ):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        root = tmp_path / "footage"
+        path = _write_clip(root / "shoot", "clip.mp4", seed=3)
+        sidecar.upsert_file(path, duration=8.0, root=root)
+        clip = sidecar.get_file(path)
+        assert clip["folder"] == "shoot"
+        assert clip["duration"] == 8.0
+        assert clip["fingerprint"] is not None
+        assert clip["asset_id"] == sidecar.asset_for_path(path)
+        # An explicit folder wins over the root-derived label.
+        sidecar.upsert_file(path, folder="custom", duration=8.0, root=root)
+        assert sidecar.get_file(path)["folder"] == "custom"
+
+    def test_folder_for(self, isolated_data_dir, tmp_path):
+        sidecar, _ = isolated_data_dir
+        root = tmp_path / "root"
+        root.mkdir()
+        assert sidecar.folder_for(str(root / "a" / "b" / "c.mp4"), root) == "a/b"
+        assert sidecar.folder_for(str(root / "c.mp4"), root) == "."
+        assert sidecar.folder_for("/elsewhere/c.mp4", root) is None
+        assert sidecar.folder_for(str(root / "c.mp4"), None) is None
+
+    def test_stat_location(self, isolated_data_dir, tmp_path):
+        sidecar, _ = isolated_data_dir
+        a = _write_clip(tmp_path, "a.mp4", seed=1)
+        st = os.stat(a)
+        assert sidecar.stat_location(a) == {
+            "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns,
+            "inode": st.st_ino,
+            "dev": st.st_dev,
+        }
+        assert sidecar.stat_location(str(tmp_path / "nope.mp4")) is None
+
+
+class TestConcurrentEnsureAsset:
+    """D2: two writers racing on the same fingerprint (or the same path)
+    must both succeed and agree, never raise on the UNIQUE constraints."""
+
+    def _race(self, sidecar, paths, workers=6):
+        barrier = threading.Barrier(workers)
+        results = [None] * workers
+        errors = []
+
+        def run(i):
+            try:
+                barrier.wait()
+                results[i] = sidecar.ensure_asset(paths[i % len(paths)])
+            except Exception as exc:  # pragma: no cover - reported via assert
+                errors.append(exc)
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(workers)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert errors == []
+        return results
+
+    def test_two_copies_registered_concurrently_share_one_asset(
+        self, isolated_data_dir, tmp_path
+    ):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        a = _write_clip(tmp_path, "a.mp4", seed=1)
+        b = str((tmp_path / "b.mp4").resolve())
+        shutil.copyfile(a, b)
+        results = self._race(sidecar, [a, b])
+        assert len(set(results)) == 1
+        assert sidecar.counts()["files"] == 1
+        assert len(sidecar.locations_for(results[0])) == 2
+
+    def test_same_path_registered_concurrently_yields_one_location(
+        self, isolated_data_dir, tmp_path
+    ):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        a = _write_clip(tmp_path, "a.mp4", seed=1)
+        results = self._race(sidecar, [a])
+        assert len(set(results)) == 1
+        assert len(sidecar.list_paths()) == 1
+        con = sidecar.connect()
+        try:
+            assert con.execute("SELECT COUNT(*) FROM assets").fetchone()[0] == 1
+        finally:
+            con.close()
+
+
+class TestIdentityApi:
+    def test_asset_for_path_and_get_asset(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        assert sidecar.asset_for_path("/v/none.mp4") is None
+        assert sidecar.get_asset("f" * 32) is None
+        sidecar.upsert_file("/v/a.mp4", folder="s", duration=3.0)
+        asset_id = sidecar.asset_for_path("/v/a.mp4")
+        asset = sidecar.get_asset(asset_id)
+        assert asset["id"] == asset["asset_id"] == asset_id
+        assert asset["duration"] == 3.0
+        assert asset["created_at"]
+        assert [loc["path"] for loc in asset["locations"]] == ["/v/a.mp4"]
+        assert sidecar.locations_for(asset_id) == asset["locations"]
+        assert sidecar.locations_for("f" * 32) == []
+
+    def test_primary_path_default_prefers_a_location_not_flagged_missing(
+        self, isolated_data_dir
+    ):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/v/a.mp4")
+        asset_id = sidecar.asset_for_path("/v/a.mp4")
+        sidecar.attach_location(asset_id, "/v/z.mp4")
+        assert sidecar.primary_path(asset_id) == "/v/a.mp4"  # path sort
+        sidecar.mark_missing(["/v/a.mp4"], at="2026-09-01T00:00:00+00:00")
+        assert sidecar.primary_path(asset_id) == "/v/z.mp4"
+        sidecar.mark_missing(["/v/z.mp4"], at="2026-09-01T00:00:00+00:00")
+        assert sidecar.primary_path(asset_id) == "/v/a.mp4"  # all missing: first by path
+        assert sidecar.primary_path("f" * 32) is None
+
+    def test_primary_path_honours_prefer_ranking(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/v/a.mp4")
+        asset_id = sidecar.asset_for_path("/v/a.mp4")
+        sidecar.attach_location(asset_id, "/v/z.mp4")
+        rank = {"/v/a.mp4": 2, "/v/z.mp4": 0}.__getitem__
+        assert sidecar.primary_path(asset_id, prefer=rank) == "/v/z.mp4"
+        assert sidecar.paths_for_assets([asset_id], prefer=rank) == {asset_id: "/v/z.mp4"}
+
+    def test_paths_for_assets_is_batched_and_maps_unknown_to_none(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        paths = [f"/v/clip{i:04d}.mp4" for i in range(1100)]
+        for p in paths:
+            sidecar.upsert_file(p)
+        ids = [sidecar.asset_for_path(p) for p in paths]
+        result = sidecar.paths_for_assets(ids + ["f" * 32])
+        assert [result[i] for i in ids] == paths
+        assert result["f" * 32] is None
+        assert sidecar.paths_for_assets([]) == {}
+
+    def test_attach_location_rules(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/v/a.mp4")
+        sidecar.upsert_file("/v/other.mp4")
+        a = sidecar.asset_for_path("/v/a.mp4")
+        sidecar.attach_location(
+            a, "/v/copy.mp4", folder="bk", size=10, mtime_ns=20, inode=30, dev=40
+        )
+        loc = {l["path"]: l for l in sidecar.locations_for(a)}["/v/copy.mp4"]
+        assert (loc["folder"], loc["size"], loc["mtime_ns"], loc["inode"], loc["dev"]) == (
+            "bk", 10, 20, 30, 40,
+        )
+        # Same asset again: refresh, no duplicate.
+        sidecar.attach_location(a, "/v/copy.mp4", size=11)
+        assert len(sidecar.locations_for(a)) == 2
+        assert {l["path"]: l for l in sidecar.locations_for(a)}["/v/copy.mp4"]["size"] == 11
+        with pytest.raises(ValueError):
+            sidecar.attach_location(a, "/v/other.mp4")
+        with pytest.raises(ValueError):
+            sidecar.attach_location("f" * 32, "/v/new.mp4")
+
+    def test_detach_location_leaves_an_unlocated_asset(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/v/a.mp4")
+        sidecar.add_favorite("/v/a.mp4")
+        a = sidecar.asset_for_path("/v/a.mp4")
+        sidecar.detach_location("/v/a.mp4")
+        assert sidecar.asset_for_path("/v/a.mp4") is None
+        assert sidecar.get_asset(a) is not None
+        assert sidecar.unlocated_assets() == [a]
+        # Readers still return the row, with file None.
+        assert sidecar.list_favorites() == [
+            {"asset_id": a, "added_at": sidecar.list_favorites()[0]["added_at"], "file": None}
+        ]
+        assert sidecar.counts()["files"] == 0
+        sidecar.detach_location("/v/never.mp4")  # must not raise
+
+    def test_relocate(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/v/a.mp4", folder="old")
+        sidecar.upsert_file("/v/other.mp4")
+        a = sidecar.asset_for_path("/v/a.mp4")
+        assert sidecar.relocate("/v/a.mp4", "/v/b.mp4", "new") is True
+        assert sidecar.asset_for_path("/v/b.mp4") == a
+        assert sidecar.get_file("/v/b.mp4")["folder"] == "new"
+        assert sidecar.relocate("/v/b.mp4", "/v/c.mp4") is True
+        assert sidecar.get_file("/v/c.mp4")["folder"] == "new"  # None keeps the label
+        assert sidecar.relocate("/v/never.mp4", "/v/x.mp4") is False
+        with pytest.raises(ValueError):
+            sidecar.relocate("/v/c.mp4", "/v/other.mp4")
+        assert sidecar.asset_for_path("/v/c.mp4") == a  # nothing written
+        # Same asset already at the target: the old row is redundant.
+        sidecar.attach_location(a, "/v/dup.mp4")
+        assert sidecar.relocate("/v/c.mp4", "/v/dup.mp4") is True
+        assert [l["path"] for l in sidecar.locations_for(a)] == ["/v/dup.mp4"]
+
+    def test_mark_missing_and_present(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/v/a.mp4")
+        sidecar.upsert_file("/v/b.mp4")
+        sidecar.mark_missing(["/v/a.mp4"], at="2026-09-01T00:00:00+00:00")
+        sidecar.mark_missing(["/v/a.mp4"], at="2026-09-05T00:00:00+00:00")  # keeps first
+        missing = sidecar.missing_locations()
+        assert [m["path"] for m in missing] == ["/v/a.mp4"]
+        assert missing[0]["missing_since"] == "2026-09-01T00:00:00+00:00"
+        sidecar.mark_present(
+            "/v/a.mp4", size=5, mtime_ns=6, inode=7, dev=8, at="2026-09-06T00:00:00+00:00"
+        )
+        assert sidecar.missing_locations() == []
+        loc = sidecar.locations_for(sidecar.asset_for_path("/v/a.mp4"))[0]
+        assert (loc["size"], loc["mtime_ns"], loc["inode"], loc["dev"]) == (5, 6, 7, 8)
+        assert loc["last_seen_at"] == "2026-09-06T00:00:00+00:00"
+        # None keeps stored stat columns; a list of paths is accepted too.
+        sidecar.mark_present(["/v/a.mp4", "/v/b.mp4"])
+        loc = sidecar.locations_for(sidecar.asset_for_path("/v/a.mp4"))[0]
+        assert loc["size"] == 5
+        sidecar.mark_missing([], at="x")  # must not raise
+
+    def test_locations_under_uses_separator_boundary(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/vol/shoot/a.mp4")
+        sidecar.upsert_file("/vol/shoot/day/b.mp4")
+        sidecar.upsert_file("/vol/shoot-2/c.mp4")
+        assert [l["path"] for l in sidecar.locations_under("/vol/shoot")] == [
+            "/vol/shoot/a.mp4",
+            "/vol/shoot/day/b.mp4",
+        ]
+        assert sidecar.locations_under("/vol/shoot")[0]["asset_id"] == sidecar.asset_for_path(
+            "/vol/shoot/a.mp4"
+        )
+
+    def test_orphan_assets_uses_the_predicate_and_includes_unlocated(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/gone/a.mp4")
+        sidecar.upsert_file("/gone/b.mp4")
+        sidecar.upsert_file("/here/c.mp4")
+        b = sidecar.asset_for_path("/gone/b.mp4")
+        sidecar.attach_location(b, "/offline/b.mp4")  # protects the asset
+        sidecar.upsert_file("/v/d.mp4")
+        d = sidecar.asset_for_path("/v/d.mp4")
+        sidecar.detach_location("/v/d.mp4")
+        orphans = sidecar.orphan_assets(lambda p: p.startswith("/gone/"))
+        assert set(orphans) == {sidecar.asset_for_path("/gone/a.mp4"), d}
+
+    def test_delete_asset_cascades_every_keyed_table(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/v/a.mp4")
+        sidecar.add_segment("/v/a.mp4", start=0.0, end=1.0, source="ocr", text="gone text")
+        _add_face_at(sidecar, "/v/a.mp4", 1.0)
+        sidecar.add_favorite("/v/a.mp4")
+        cid = sidecar.create_collection("picks")
+        sidecar.add_to_collection(cid, "/v/a.mp4")
+        a = sidecar.asset_for_path("/v/a.mp4")
+        sidecar.delete_asset(a)
+        assert sidecar.get_asset(a) is None
+        assert sidecar.asset_for_path("/v/a.mp4") is None
+        assert sidecar.search_segments("gone") == []
+        assert sidecar.all_faces() == []
+        assert sidecar.list_favorites() == []
+        assert sidecar.get_collection_members(cid) == []
+        sidecar.delete_asset("f" * 32)  # must not raise
+
+    def test_assets_in_folder(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/v/shoot-a/a.mp4", folder="shoot-a")
+        sidecar.upsert_file("/v/shoot-a/day1/b.mp4", folder="shoot-a/day1")
+        sidecar.upsert_file("/v/shoot-ab/c.mp4", folder="shoot-ab")
+        a = sidecar.asset_for_path("/v/shoot-a/a.mp4")
+        b = sidecar.asset_for_path("/v/shoot-a/day1/b.mp4")
+        c = sidecar.asset_for_path("/v/shoot-ab/c.mp4")
+        assert sidecar.assets_in_folder("shoot-a") == {a, b}
+        assert sidecar.assets_in_folder(None) == {a, b, c}
+        # Any location's label puts the asset in scope (D16).
+        sidecar.attach_location(c, "/v/shoot-a/copy.mp4", folder="shoot-a")
+        assert sidecar.assets_in_folder("shoot-a") == {a, b, c}
+
+
+class TestMergeAssets:
+    """D3: merge_assets folds src into dst and returns nothing; the caller
+    re-keys or removes src's Chroma chunks."""
+
+    def _pair(self, sidecar):
+        sidecar.upsert_file("/v/src.mp4", duration=1.0, width=100)
+        sidecar.upsert_file("/v/dst.mp4", duration=2.0)
+        return sidecar.asset_for_path("/v/src.mp4"), sidecar.asset_for_path("/v/dst.mp4")
+
+    def test_locations_move_flags_or_and_src_is_deleted(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        src, dst = self._pair(sidecar)
+        sidecar.mark_ocr_done("/v/src.mp4")
+        sidecar.mark_faces_done("/v/dst.mp4")
+        assert sidecar.merge_assets(src, dst) is None
+        assert sidecar.get_asset(src) is None
+        asset = sidecar.get_asset(dst)
+        assert [l["path"] for l in asset["locations"]] == ["/v/dst.mp4", "/v/src.mp4"]
+        assert (asset["ocr_done"], asset["speech_done"], asset["faces_done"]) == (1, 0, 1)
+        # dst keeps its metadata; NULL columns backfill from src.
+        assert asset["duration"] == 2.0
+        assert asset["width"] == 100
+
+    def test_dst_keeps_its_segments_per_source_and_takes_src_where_it_has_none(
+        self, isolated_data_dir
+    ):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        src, dst = self._pair(sidecar)
+        sidecar.add_segment("/v/src.mp4", start=0, end=1, source="ocr", text="src ocr")
+        sidecar.add_segment("/v/src.mp4", start=0, end=1, source="speech", text="src speech")
+        sidecar.add_segment("/v/dst.mp4", start=0, end=1, source="ocr", text="dst ocr")
+        sidecar.merge_assets(src, dst)
+        assert [s["text"] for s in sidecar.search_segments("ocr")] == ["dst ocr"]
+        speech = sidecar.search_segments("speech")
+        assert [(s["asset_id"], s["text"]) for s in speech] == [(dst, "src speech")]
+
+    def test_faces_follow_the_same_rule(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        src, dst = self._pair(sidecar)
+        _add_face_at(sidecar, "/v/src.mp4", 1.0, b"src")
+        sidecar.merge_assets(src, dst)
+        assert [f["embedding"] for f in sidecar.all_faces()] == [b"src"]
+        assert sidecar.all_faces()[0]["asset_id"] == dst
+        # Now dst has faces: a second merge drops the incoming ones.
+        sidecar.upsert_file("/v/third.mp4")
+        _add_face_at(sidecar, "/v/third.mp4", 1.0, b"third")
+        sidecar.merge_assets(sidecar.asset_for_path("/v/third.mp4"), dst)
+        assert [f["embedding"] for f in sidecar.all_faces()] == [b"src"]
+
+    def test_favorites_and_memberships_union_and_dedupe(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        src, dst = self._pair(sidecar)
+        sidecar.add_favorite("/v/src.mp4")
+        picks = sidecar.create_collection("picks")
+        other = sidecar.create_collection("other")
+        sidecar.add_to_collection(picks, "/v/src.mp4", timecode=1.0)
+        sidecar.add_to_collection(picks, "/v/dst.mp4", timecode=2.0)
+        sidecar.add_to_collection(other, "/v/src.mp4", timecode=3.0)
+        sidecar.merge_assets(src, dst)
+        assert [f["asset_id"] for f in sidecar.list_favorites()] == [dst]
+        picks_members = sidecar.get_collection_members(picks)
+        assert [(m["asset_id"], m["timecode"]) for m in picks_members] == [(dst, 2.0)]
+        assert [(m["asset_id"], m["timecode"]) for m in sidecar.get_collection_members(other)] == [
+            (dst, 3.0)
+        ]
+
+    def test_dst_without_fingerprint_adopts_src_fingerprint(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        src, dst = self._pair(sidecar)
+        sidecar.set_fingerprint("/v/src.mp4", "v1:9:9999999999999999")
+        sidecar.merge_assets(src, dst)
+        assert sidecar.get_asset(dst)["fingerprint"] == "v1:9:9999999999999999"
+
+    def test_self_merge_and_unknown_ids_raise(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        src, dst = self._pair(sidecar)
+        with pytest.raises(ValueError):
+            sidecar.merge_assets(src, src)
+        with pytest.raises(ValueError):
+            sidecar.merge_assets(src, "f" * 32)
+        with pytest.raises(ValueError):
+            sidecar.merge_assets("f" * 32, dst)
+        assert sidecar.get_asset(src) is not None
+
+
+class TestSetFingerprintMerges:
+    def test_fingerprint_owned_by_another_asset_merges_this_one_into_it(
+        self, isolated_data_dir
+    ):
+        """D11: two registrations turning out to be the same bytes are one
+        asset; set_fingerprint returns the survivor's id."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/v/a.mp4")
+        sidecar.upsert_file("/v/b.mp4")
+        a = sidecar.asset_for_path("/v/a.mp4")
+        b = sidecar.asset_for_path("/v/b.mp4")
+        sidecar.add_favorite("/v/b.mp4")
+        assert sidecar.set_fingerprint("/v/a.mp4", "v1:1:aaaaaaaaaaaaaaaa") == a
+        assert sidecar.set_fingerprint("/v/b.mp4", "v1:1:aaaaaaaaaaaaaaaa") == a
+        assert sidecar.get_asset(b) is None
+        assert sidecar.asset_for_path("/v/b.mp4") == a
+        assert sidecar.is_favorite("/v/a.mp4") is True
+        assert sidecar.set_fingerprint("/v/never.mp4", "v1:1:bbbbbbbbbbbbbbbb") is None
+
+
+class TestRenameUnderRootAssets:
+    def test_target_already_a_location_of_the_same_asset_drops_the_old_row(
+        self, isolated_data_dir
+    ):
+        """D12: never raise on the path PK; a same-asset collision is a
+        redundant row."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/vol/A/c.mp4")
+        a = sidecar.asset_for_path("/vol/A/c.mp4")
+        sidecar.attach_location(a, "/vol/B/c.mp4")
+        result = sidecar.rename_under_root_ex("/vol/A", "/vol/B")
+        assert result == {"pairs": [("/vol/A/c.mp4", "/vol/B/c.mp4")], "merged": []}
+        assert [l["path"] for l in sidecar.locations_for(a)] == ["/vol/B/c.mp4"]
+
+    def test_target_of_a_different_asset_merges_and_reports_it(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/vol/A/c.mp4")
+        sidecar.upsert_file("/vol/A/d.mp4")
+        sidecar.upsert_file("/vol/B/c.mp4")
+        old_c = sidecar.asset_for_path("/vol/A/c.mp4")
+        d = sidecar.asset_for_path("/vol/A/d.mp4")
+        new_c = sidecar.asset_for_path("/vol/B/c.mp4")
+        result = sidecar.rename_under_root_ex("/vol/A", "/vol/B")
+        assert result["merged"] == [(old_c, new_c)]
+        assert sorted(result["pairs"]) == [
+            ("/vol/A/c.mp4", "/vol/B/c.mp4"),
+            ("/vol/A/d.mp4", "/vol/B/d.mp4"),
+        ]
+        assert sidecar.get_asset(old_c) is None
+        assert sidecar.asset_for_path("/vol/B/c.mp4") == new_c
+        assert sidecar.asset_for_path("/vol/B/d.mp4") == d
+        assert sidecar.asset_for_path("/vol/A/c.mp4") is None
+
+
+class TestRemoveFolderAndClear:
+    def test_remove_folder_returns_only_assets_left_with_no_location(
+        self, isolated_data_dir, tmp_path
+    ):
+        """D14: an asset with a copy outside the removed folder survives; the
+        ids returned are exactly the assets deleted (vectors to drop)."""
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        root = tmp_path / "shoot"
+        root.mkdir()
+        sidecar.upsert_file(str(root / "only.mp4"))
+        sidecar.upsert_file(str(root / "copied.mp4"))
+        only = sidecar.asset_for_path(str(root / "only.mp4"))
+        copied = sidecar.asset_for_path(str(root / "copied.mp4"))
+        sidecar.attach_location(copied, "/elsewhere/copied.mp4")
+        sidecar.add_favorite(str(root / "copied.mp4"))
+        deleted = sidecar.remove_folder(str(root))
+        assert deleted == [only]
+        assert sidecar.get_asset(only) is None
+        assert [l["path"] for l in sidecar.locations_for(copied)] == ["/elsewhere/copied.mp4"]
+        assert sidecar.is_favorite("/elsewhere/copied.mp4") is True
+        assert sidecar.remove_folder(str(root)) == []
+
+    def test_remove_file_returns_id_only_when_the_asset_is_deleted(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/v/a.mp4")
+        a = sidecar.asset_for_path("/v/a.mp4")
+        sidecar.attach_location(a, "/v/copy.mp4")
+        assert sidecar.remove_file("/v/a.mp4") is None
+        assert sidecar.get_asset(a) is not None
+        assert sidecar.remove_file("/v/copy.mp4") == a
+        assert sidecar.get_asset(a) is None
+        assert sidecar.remove_file("/v/never.mp4") is None
+
+    def test_clear_footage_data_wipes_assets_and_keeps_library(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/v/a.mp4")
+        sidecar.add_segment("/v/a.mp4", start=0, end=1, source="ocr", text="text")
+        _add_face_at(sidecar, "/v/a.mp4", 0.0)
+        sidecar.add_favorite("/v/a.mp4")
+        cid = sidecar.create_collection("picks")
+        sidecar.add_to_collection(cid, "/v/a.mp4")
+        sidecar.create_person("Keep")
+        sidecar.record_skipped("/v/long.mp4", ".", 900.0)
+        sidecar.clear_footage_data()
+        con = sidecar.connect()
+        try:
+            for table in ("assets", "locations", "segments", "faces", "favorites", "collection_members"):
+                assert con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0, table
+        finally:
+            con.close()
+        assert [c["name"] for c in sidecar.list_collections()] == ["picks"]
+        assert [p["name"] for p in sidecar.list_persons()] == ["Keep"]
+        assert sidecar.is_skipped("/v/long.mp4") is True
+
+
+class TestReaderRowsCarryAssetIdAndFile:
+    def test_segments_faces_favorites_members(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/v/a.mp4")
+        a = sidecar.asset_for_path("/v/a.mp4")
+        sidecar.add_segment("/v/a.mp4", start=0, end=1, source="ocr", text="hello")
+        _add_face_at(sidecar, "/v/a.mp4", 0.0)
+        sidecar.add_favorite("/v/a.mp4")
+        cid = sidecar.create_collection("picks")
+        sidecar.add_to_collection(cid, "/v/a.mp4")
+        for rows in (
+            sidecar.search_segments("hello"),
+            sidecar.all_faces(),
+            sidecar.faces_for_files(["/v/a.mp4"]),
+            sidecar.faces_by_ids([sidecar.all_faces()[0]["id"]]),
+            sidecar.list_favorites(),
+            sidecar.get_collection_members(cid),
+        ):
+            assert len(rows) == 1
+            assert rows[0]["asset_id"] == a
+            assert rows[0]["file"] == "/v/a.mp4"
+        # A copy shares the rows; file stays the primary (first by path).
+        sidecar.attach_location(a, "/v/z.mp4")
+        assert sidecar.faces_for_files(["/v/z.mp4"])[0]["file"] == "/v/a.mp4"
+        assert sidecar.is_favorite("/v/z.mp4") is True
+        assert sidecar.files_over_duration(-1) == []
+        sidecar.upsert_file("/v/a.mp4", duration=5.0)
+        rows = sidecar.files_over_duration(1)
+        assert rows == [{"asset_id": a, "path": "/v/a.mp4", "folder": None, "duration": 5.0}]
+
+    def test_counts_files_is_assets_not_locations(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        sidecar.upsert_file("/v/a.mp4")
+        sidecar.attach_location(sidecar.asset_for_path("/v/a.mp4"), "/v/copy.mp4")
+        assert sidecar.counts()["files"] == 1
+        assert sorted(sidecar.list_paths()) == ["/v/a.mp4", "/v/copy.mp4"]
+        assert sidecar.fingerprint_map() == {}
+
+
+class TestWritersRefuseUnregisteredPaths:
+    """Security decision: attaching derived data never registers a path, so
+    a user-facing route cannot create an asset from arbitrary input."""
+
+    def test_path_writers_raise_value_error(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        cid = sidecar.create_collection("picks")
+        with pytest.raises(ValueError):
+            sidecar.add_segment("/v/x.mp4", start=0, end=1, source="ocr", text="t")
+        with pytest.raises(ValueError):
+            sidecar.add_face(
+                "/v/x.mp4", t=0, x=0, y=0, w=1, h=1, det_score=1.0, embedding=b"\x00"
+            )
+        with pytest.raises(ValueError):
+            sidecar.add_favorite("/v/x.mp4")
+        with pytest.raises(ValueError):
+            sidecar.add_to_collection(cid, "/v/x.mp4")
+        assert sidecar.counts()["files"] == 0
+        assert sidecar.list_favorites() == []
+        assert sidecar.get_collection_members(cid) == []
+        # Removers and readers are no-ops / falsy for the same path.
+        sidecar.remove_favorite("/v/x.mp4")
+        sidecar.remove_from_collection(cid, "/v/x.mp4")
+        assert sidecar.is_favorite("/v/x.mp4") is False
+
+    def test_asset_keyed_writers_require_an_existing_asset(self, isolated_data_dir):
+        sidecar, _ = isolated_data_dir
+        sidecar.init_db()
+        cid = sidecar.create_collection("picks")
+        with pytest.raises(ValueError):
+            sidecar.add_favorite_asset("f" * 32)
+        with pytest.raises(ValueError):
+            sidecar.add_asset_to_collection(cid, "f" * 32)
+        sidecar.upsert_file("/v/a.mp4")
+        a = sidecar.asset_for_path("/v/a.mp4")
+        sidecar.add_favorite_asset(a)
+        sidecar.add_favorite_asset(a)
+        assert sidecar.is_favorite_asset(a) is True
+        assert len(sidecar.list_favorites()) == 1
+        sidecar.add_asset_to_collection(cid, a, timecode=2.0)
+        sidecar.add_asset_to_collection(cid, a, timecode=9.0)  # idempotent, first wins
+        assert [(m["asset_id"], m["timecode"]) for m in sidecar.get_collection_members(cid)] == [
+            (a, 2.0)
+        ]
+        sidecar.remove_asset_from_collection(cid, a)
+        sidecar.remove_favorite_asset(a)
+        assert sidecar.get_collection_members(cid) == []
+        assert sidecar.is_favorite_asset(a) is False

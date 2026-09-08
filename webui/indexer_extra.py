@@ -9,11 +9,21 @@ the 8B model), since these passes can run either standalone or right after
 the resident search server's vector index without stacking a second model
 on top of it.
 
-For each video not yet recorded in the sidecar, run() probes duration,
+For each video whose asset has no metadata yet, run() probes duration,
 resolution, and capture date with ffprobe, then computes a perceptual hash
 (a dHash) from one representative mid-point frame. Results are written to
 webui.sidecar so they can back folder scope, filters, duplicate grouping,
-and highlights without re-reading source files at search time.
+and highlights without re-reading source files at search time. The sidecar
+models a clip as an asset (one set of bytes, identified by fingerprint) with
+one or more locations (paths); metadata and the per-pass done flags live on
+the asset, so a byte-identical copy of an indexed clip is attached to the
+known asset and never re-probed, and a clip the vector indexer registered
+first (an asset with a location but no metadata) is probed here.
+
+Two files are never touched by any pass here: one whose resolved path is
+not under the footage root (a symlink escaping the tree, D25) and one under
+sidecar.MIN_FINGERPRINT_SIZE bytes (D6; a 0-byte export or a copy still in
+flight), since neither may be registered as an asset.
 
 run_ocr() is a separate, later stage: it samples frames at a fixed interval,
 recognizes any on-screen text with Apple Vision (fully on-device, no
@@ -414,7 +424,14 @@ def _ocr_file(path: Path, duration: float) -> None:
 
 
 def _iter_video_files(root: Path):
-    """Yield video files under *root*, sorted for deterministic progress."""
+    """Yield video files under *root*, sorted for deterministic progress.
+
+    Dotfiles (including AppleDouble "._" stubs) are rejected by
+    is_supported_video_file. Symlinks are followed by is_file(), so a link
+    escaping the root is still yielded here; the passes drop it via
+    _ineligible, which is where the resolved-path check belongs (it needs
+    the resolved form the sidecar keys locations by).
+    """
     files = [
         p
         for p in root.rglob("*")
@@ -422,6 +439,79 @@ def _iter_video_files(root: Path):
     ]
     files.sort()
     return files
+
+
+def _ineligible(path: Path, resolved: str, root: Path) -> bool:
+    """Return whether every pass must leave *path* alone (D25, then D6).
+
+    D25: *resolved* not under *root* means a file symlink, or a symlinked
+    directory, escapes the footage tree. Indexing it would read bytes from
+    outside the folder the user chose and store a location no tracked root
+    covers, so it is dropped before any probe. D6: a file smaller than
+    sidecar.MIN_FINGERPRINT_SIZE (a 0-byte export, a placeholder, a Finder
+    copy in its first instant) is never fingerprinted or registered by the
+    sidecar, so no pass may give it a row either; the metadata pass would
+    otherwise fail probing it every run, and the OCR/speech/faces passes
+    would register a bare, fingerprint-less asset for it.
+
+    Both are silent skips, not failures: the file still ticks progress
+    (done reaches total), nothing is printed, and the failed count is left
+    alone, because neither is an error in the file. A stat that raises (the
+    file vanished between the walk and now) is deliberately NOT a skip: the
+    pass's own probe then fails it and counts it, as before.
+    """
+    if not Path(resolved).is_relative_to(root):
+        return True
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return False
+    return size < sidecar.MIN_FINGERPRINT_SIZE
+
+
+def _register_if_new(resolved: str, root: Path) -> bool:
+    """Give *resolved* a location row if it has none; return whether it did.
+
+    The OCR, speech and faces passes can reach a clip before the metadata
+    pass has (they run independently), and sidecar.add_segment/add_face
+    refuse a path with no asset, so each pass registers the clip first. This
+    goes through ensure_asset, never upsert_file: ensure_asset creates a
+    bare asset (no metadata; run() fills that in later) or, when the bytes
+    are already known, attaches the path to the existing asset, whereas
+    upsert_file with no metadata would null that known asset's columns. The
+    return value lets the caller re-check its done flag: a path attached to
+    an asset another copy already covered is done, and must not be
+    processed a second time (its segments/faces would duplicate).
+    """
+    if sidecar.has_file(resolved):
+        return False
+    sidecar.ensure_asset(resolved, root=root)
+    return True
+
+
+class _Progress:
+    """Per-pass done/total bookkeeping behind the progress_cb contract.
+
+    Every file the walk yields ticks exactly once, whether it was indexed,
+    skipped (already done, over the length limit, ineligible) or failed, so
+    a caller's progress reaches total and the returned done count equals
+    the files walked. *progress_cb*, if given, is called with stage, done,
+    total on every tick.
+    """
+
+    def __init__(self, stage: str, total: int, progress_cb) -> None:
+        self.stage = stage
+        self.total = total
+        self.done = 0
+        self._cb = progress_cb
+
+    def tick(self) -> None:
+        self.done += 1
+        if self._cb is not None:
+            self._cb(stage=self.stage, done=self.done, total=self.total)
+
+    def result(self, failed: int) -> dict:
+        return {"done": self.done, "total": self.total, "failed": failed}
 
 
 def _length_blocked(
@@ -463,53 +553,78 @@ def run(
     max_seconds: float = 0.0,
     force_paths: set[str] | None = None,
 ) -> dict:
-    """Walk *root* and record metadata and a perceptual hash for new files.
+    """Walk *root* and record metadata and a perceptual hash for every clip
+    whose asset lacks them.
 
-    Skips any file already present in the sidecar (incremental), so this is
-    safe to re-run after every reindex, resuming where a prior run stopped.
-    *progress_cb*, if given, is called with stage="metadata", done, total on
-    every file processed (including skips and failures), so a caller can
-    report progress without polling.
+    A file is probed when it has no location row yet, or when its asset's
+    duration is NULL (the vector indexer or the reconcile pass registered it
+    first, without metadata), or when its location has no folder label (a
+    bare row another pass inserted). A file whose asset already carries
+    metadata and a folder is never re-probed: that covers every clip a prior
+    run finished, and a byte-identical copy of one (registration attaches
+    the copy to the known asset, so it inherits the metadata), which keeps
+    re-runs incremental and safe after every reindex. Such a clip only gets
+    its fingerprint backfilled if that is still NULL (a row from before
+    fingerprints existed). *progress_cb*, if given, is called with
+    stage="metadata", done, total on every file walked (including skips and
+    failures), so a caller can report progress without polling.
+
+    New files are registered (sidecar.ensure_asset, which fingerprints the
+    bytes and finds or creates their asset) BEFORE the full probe, so a copy
+    of a known clip costs one fingerprint read instead of a frame
+    extraction. Files that resolve outside *root* or are under the size
+    floor are skipped silently first (see _ineligible).
 
     *max_seconds* (0 = no limit) is the "skip long videos" length limit: a new
     clip longer than it, unless its path is in *force_paths* (the user's "add
     anyway" set), is recorded in the sidecar's skipped_files list and not
-    indexed. As the authoritative walk, this stage is the one that maintains
-    that list: a clip it decides to index is cleared from skipped_files, so a
-    file that drops back under the limit (limit raised, or force-added) stops
-    being reported as skipped. The vectors stage and the other extra stages
-    honor the same limit but do not touch the list.
+    registered. As the authoritative walk, this stage is the one that
+    maintains that list: a clip it decides to index is cleared from
+    skipped_files, so a file that drops back under the limit (limit raised,
+    or force-added) stops being reported as skipped. The vectors stage and
+    the other extra stages honor the same limit but do not touch the list. A
+    clip that already has a location row is not re-checked against the
+    limit (as before); the reindex's long-clip tidy owns that case.
 
-    A file that fails to probe (e.g. a truncated download, a renamed
-    non-video file, or a 0-byte file with a video extension) is skipped
-    rather than aborting the batch: the same resilience philosophy as
-    _compute_phash, one level down, which returns an empty hash instead of
-    raising on a bad frame. Returns {"done", "total", "failed"}; the failed
-    count reflects files that raised and were skipped.
+    A file that fails to probe (a truncated download, a renamed non-video
+    file) is skipped rather than aborting the batch: the same resilience
+    philosophy as _compute_phash, one level down, which returns an empty
+    hash instead of raising on a bad frame. Returns {"done", "total",
+    "failed"}; the failed count reflects files that raised and were skipped,
+    never the silent ineligible skips.
     """
     root = Path(root).resolve()
     sidecar.init_db()
     all_files = _iter_video_files(root)
-    total = len(all_files)
-    done = 0
+    progress = _Progress("metadata", len(all_files), progress_cb)
     failed = 0
     for path in all_files:
         resolved = str(path.resolve())
+        if _ineligible(path, resolved, root):
+            progress.tick()
+            continue
         try:
-            if not sidecar.has_file(resolved):
+            clip = sidecar.get_file(resolved)
+            if clip is None:
                 # A cheap duration probe first, so an over-limit clip is
-                # recorded as skipped without paying for the phash frame
-                # extraction that the full probe_metadata() also does.
+                # recorded as skipped without being registered and without
+                # paying for the phash frame extraction that the full
+                # probe_metadata() also does.
                 duration = _extract_duration(_ffprobe_json(path))
                 if _length_blocked(duration, resolved, max_seconds, force_paths):
                     sidecar.record_skipped(
                         resolved, _folder_for(path, root), duration
                     )
-                    done += 1
-                    if progress_cb is not None:
-                        progress_cb(stage="metadata", done=done, total=total)
+                    progress.tick()
                     continue
                 sidecar.unrecord_skipped(resolved)
+                # Register (fingerprint + find-or-create the asset) before
+                # the full probe: a copy of an already-indexed clip attaches
+                # to that asset and inherits its metadata, so the re-read
+                # below sees a complete clip and skips the probe.
+                sidecar.ensure_asset(resolved, root=root)
+                clip = sidecar.get_file(resolved)
+            if clip["duration"] is None or clip["folder"] is None:
                 meta = probe_metadata(path)
                 sidecar.upsert_file(
                     resolved,
@@ -521,11 +636,15 @@ def run(
                     height=meta["height"],
                     phash=meta["phash"],
                     indexed_at=datetime.now(timezone.utc).isoformat(),
+                    root=root,
                 )
-                # Fingerprint the newly recorded row so a later move of this
-                # clip can be detected as a rename rather than a new file.
-                sidecar.set_fingerprint(resolved, fingerprint.compute_fingerprint(path))
-            elif sidecar.get_fingerprint(resolved) is None:
+                if sidecar.get_fingerprint(resolved) is None:
+                    # Registration normally fingerprints the file itself;
+                    # this only fires for a row registered while the file
+                    # was unreadable and readable now, so a later move of
+                    # this clip is still recognised rather than re-indexed.
+                    sidecar.set_fingerprint(resolved, fingerprint.compute_fingerprint(path))
+            elif clip["fingerprint"] is None:
                 # One-time backfill: a row indexed before fingerprints existed.
                 # Its metadata is already recorded, so only the fingerprint is
                 # computed (no re-probe). Guarded by the NULL check so a row
@@ -534,15 +653,13 @@ def run(
                 sidecar.set_fingerprint(resolved, fingerprint.compute_fingerprint(path))
         except Exception as exc:  # noqa: BLE001
             # A single unreadable file (bad extension on a non-video,
-            # truncated download, 0-byte file, ...) must not abort the
-            # rest of the batch or take down an already-succeeded vector
-            # index alongside it; skip it and keep going.
+            # truncated download, ...) must not abort the rest of the batch
+            # or take down an already-succeeded vector index alongside it;
+            # skip it and keep going.
             failed += 1
             print(f"[indexer_extra] skipping {path}: {exc}", file=sys.stderr)
-        done += 1
-        if progress_cb is not None:
-            progress_cb(stage="metadata", done=done, total=total)
-    return {"done": done, "total": total, "failed": failed}
+        progress.tick()
+    return progress.result(failed)
 
 
 def run_ocr(
@@ -570,52 +687,52 @@ def run_ocr(
     ffprobe duration lookup (not the full probe_metadata(), which also
     computes a phash), and recognition is Apple Vision via ocrmac, entirely
     on-device. Runs independently of the metadata pass (it does not require
-    run() to have already recorded a files row for a clip; it probes its own
-    duration), but mark_ocr_done() only takes effect on a files row that
-    exists, so a file with no row yet gets a bare one inserted first, never
-    overwriting metadata run() already recorded (upsert_file() would null
-    out an existing row's other columns, so this only inserts when has_file
-    is False). Returns {"done", "total", "failed"}.
+    run() to have already recorded a clip; it probes its own duration), but
+    add_segment and mark_ocr_done only act on a registered path, so a file
+    with no location row yet is registered first (see _register_if_new; a
+    bare asset that run() later fills in, or an attachment to a known asset
+    when the bytes match one). The done flag lives on the asset: a path
+    that turns out to be a copy of an already-OCR'd clip is skipped once
+    registered, not OCR'd again. Files outside *root* or under the size
+    floor are skipped silently (see _ineligible). Returns {"done", "total",
+    "failed"}.
     """
     root = Path(root).resolve()
     sidecar.init_db()
     all_files = _iter_video_files(root)
-    total = len(all_files)
-    done = 0
+    progress = _Progress("ocr", len(all_files), progress_cb)
     failed = 0
     for path in all_files:
         resolved = str(path.resolve())
-        if not sidecar.is_ocr_done(resolved):
-            try:
-                duration = _extract_duration(_ffprobe_json(path))
-                if _length_blocked(duration, resolved, max_seconds, force_paths):
-                    # Too long for the current limit (and not force-added):
-                    # leave it unmarked so raising the limit later still lets
-                    # this stage pick it up. The metadata stage owns the
-                    # user-visible skipped list.
-                    done += 1
-                    if progress_cb is not None:
-                        progress_cb(stage="ocr", done=done, total=total)
-                    continue
-                _ocr_file(path, duration)
-                if not sidecar.has_file(resolved):
-                    # Bare row so mark_ocr_done (an UPDATE) has something to
-                    # set; only when absent, so this never clobbers metadata
-                    # the run() pass already recorded for this file.
-                    sidecar.upsert_file(resolved)
-                sidecar.mark_ocr_done(resolved)
-            except Exception as exc:  # noqa: BLE001
-                # Same resilience philosophy as run(): one unreadable or
-                # unrecognizable file must not abort the rest of the OCR
-                # batch. Leaving it unmarked (not calling mark_ocr_done)
-                # means a later run retries it instead of silently losing
-                # its on-screen text forever.
-                failed += 1
-                print(f"[indexer_extra] OCR skipping {path}: {exc}", file=sys.stderr)
-        done += 1
-        if progress_cb is not None:
-            progress_cb(stage="ocr", done=done, total=total)
-    return {"done": done, "total": total, "failed": failed}
+        if _ineligible(path, resolved, root) or sidecar.is_ocr_done(resolved):
+            progress.tick()
+            continue
+        try:
+            duration = _extract_duration(_ffprobe_json(path))
+            if _length_blocked(duration, resolved, max_seconds, force_paths):
+                # Too long for the current limit (and not force-added):
+                # leave it unmarked so raising the limit later still lets
+                # this stage pick it up. The metadata stage owns the
+                # user-visible skipped list.
+                progress.tick()
+                continue
+            if _register_if_new(resolved, root) and sidecar.is_ocr_done(resolved):
+                # Registration attached this path to an asset another copy
+                # already covered; its text is already indexed.
+                progress.tick()
+                continue
+            _ocr_file(path, duration)
+            sidecar.mark_ocr_done(resolved)
+        except Exception as exc:  # noqa: BLE001
+            # Same resilience philosophy as run(): one unreadable or
+            # unrecognizable file must not abort the rest of the OCR
+            # batch. Leaving it unmarked (not calling mark_ocr_done)
+            # means a later run retries it instead of silently losing
+            # its on-screen text forever.
+            failed += 1
+            print(f"[indexer_extra] OCR skipping {path}: {exc}", file=sys.stderr)
+        progress.tick()
+    return progress.result(failed)
 
 
 def _whisper_model_name() -> str:
@@ -745,53 +862,52 @@ def run_speech(
     ffmpeg only, and transcription is whisper.cpp via pywhispercpp, entirely
     on-device, no network upload of audio or footage. Runs independently of
     the metadata and OCR passes (it does not require either to have already
-    recorded a files row for a clip; mark_speech_done() only takes effect on
-    a files row that exists, so a file with no row yet gets a bare one
-    inserted first, never overwriting metadata run() or run_ocr() already
-    recorded). Returns {"done", "total", "failed"}.
+    recorded a clip): add_segment and mark_speech_done only act on a
+    registered path, so a file with no location row yet is registered first
+    (see _register_if_new), before the model is loaded, and a path that
+    turns out to be a copy of an already-transcribed clip is skipped rather
+    than transcribed twice. Files outside *root* or under the size floor are
+    skipped silently (see _ineligible). Returns {"done", "total", "failed"}.
     """
     root = Path(root).resolve()
     sidecar.init_db()
     all_files = _iter_video_files(root)
-    total = len(all_files)
-    done = 0
+    progress = _Progress("speech", len(all_files), progress_cb)
     failed = 0
     model = None
     for path in all_files:
         resolved = str(path.resolve())
-        if not sidecar.is_speech_done(resolved):
-            try:
-                if max_seconds and _length_blocked(
-                    _extract_duration(_ffprobe_json(path)),
-                    resolved, max_seconds, force_paths,
-                ):
-                    # Over the length limit: skip without loading Whisper or
-                    # marking done, so a later limit change can revisit it.
-                    done += 1
-                    if progress_cb is not None:
-                        progress_cb(stage="speech", done=done, total=total)
-                    continue
-                if model is None:
-                    model = Model(_whisper_model_name())
-                _transcribe_file(model, path, resolved)
-                if not sidecar.has_file(resolved):
-                    # Bare row so mark_speech_done (an UPDATE) has something
-                    # to set; only when absent, so this never clobbers
-                    # metadata or OCR text run()/run_ocr() already recorded.
-                    sidecar.upsert_file(resolved)
-                sidecar.mark_speech_done(resolved)
-            except Exception as exc:  # noqa: BLE001
-                # Same resilience philosophy as run()/run_ocr(): one
-                # unreadable or untranscribable file must not abort the rest
-                # of the batch. Leaving it unmarked (not calling
-                # mark_speech_done) means a later run retries it instead of
-                # silently losing its transcript forever.
-                failed += 1
-                print(f"[indexer_extra] speech skipping {path}: {exc}", file=sys.stderr)
-        done += 1
-        if progress_cb is not None:
-            progress_cb(stage="speech", done=done, total=total)
-    return {"done": done, "total": total, "failed": failed}
+        if _ineligible(path, resolved, root) or sidecar.is_speech_done(resolved):
+            progress.tick()
+            continue
+        try:
+            if max_seconds and _length_blocked(
+                _extract_duration(_ffprobe_json(path)),
+                resolved, max_seconds, force_paths,
+            ):
+                # Over the length limit: skip without loading Whisper or
+                # marking done, so a later limit change can revisit it.
+                progress.tick()
+                continue
+            if _register_if_new(resolved, root) and sidecar.is_speech_done(resolved):
+                # Registration attached this path to an asset another copy
+                # already covered; its transcript is already indexed.
+                progress.tick()
+                continue
+            if model is None:
+                model = Model(_whisper_model_name())
+            _transcribe_file(model, path, resolved)
+            sidecar.mark_speech_done(resolved)
+        except Exception as exc:  # noqa: BLE001
+            # Same resilience philosophy as run()/run_ocr(): one
+            # unreadable or untranscribable file must not abort the rest
+            # of the batch. Leaving it unmarked (not calling
+            # mark_speech_done) means a later run retries it instead of
+            # silently losing its transcript forever.
+            failed += 1
+            print(f"[indexer_extra] speech skipping {path}: {exc}", file=sys.stderr)
+        progress.tick()
+    return progress.result(failed)
 
 
 def load_face_analyzer():
@@ -930,52 +1046,51 @@ def run_faces(
     never loads the Qwen model: extraction here is ffmpeg only, and
     detection/embedding is InsightFace via onnxruntime on CPU, entirely
     on-device, no network upload of frames or footage. Runs independently
-    of the other passes (mark_faces_done() only takes effect on a files row
-    that exists, so a file with no row yet gets a bare one inserted first,
-    never overwriting what other passes already recorded). Returns
-    {"done", "total", "failed"}.
+    of the other passes: add_face and mark_faces_done only act on a
+    registered path, so a file with no location row yet is registered first
+    (see _register_if_new), before the analyzer is loaded, and a path that
+    turns out to be a copy of an already-scanned clip is skipped rather
+    than scanned twice. Files outside *root* or under the size floor are
+    skipped silently (see _ineligible). Returns {"done", "total", "failed"}.
     """
     root = Path(root).resolve()
     sidecar.init_db()
     all_files = _iter_video_files(root)
-    total = len(all_files)
-    done = 0
+    progress = _Progress("faces", len(all_files), progress_cb)
     failed = 0
     analyzer = None
     for path in all_files:
         resolved = str(path.resolve())
-        if not sidecar.is_faces_done(resolved):
-            try:
-                duration = _extract_duration(_ffprobe_json(path))
-                if _length_blocked(duration, resolved, max_seconds, force_paths):
-                    # Over the length limit: skip without loading the face
-                    # analyzer or marking done, so a later limit change can
-                    # revisit it.
-                    done += 1
-                    if progress_cb is not None:
-                        progress_cb(stage="faces", done=done, total=total)
-                    continue
-                if analyzer is None:
-                    analyzer = load_face_analyzer()
-                _faces_file(analyzer, path, duration, resolved)
-                if not sidecar.has_file(resolved):
-                    # Bare row so mark_faces_done (an UPDATE) has something
-                    # to set; only when absent, so this never clobbers what
-                    # the other passes already recorded for this file.
-                    sidecar.upsert_file(resolved)
-                sidecar.mark_faces_done(resolved)
-            except Exception as exc:  # noqa: BLE001
-                # Same resilience philosophy as the other passes: one
-                # unreadable or undetectable file must not abort the rest of
-                # the batch. Leaving it unmarked (not calling
-                # mark_faces_done) means a later run retries it instead of
-                # silently losing its face index forever.
-                failed += 1
-                print(f"[indexer_extra] faces skipping {path}: {exc}", file=sys.stderr)
-        done += 1
-        if progress_cb is not None:
-            progress_cb(stage="faces", done=done, total=total)
-    return {"done": done, "total": total, "failed": failed}
+        if _ineligible(path, resolved, root) or sidecar.is_faces_done(resolved):
+            progress.tick()
+            continue
+        try:
+            duration = _extract_duration(_ffprobe_json(path))
+            if _length_blocked(duration, resolved, max_seconds, force_paths):
+                # Over the length limit: skip without loading the face
+                # analyzer or marking done, so a later limit change can
+                # revisit it.
+                progress.tick()
+                continue
+            if _register_if_new(resolved, root) and sidecar.is_faces_done(resolved):
+                # Registration attached this path to an asset another copy
+                # already covered; its faces are already indexed.
+                progress.tick()
+                continue
+            if analyzer is None:
+                analyzer = load_face_analyzer()
+            _faces_file(analyzer, path, duration, resolved)
+            sidecar.mark_faces_done(resolved)
+        except Exception as exc:  # noqa: BLE001
+            # Same resilience philosophy as the other passes: one
+            # unreadable or undetectable file must not abort the rest of
+            # the batch. Leaving it unmarked (not calling
+            # mark_faces_done) means a later run retries it instead of
+            # silently losing its face index forever.
+            failed += 1
+            print(f"[indexer_extra] faces skipping {path}: {exc}", file=sys.stderr)
+        progress.tick()
+    return progress.result(failed)
 
 
 def main(argv: list[str]) -> None:

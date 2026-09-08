@@ -3,7 +3,7 @@
 A fingerprint is a cheap, content-derived identity for a video file: two paths
 with the same fingerprint are almost certainly the same footage under a
 different name, and a change to the bytes (or the size) yields a different
-fingerprint. The heal flow uses this to tell "this clip was renamed or moved"
+fingerprint. The reconcile pass uses this to tell "this clip was renamed or moved"
 apart from "this is a brand new clip", so a move re-keys the existing index
 (metadata, segments, faces, vectors) instead of paying to re-probe and
 re-embed multi-GB footage from scratch.
@@ -11,7 +11,7 @@ re-embed multi-GB footage from scratch.
 Why partial hashing, not a full-file digest: the library lives on external
 drives (see the model-storage notes), where reading every byte of a 4K clip
 that can run into the gigabytes, for every file, on every reindex, would make
-the heal pass unusably slow. Instead the digest covers the 8-byte file size
+the reconcile pass unusably slow. Instead the digest covers the 8-byte file size
 plus only the first and last 4 MiB. That is enough to distinguish real clips
 in practice (a container's header/moov and its trailing frames both differ
 between distinct recordings) while reading a bounded amount no matter how long
@@ -63,7 +63,7 @@ def compute_fingerprint(path: str | os.PathLike) -> str:
     Deterministic and location-independent: the same bytes at any path produce
     the same string, so a pure move or rename keeps the fingerprint identical.
     Any change to a head or tail byte, or to the size, changes it. An
-    unreadable or missing file raises OSError through to the caller (heal
+    unreadable or missing file raises OSError through to the caller (reconcile
     treats that as "cannot fingerprint", not as a silent empty result).
     """
     # os.path.getsize (a stat) raises OSError for a missing/unreadable path,

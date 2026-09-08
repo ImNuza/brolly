@@ -20,6 +20,7 @@ def _search_with_embedding(
                         include_embeddings=include_embeddings)
     results = [
         {
+            "asset_id": hit.get("asset_id"),
             "source_file": hit["source_file"],
             "start_time": hit["start_time"],
             "end_time": hit["end_time"],
@@ -58,7 +59,8 @@ def search_footage(
 
     Returns:
         List of result dicts sorted by relevance (best first).
-        Each dict contains: source_file, start_time, end_time, similarity_score.
+        Each dict contains: asset_id, source_file, start_time, end_time,
+        similarity_score.
     """
     return _search_with_embedding(
         embed_query(query, verbose=verbose), store, n_results,

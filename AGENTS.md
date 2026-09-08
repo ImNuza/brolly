@@ -31,8 +31,15 @@ transfer with a clone:
 
 - Footage (whatever `BROLL_FOOTAGE` points at) is gitignored.
 - The index (scene vectors in ChromaDB, plus faces, text, and metadata in
-  SQLite) lives under `~/.sentrysearch/` on each machine, keyed by absolute
-  file paths. It is per-machine and must be rebuilt locally.
+  SQLite) lives under `~/.sentrysearch/` on each machine. It is keyed by
+  asset id: one asset per distinct set of bytes (identified by a content
+  fingerprint), with the file paths stored as that asset's *locations*.
+  Chroma chunk ids derive from the asset id, so a clip that is renamed or
+  moved inside a tracked folder keeps its vectors, favorites, and text; only
+  its location row changes (`webui/reconcile.py` follows the move on
+  Re-index). The pre-asset path-keyed tables are kept as `legacy_*` for one
+  release after the migration and then dropped. The index is per-machine
+  and must be rebuilt locally.
 
 So a fresh clone must: get the footage onto the machine, run `./brolly.sh
 setup`, set `BROLL_FOOTAGE` in `brolly.conf`, run `./brolly.sh index` (the slow
@@ -45,9 +52,13 @@ job; it is incremental, so adding footage later just re-runs the index command.
 
 - `webui/`: FastAPI backend (`app.py`), single-page UI (`static/index.html`),
   index passes (`indexer_extra.py`: metadata, OCR, speech, faces), SQLite
-  storage (`sidecar.py`).
+  storage (`sidecar.py`: assets + locations, the asset model), the disk
+  reconcile pass (`reconcile.py`: flags missing locations, finds moved or
+  renamed clips by fingerprint; replaced the old `heal.py`), and the legacy
+  metadata-match fallback for never-fingerprinted assets (`relink.py`).
 - `sentrysearch/`: the underlying CLI and local Qwen3-VL embedder plus ChromaDB
-  store.
+  store; `identity.py` decides what an asset id is (`--identity path` for the
+  standalone CLI, `--identity sidecar` for everything the web UI runs).
 - `openspec/`: capability specs (`specs/`) and the OpenSpec change workflow. New
   features are proposed as a change here before implementation.
 - `~/.sentrysearch/`: per-machine index data (not in the repo).
